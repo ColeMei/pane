@@ -23,7 +23,7 @@ body:
     attributes:
       label: Pane version
       description: Settings → About, or the version of the disk image you installed.
-      placeholder: "0.6.4"
+      placeholder: "0.7.5"
     validations:
       required: true
 

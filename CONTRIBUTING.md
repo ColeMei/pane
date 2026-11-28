@@ -87,6 +87,7 @@ Scripts/test-markdown.sh       # typing markdown, and what it draws
 Scripts/test-switcher.sh       # the two overlays, measured as rectangles
 Scripts/test-tooltip.sh        # when a control names itself, and after how long
 Scripts/test-keyboard.sh       # the keyboard tables, in plain node
+Scripts/test-gestures.sh       # the key gesture replay against Typora's results
 Scripts/test-all.sh            # every suite above, against one bundle build
 Scripts/build-app.sh --debug   # assemble build/Pane.app
 ```
@@ -96,7 +97,7 @@ They ask different questions and each has caught what the others could not. CI r
 every pull request.
 They run inside a real `WKWebView` (`Scripts/editor-probe.swift`) because most editor faults here
 are about what is painted, not what the DOM says; `pandoc -f commonmark -t html` is the independent
-oracle for what typed bytes mean, except for the three rules Pane reads differently from CommonMark,
+oracle for what typed bytes mean, except for the four rules Pane reads differently from CommonMark,
 which are listed at the top of `Editor/src/dialect.ts`.
 
 Two things about the layout worth knowing:

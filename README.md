@@ -9,8 +9,8 @@
 </p>
 
 <p align="center">
-  <b>A notes panel for macOS that never switches you out of your app.</b><br>
-  Your notes are plain Markdown files. Open source, no account.<br>
+  <b>A floating Markdown notes panel for macOS that never switches you out of your app.</b><br>
+  Native Swift, plain <code>.md</code> files. No Electron, no AI, no account.<br>
   Works like Raycast Notes, without Raycast.
 </p>
 
@@ -29,59 +29,16 @@
   <img src="artifacts/pane-hero.png" alt="The Pane panel floating above a code editor, showing a markdown note rendered live" width="760">
 </p>
 
-Press <kbd>⌃⌥Space</kbd> and a note floats over the app you're in, with the caret where you left
-it. That app stays active behind the panel, so press the hotkey again and you're back where you were
-typing. Markdown renders as you type, <kbd>⌘P</kbd> switches notes, and every note is a `.md` file in
-a folder you choose.
+Press <kbd>⌃⌥Space</kbd> and a note floats over the app you're in, with the caret right where you
+left it. Your active app never loses focus behind the panel — press the hotkey again and you're
+straight back where you were typing. Markdown renders as you type, <kbd>⌘P</kbd> switches notes,
+and every note is an ordinary `.md` file in a folder you own.
 
 <p align="center">
   <a href="https://github.com/ColeMei/pane/releases/latest"><b>Download for macOS</b></a>
-  · <a href="#install">Installation instructions</a>
+  · <a href="#install">Install via Homebrew</a>
+  · <a href="#key-shortcuts">Key shortcuts</a>
 </p>
-
-## Install
-
-```bash
-brew install --cask ColeMei/pane/pane
-```
-
-Or download the `.dmg` from the [latest release](https://github.com/ColeMei/pane/releases/latest), open it,
-and drag `Pane.app` onto the `Applications` folder beside it.
-
-> [!IMPORTANT]
-> **macOS may block Pane on first launch.**
->
-> Pane is not signed with an Apple Developer ID or notarized by Apple. Depending on your macOS
-> version, Gatekeeper may report that the app is damaged or that its developer cannot be verified.
-> If you installed Pane from this repository's releases or Homebrew cask, clear its quarantine
-> flag after installing or upgrading:
->
-> ```bash
-> xattr -dr com.apple.quarantine /Applications/Pane.app
-> ```
-
-After that, Pane updates itself: when a new version is out, choose **Update to …** from its menu bar
-item, or from Settings → About.
-
-## Coming from Raycast Notes
-
-Pane is built around familiar Raycast Notes habits: summon a floating note, start typing, and use
-keyboard shortcuts to switch notes and run actions. It is a standalone app, so Raycast is not required.
-
-|                | Raycast Notes                    | Pane                                                     |
-| -------------- | -------------------------------- | -------------------------------------------------------- |
-| Where they live| Raycast's own storage            | `.md` files in a folder you pick                          |
-| Sync           | Cloud Sync, on Pro               | Sync the notes folder between Macs with iCloud Drive or a tool such as Syncthing |
-| Cost           | Free tier + Pro subscription     | Free, MIT, no account                                     |
-| App            | Part of Raycast                  | Standalone macOS app; no Raycast required                 |
-
-Pane has no cloud service, no iPhone or iPad app, and no images in notes. Folder sync carries your
-notes between Macs; local settings and window state stay on each Mac.
-
-Raycast plan details: [pricing](https://www.raycast.com/pricing) and
-[Raycast Notes](https://www.raycast.com/core-features/notes), checked November 8, 2026.
-
-*Not affiliated with or endorsed by Raycast Technologies.*
 
 ## What it does
 
@@ -90,66 +47,118 @@ Raycast plan details: [pricing](https://www.raycast.com/pricing) and
   <img src="artifacts/pane-actions.png" alt="The action panel, listing actions with their keyboard shortcuts" width="46%">
 </p>
 
-- **Pick up where you left off.** Summon the panel over your current app with a global hotkey.
-  That app stays active, and dismissing the panel puts your caret back in it. Pane remembers your
-  last note and each note's caret position.
-- **Write with structure.** Markdown renders as you type. Headings, lists, quotes and code blocks
-  never show their symbols, and bold, links and other inline styles show theirs only under the caret.
-- **Stay in one panel.** <kbd>⌘P</kbd> switches notes with recency groups, fuzzy title matching and
-  full text search. No results? <kbd>⏎</kbd> creates a note with your query as its title.
-  <kbd>⌘K</kbd> brings up actions for find, export, reveal in Finder, file renaming, screen capture
-  privacy and recently deleted notes.
-- **A window that follows your writing.** Height grows with the note until you resize it manually.
-  Float over fullscreen apps, follow Spaces, and choose light or dark appearance.
-- **Fits your routine.** Access Pane from the menu bar or launch it at login.
-- External edits are picked up automatically. If a file changes before Pane saves, it preserves
-  the pending edit in a separate conflict file instead of silently overwriting the external change.
-- **Deleted notes are recoverable** for as long as you choose, and they wait outside your vault so
-  they don't sync back.
+- **Pick up where you left off.** Summon the panel over any app (including fullscreen apps and
+  across Spaces) with a global hotkey. The underlying app stays active, and dismissing puts your
+  caret right back in it. Pane remembers your last note and each note's caret position.
+- **Typora-style live preview built for writing feel.** Headings, lists, quotes and code blocks
+  never show raw syntax; inline styles (`**bold**`, links, `->` arrows) reveal only under the
+  caret. Paste a URL over selected text to turn it into a link, use <kbd>⇧⌥⌘V</kbd> for plain
+  paste, and enjoy proper CJK word counting and search.
+- **Stay in one panel.** <kbd>⌘P</kbd> switches notes with recency bands, fuzzy title matching and
+  full-text search — press <kbd>⏎</kbd> on a miss to create a note with that title. <kbd>⌘K</kbd>
+  opens find, HTML export, reveal in Finder, file renaming, screen-capture privacy and recently
+  deleted notes.
+- **Fits your workspace.** Optional auto-sizing (<kbd>⇧⌘/</kbd>) grows height with the note until
+  you resize manually. Lives in the menu bar, supports light/dark mode and custom CSS themes, and
+  can launch at login.
+- **Safe with external edits and deletions.** Edits made in other apps reload automatically; if a
+  file changes underneath an unsaved edit, Pane saves your version to a sibling conflict file
+  instead of overwriting. Deleted notes stay recoverable for 7, 30 or 90 days outside your vault so
+  they never sync back.
+
+## Install
+
+```bash
+brew install --cask ColeMei/pane/pane
+```
+
+Or download the `.dmg` from the [latest release](https://github.com/ColeMei/pane/releases/latest)
+and drag `Pane.app` into `Applications`.
+
+> [!IMPORTANT]
+> **First launch (unsigned build):** Pane is not notarized with an Apple Developer ID, so macOS
+> Gatekeeper may report it as "damaged" after a fresh install. Clear the quarantine flag once:
+>
+> ```bash
+> xattr -dr com.apple.quarantine /Applications/Pane.app
+> ```
+
+After first launch, Pane updates itself in place: choose **Update to …** from the menu bar item or
+**Settings → About**.
+
+## Coming from Raycast Notes
+
+Pane matches familiar Raycast Notes habits and shortcuts as a standalone native app — no Raycast
+required.
+
+|                    | Raycast Notes                | Pane                                                                             |
+| ------------------ | ---------------------------- | -------------------------------------------------------------------------------- |
+| **Where they live** | Raycast's own storage        | Plain `.md` files in any folder you pick                                         |
+| **Sync**           | Cloud Sync, on Pro           | Sync your folder with iCloud Drive, Syncthing, or git                            |
+| **Cost**           | Free tier + Pro subscription | Free, MIT open source, no account                                                |
+| **App & runtime**  | Part of Raycast              | Standalone native Swift + AppKit app; no Raycast, no Electron, no AI             |
+| **Permissions**    | Raycast permissions          | Zero privacy permissions (hotkey needs no Accessibility access)                  |
+
+**Deliberate limits:** Pane has no cloud service, no iPhone/iPad app, and no images in notes.
+Folder sync carries your notes between Macs; local settings and window state stay on each Mac.
+
+Raycast plan details: [pricing](https://www.raycast.com/pricing) and
+[Raycast Notes](https://www.raycast.com/core-features/notes), checked November 28, 2026.
+*Not affiliated with or endorsed by Raycast Technologies.*
+
+## Key shortcuts
+
+| Action | Shortcut |
+| --- | --- |
+| Summon / dismiss pane | <kbd>⌃⌥Space</kbd> |
+| Browse & search notes | <kbd>⌘P</kbd> |
+| Action panel | <kbd>⌘K</kbd> |
+| New note | <kbd>⌘N</kbd> |
+| Find / Find & replace | <kbd>⌘F</kbd> / <kbd>⌥⌘F</kbd> |
+| Toggle formatting bar | <kbd>⌥⌘,</kbd> |
+| Export note as HTML | <kbd>⇧⌘E</kbd> |
+| Paste as plain text | <kbd>⇧⌥⌘V</kbd> |
+| Settings | <kbd>⌘,</kbd> |
+
+Panel and navigation shortcuts can be rebound in **Settings → Shortcuts** (and any built-in
+shortcut can be overridden in `settings.json`).
 
 ## Your notes
 
-Notes are plain Markdown files in a folder you choose, `~/Documents/Pane` by default, with no
-added frontmatter or notes database. A note's title is its first line. You can edit the files in
-other apps, and Pane picks up those changes automatically.
+Notes are plain Markdown files in a folder you choose (`~/Documents/Pane` by default), with no
+added frontmatter and no database. A note's title is its first line. Open or edit them in Obsidian,
+VS Code, or any text editor — Pane picks up external changes automatically.
 
-Caret positions, pins and window geometry live in `~/Library/Application Support/Pane/`, outside
-the vault, never synced.
+Caret positions, pins, and window geometry live in `~/Library/Application Support/Pane/`, outside
+your vault and never synced.
 
 <details>
 <summary>File naming and sync details</summary>
 
-While a new note is open, its filename follows the title, for example
-`2026-08-11-1453-first-few-words.md`. Once you leave the note, automatic renaming stops; the
-timestamp stays fixed. This limits filename changes that sync tools need to reconcile.
-Use **Rename File…** in <kbd>⌘K</kbd> whenever you want to rename it yourself.
+While a new note is open, its filename follows its first line, e.g.
+`2026-08-11-1453-first-few-words.md`. Once you leave the note, automatic renaming stops and the
+timestamp stays fixed — avoiding churn for sync tools. Use **Rename File…** in <kbd>⌘K</kbd>
+whenever you want to rename it yourself.
 
-To sync notes between Macs, pick **iCloud Drive** under Settings › Storage (recommended), or
-choose a folder your own sync tool manages. Pane reads and writes the files; the sync tool
-carries them between Macs. Pane normalizes trailing newlines when saving, so files are not
-guaranteed to be byte identical to text entered or edited elsewhere.
+To sync notes between Macs, pick **iCloud Drive** under **Settings → Storage** (recommended), or
+choose a folder managed by Syncthing or git. Pane reads and writes the files; your sync tool
+carries them between Macs. Pane normalizes trailing newlines when saving.
 
 </details>
 
-## Settings
+## Settings & Themes
 
 <p align="center">
   <img src="artifacts/pane-settings.png" alt="The Appearance tab of the Settings window" width="46%">
   <img src="artifacts/pane-dark.png" alt="The same note in dark mode" width="46%">
 </p>
 
-<kbd>⌘,</kbd> from any pane. Hotkey recorder, notes folder and iCloud sync, how the switcher sorts
-notes, accent, text size, translucency, and shortcut recorders for navigation and panel actions.
-Additional editor shortcut overrides are available in `settings.json`.
+Press <kbd>⌘,</kbd> from any pane to configure the global hotkey, notes folder and iCloud sync,
+switcher sort order, accent colour, text size, translucency, and shortcuts. Everything lives in
+plain JSON (`settings.json`) and reloads live when edited by hand, over SSH, or from dotfiles.
 
-It's all plain JSON in `settings.json`, which Pane watches and re-reads live — so editing it by
-hand, over SSH, or from a dotfiles repo works immediately.
-
-## Themes
-
-A **theme is just a CSS file**. Drop one in `~/Library/Application Support/Pane/Themes` and it
-appears in the Appearance tab. A few of Pane's own variables cover most of what people want to
-change, so a usable theme can be four lines:
+A **theme is just a CSS file**. Drop one in `~/Library/Application Support/Pane/Themes` and select
+it under Appearance:
 
 ```css
 :root {
@@ -160,20 +169,19 @@ change, so a usable theme can be four lines:
 }
 ```
 
-Anything else in the file is ordinary CSS against the editor's own classes, and it wins — a theme's
-`body` rule overrides Pane's. Themes live outside your notes folder, so they never sync with it.
+Any other CSS rules in the file apply directly over Pane's own stylesheet. Themes live outside your
+notes folder so they never sync with it.
 
 ## Privacy
 
 Pane requests **no privacy permissions at all** — the global hotkey needs no Accessibility access.
-No telemetry, no account, no server. The only network call it ever makes is asking GitHub whether
-a newer release exists — when you press the button under Settings → About, and once a day when you
-summon the pane, so you find out that something you reported has been fixed. Nothing about you or
-your machine is sent. Turn the daily one off with **Check for updates** in Settings → General; the
-button still works.
+No telemetry, no account, no server, and no AI. The only network call it ever makes is asking
+GitHub whether a newer release exists (when you click **Check for Updates** in Settings → About,
+and at most once a day on summon). Nothing about you or your machine is sent, and you can switch
+the daily check off under **Settings → General**.
 
-Pane downloads and installs an update only when you choose **Update to …**, and only one signed with
-the project's update key — anything else is refused.
+Pane downloads and installs an update only when you choose **Update to …**, and only if it carries
+the project's update signature — anything else is refused.
 
 ## Build from source
 
@@ -186,10 +194,10 @@ Scripts/build-app.sh --debug   # assemble build/Pane.app
 ```
 
 Swift + AppKit owns the panel, hotkey and file I/O; the editor is CodeMirror 6 in a `WKWebView`.
-No Node process, no Rust core, no Electron. The buffer *is* the Markdown source. Live preview
-changes its presentation without converting notes to a separate rich text format.
+No Node runtime, no Rust core, no Electron. The buffer *is* the Markdown source — live preview
+changes presentation without converting notes to a rich-text model.
 
-[CONTRIBUTING.md](CONTRIBUTING.md) has the rest, including what Pane deliberately won't do.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for architecture notes and what Pane deliberately won't do.
 
 ## License
 
