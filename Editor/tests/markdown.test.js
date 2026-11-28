@@ -554,6 +554,26 @@ export function runTypedLists(view, doc) {
   r.check("a task list nested under a bullet", "- alpha\n  - [ ] one\n  - [ ] two", d.text(),
     "- alpha ⏎⇥ ⇧⌘9 one ⏎ two");
 
+  // 216: Switching an empty nested item's list kind stays nested at level 2 immediately,
+  // before any text is typed, and a second switch never corrupts the parent item.
+  d.reset();
+  d.type("1. alpha");
+  d.press("Enter"); d.press("Tab"); convert("8");
+  r.check("(216) empty nested bullet under number: bytes", "1. alpha\n   - ", d.text());
+  r.check("(216) empty nested bullet stays at level 2", true, i.lineEl(2).classList.contains("pane-line-li-2"), i.lineEl(2).className);
+  r.check("(216) empty nested bullet draws a level-2 bullet widget", 1, i.lineEl(2).querySelectorAll(".pane-bullet-2").length);
+  convert("7");
+  r.check("(216) switching empty nested bullet back to number keeps parent intact", "1. alpha\n   1. ", d.text());
+
+  d.reset();
+  d.type("- alpha");
+  d.press("Enter"); d.press("Tab"); convert("7");
+  r.check("(216) empty nested number under bullet: bytes", "- alpha\n  1. ", d.text());
+  r.check("(216) empty nested number stays at level 2", true, i.lineEl(2).classList.contains("pane-line-li-2"), i.lineEl(2).className);
+  r.check("(216) empty nested number draws a number mark", 1, i.lineEl(2).querySelectorAll(".pane-list-number").length);
+  convert("8");
+  r.check("(216) switching empty nested number back to bullet keeps parent intact", "- alpha\n  - ", d.text());
+
   // --- a marker typed into an item is text (decisions 135, 158) ----------------------------------
   //
   // `1. 1. three` is a nested list to CommonMark, which is never what anybody means by it — a

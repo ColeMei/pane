@@ -86,6 +86,14 @@ const listRule = (name: string, markerSize: (line: Line) => number): BlockParser
       if (size < 0 || !spaced(line, size)) return false;
       return parse(cx, line);
     },
+    // An empty nested marker indented inside a `ListItem` (`1. a\n   - `, `- a\n  1. `) interrupts
+    // the parent item's paragraph just as a same-kind marker already does (216).
+    endLeaf(cx, line) {
+      if (container(cx) !== "ListItem" || line.indent < line.baseIndent) return false;
+      if (markerEarlierOnLine(line)) return false;
+      const size = markerSize(line);
+      return size > 0 && spaced(line, size);
+    },
   };
 };
 
