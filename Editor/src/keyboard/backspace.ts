@@ -38,6 +38,12 @@ function undoMarkerBreak(ctx: LineContext): KeyEdit | null {
   if (!quote && !ctx.emptyItem) return null;
   const continued = quote ? ctx.above.quoteContinued : ctx.above.listContinued;
   if (!continued) return null;
+  // On an empty nested item (`1. a\n   1. |`), strip only the marker and keep the indent so the
+  // user can type `- `, `* `, `1. ` or `[] ` in place; a second ⌫ hits `undoSoftBreak` (220).
+  if (!quote && ctx.nestedItem && ctx.indent > 0 && !ctx.startsQuote) {
+    const keepTo = ctx.line.from + ctx.indent;
+    return { changes: [{ from: keepTo, to: ctx.line.to }], anchor: keepTo, userEvent: DELETE };
+  }
   const aboveEnd = ctx.line.from - 1;
   return { changes: [{ from: aboveEnd, to: ctx.line.to }], anchor: aboveEnd, userEvent: DELETE };
 }
