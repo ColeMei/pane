@@ -3008,6 +3008,22 @@ export function runGestures(view, doc) {
   d.press("Backspace");
   r.check("(214) ⌫ at the pushed paragraph undoes the open paragraph in one press", "First paragraph.", d.text());
 
+  // 217: ASCII arrows render as glyphs off-caret, reveal under the caret, and keep ASCII bytes.
+  const arrowLine = "a -> b <- c <-> d => e <=> f\n\nother";
+  d.load(arrowLine);
+  d.at("other");
+  const glyphs = Array.from(lineEl(1).querySelectorAll(".pane-arrow")).map((el) => el.textContent);
+  r.check("(217) all five ASCII arrows render as glyphs off-caret", "→,←,↔,⇒,⇔", glyphs.join(","));
+  r.check("(217) underlying buffer stays byte-for-byte ASCII", arrowLine, d.text());
+  d.at("->");
+  const revealedGlyphs = Array.from(lineEl(1).querySelectorAll(".pane-arrow")).map((el) => el.textContent);
+  r.check("(217) touching `->` reveals it while leaving other arrows rendered", "←,↔,⇒,⇔", revealedGlyphs.join(","));
+  const skipLine = "code `a -> b` and [ok](https://x.com/a->b) and x <= 5 and --> and <-- and ==>\n\nother";
+  d.load(skipLine);
+  d.at("other");
+  r.check("(217) arrows stay literal in code, URLs, comparisons, and longer runs", 0,
+    lineEl(1).querySelectorAll(".pane-arrow").length);
+
   // 179: ⇥ never writes spaces nobody can see. In a heading or a quote it does nothing; in code it
   // indents at the caret, to the next two-column stop.
   const tabbed = (text, needle, offset, times) => {

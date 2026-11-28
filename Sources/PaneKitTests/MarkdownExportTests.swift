@@ -115,5 +115,16 @@ func runMarkdownExportTests() {
             Check.expect(!html.contains("&lt;u&gt;"), "the tags were escaped: \(html)")
         }
 
+        Check.test("arrows render in prose and stay literal in code, URLs and longer runs (217)") {
+            Check.equal(
+                MarkdownExport.body(from: "a -> b <- c <-> d => e <=> f"),
+                "<p>a → b ← c ↔ d ⇒ e ⇔ f</p>"
+            )
+            Check.equal(
+                MarkdownExport.body(from: "code `a -> b` and [x -> y](https://example.com/a->b) and x <= 5 and -->"),
+                "<p>code <code>a -&gt; b</code> and <a href=\"https://example.com/a-&gt;b\">x → y</a> and x &lt;= 5 and --&gt;</p>"
+            )
+        }
+
     }
 }

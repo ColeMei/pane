@@ -388,10 +388,42 @@ public enum MarkdownExport {
                 }
             }
 
+            // ASCII arrows matching live preview (217, decision 37 parity).
+            if let (len, glyph) = arrow(in: chars, at: i) {
+                out += glyph
+                i += len
+                continue
+            }
+
             out += escape(String(c))
             i += 1
         }
 
         return out
+    }
+
+    /// Matches `<->`, `<=>`, `->`, `<-`, `=>` with the same boundaries as `ARROW_PATTERN` in `decorate.ts` (217).
+    private static func arrow(in chars: [Character], at i: Int) -> (length: Int, glyph: String)? {
+        if i > 0, "-=<!\\".contains(chars[i - 1]) { return nil }
+        let candidates: [([Character], String)] = [
+            (["<", "-", ">"], "↔"),
+            (["<", "=", ">"], "⇔"),
+            (["-", ">"], "→"),
+            (["<", "-"], "←"),
+            (["=", ">"], "⇒"),
+        ]
+        for (seq, glyph) in candidates {
+            let end = i + seq.count
+            guard end <= chars.count else { continue }
+            var matched = true
+            for k in 0..<seq.count where chars[i + k] != seq[k] {
+                matched = false
+                break
+            }
+            if !matched { continue }
+            if end < chars.count, "-=>".contains(chars[end]) { continue }
+            return (seq.count, glyph)
+        }
+        return nil
     }
 }

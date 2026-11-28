@@ -95,6 +95,54 @@ export const TEXT_CONSTRUCTS: { pattern: RegExp; open: number; close: number; cl
   { pattern: /<u>(.+?)<\/u>/g, open: 3, close: 4, class: "pane-underline" },
 ];
 
+/** ASCII arrows rendered as typographic glyphs off-caret, keeping ASCII bytes on disk (217). */
+const ARROW_PATTERN = /(?<![-=<!\\])(?:<->|<=>|->|<-|=>)(?![-=>])/g;
+const ARROW_GLYPHS: Record<string, string> = {
+  "<->": "↔",
+  "<=>": "⇔",
+  "->": "→",
+  "<-": "←",
+  "=>": "⇒",
+};
+const ARROW_SKIP_NODES = new Set([
+  "InlineCode",
+  "FencedCode",
+  "CodeBlock",
+  "URL",
+  "Autolink",
+  "HTMLTag",
+  "HTMLBlock",
+  "Image",
+]);
+
+class ArrowWidget extends WidgetType {
+  constructor(readonly glyph: string) {
+    super();
+  }
+  eq(other: ArrowWidget) {
+    return other.glyph === this.glyph;
+  }
+  toDOM() {
+    const span = document.createElement("span");
+    span.className = "pane-arrow";
+    span.textContent = this.glyph;
+    return span;
+  }
+  ignoreEvent() {
+    return false;
+  }
+}
+
+/** Is this offset inside code, a URL, an HTML tag, or an image where arrows must stay literal? (217) */
+function insideArrowExclusion(view: EditorView, pos: number): boolean {
+  let node = syntaxTree(view.state).resolveInner(pos, 1);
+  while (node.parent) {
+    if (ARROW_SKIP_NODES.has(node.name)) return true;
+    node = node.parent;
+  }
+  return false;
+}
+
 /**
  * The marks that only style text the caret may stand in. They are left out of the atomic ranges:
  * a whole unrevealed `**bold words**` as one atom sent every click and ↑/↓ into it to an edge (168).
@@ -585,6 +633,18 @@ function linePass(w: Walk): void {
               w.decorations.push(hide.range(inner.to, to));
             }
           }
+        }
+
+        // View-only ASCII arrows (`->`, `<-`, `<->`, `=>`, `<=>`) rendered as glyphs off-caret (217).
+        ARROW_PATTERN.lastIndex = 0;
+        let arrow: RegExpExecArray | null;
+        while ((arrow = ARROW_PATTERN.exec(line.text)) !== null) {
+          const from = line.from + arrow.index;
+          const to = from + arrow[0].length;
+          if (w.reveal.touches(from, to)) continue;
+          if (insideArrowExclusion(w.view, from)) continue;
+          const glyph = ARROW_GLYPHS[arrow[0]];
+          if (glyph) w.decorations.push(Decoration.replace({ widget: new ArrowWidget(glyph) }).range(from, to));
         }
       }
 
