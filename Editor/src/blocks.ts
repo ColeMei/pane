@@ -201,6 +201,17 @@ export function notAPlace(state: EditorState, n: number): boolean {
 export function markerSpanEnd(state: EditorState, n: number): number {
   const doc = state.doc;
   const line = doc.line(n);
+  // Leading whitespace on a code line is drawn code indentation, never a hidden marker span (210).
+  // Container-nested code (`> ``` `) still keeps its leading container marks below.
+  if (!fenceOrRuleLine(state, n)) {
+    let inCode = false;
+    let inContainer = false;
+    for (let node: SyntaxNode | null = syntaxTree(state).resolveInner(line.from, 1); node; node = node.parent) {
+      if (node.name === "FencedCode" || node.name === "CodeBlock") inCode = true;
+      if (node.name === "Blockquote" || node.name === "ListItem") inContainer = true;
+    }
+    if (inCode && !inContainer) return line.from;
+  }
   let end = line.from + /^[ \t]*/.exec(line.text)![0].length;
   const marks: { from: number; to: number }[] = [];
   syntaxTree(state).iterate({

@@ -3021,6 +3021,29 @@ export function runGestures(view, doc) {
   d.load(NESTED); d.at("mid item", 0); d.press("Delete", { altKey: true }); d.press("z", { metaKey: true });
   r.check("⌘Z after it brings the word and the space back in one step (203)", NESTED, d.text());
 
+  // 210: leading spaces inside a code block are drawn code indentation, never a hidden marker span.
+  {
+    const CODE = "```\n  let x = 1\n```\n";
+    d.load(CODE);
+    const lineStart = CODE.indexOf("  let");
+    view.dispatch({ selection: { anchor: lineStart }, userEvent: "select" });
+    r.check("caret can rest at column 0 of an indented code line (210)", lineStart, head());
+    view.dispatch({ selection: { anchor: lineStart + 1 }, userEvent: "select" });
+    r.check("caret can rest inside a code line's indentation (210)", lineStart + 1, head());
+    view.dispatch({ selection: { anchor: lineStart, head: lineStart + 2 }, userEvent: "select" });
+    r.check("selecting a code line's indentation is not collapsed as marker text (210)",
+      `${lineStart}:${lineStart + 2}`, `${view.state.selection.main.from}:${view.state.selection.main.to}`);
+    d.at("let", 0);
+    d.press("ArrowLeft", { metaKey: true });
+    r.check("⌘← on an indented code line reaches column 0 (210)", lineStart, head());
+    d.at("let", 0);
+    d.press("a", { ctrlKey: true });
+    r.check("⌃A on an indented code line reaches column 0 (210)", lineStart, head());
+    d.at("let", 0);
+    d.press("ArrowLeft");
+    r.check("← from a code line's text steps into its indentation (210)", lineStart + 1, head());
+  }
+
   return r;
 }
 
