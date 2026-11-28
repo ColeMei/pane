@@ -434,5 +434,75 @@ func runPaneWidthTests() {
             )
             Check.equal(restored.width, PanelGeometry.maximumWidth)
         }
+
+        // MARK: - Fullscreen usable bounds (221, issue #10)
+
+        Check.test("fullscreen Space releases the phantom bottom Dock reservation (221)") {
+            let full = CGRect(x: 0, y: 0, width: 1512, height: 982)
+            let withDock = CGRect(x: 0, y: 70, width: 1512, height: 875) // 70pt Dock + 37pt menu bar
+            let effective = PanelGeometry.effectiveVisibleFrame(
+                screenFrame: full,
+                visibleFrame: withDock,
+                onScreenNormalWindows: [full],
+                dockVisibleOnScreen: false
+            )
+            Check.equal(effective, full)
+        }
+
+        Check.test("fullscreen with visible notch menu bar releases bottom Dock but keeps menu bar inset (221)") {
+            let full = CGRect(x: 0, y: 0, width: 1512, height: 982)
+            let withDock = CGRect(x: 0, y: 70, width: 1512, height: 875) // maxY = 945
+            let fullscreenUnderNotch = CGRect(x: 0, y: 0, width: 1512, height: 945)
+            let effective = PanelGeometry.effectiveVisibleFrame(
+                screenFrame: full,
+                visibleFrame: withDock,
+                onScreenNormalWindows: [fullscreenUnderNotch],
+                dockVisibleOnScreen: false
+            )
+            Check.equal(effective, CGRect(x: 0, y: 0, width: 1512, height: 945))
+        }
+
+        Check.test("fullscreen Space releases a side Dock reservation too (221)") {
+            let full = CGRect(x: 0, y: 0, width: 1512, height: 982)
+            let leftDock = CGRect(x: 68, y: 0, width: 1444, height: 945)
+            let effective = PanelGeometry.effectiveVisibleFrame(
+                screenFrame: full,
+                visibleFrame: leftDock,
+                onScreenNormalWindows: [full],
+                dockVisibleOnScreen: false
+            )
+            Check.equal(effective, full)
+        }
+
+        Check.test("normal desktop Space keeps Dock reservation unchanged (221)") {
+            let full = CGRect(x: 0, y: 0, width: 1512, height: 982)
+            let withDock = CGRect(x: 0, y: 70, width: 1512, height: 875)
+            // Maximized desktop window stops above the Dock; Dock is on-screen.
+            let effective = PanelGeometry.effectiveVisibleFrame(
+                screenFrame: full,
+                visibleFrame: withDock,
+                onScreenNormalWindows: [withDock],
+                dockVisibleOnScreen: true
+            )
+            Check.equal(effective, withDock)
+        }
+
+        Check.test("auto-hidden Dock on desktop with maximized window keeps menu bar inset (221)") {
+            let full = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+            let visible = CGRect(x: 0, y: 0, width: 1920, height: 1050)
+            let effective = PanelGeometry.effectiveVisibleFrame(
+                screenFrame: full,
+                visibleFrame: visible,
+                onScreenNormalWindows: [visible],
+                dockVisibleOnScreen: false
+            )
+            Check.equal(effective, visible)
+        }
+
+        Check.test("CG to AppKit coordinate conversion handles multi-monitor negative offsets (221)") {
+            let cg = CGRect(x: 1920, y: -436, width: 1080, height: 1920)
+            let appKit = PanelGeometry.appKitRect(fromCG: cg, primaryScreenHeight: 1080)
+            Check.equal(appKit, CGRect(x: 1920, y: -404, width: 1080, height: 1920))
+        }
     }
 }

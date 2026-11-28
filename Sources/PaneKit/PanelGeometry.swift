@@ -283,4 +283,60 @@ public enum PanelGeometry {
     public static func bottomEdgeProbe(nearest pointer: CGPoint, of frame: CGRect) -> CGPoint {
         CGPoint(x: min(max(pointer.x, frame.minX + 1), frame.maxX - 1), y: frame.minY + 1)
     }
+
+    // MARK: - Fullscreen usable bounds (221)
+
+    /// The usable area of a display, releasing macOS's phantom Dock reservation while another app
+    /// is fullscreen on that display (issue #10, decision 221).
+    ///
+    /// On macOS, `NSScreen.visibleFrame` continues to subtract the Dock's strip even in a
+    /// fullscreen Space where the Dock is hidden. In normal desktop Spaces — or whenever the Dock
+    /// itself is on-screen on this display — `visibleFrame` is returned untouched.
+    ///
+    /// All rectangles are in AppKit screen coordinates (bottom-left origin, y up).
+    public static func effectiveVisibleFrame(
+        screenFrame: CGRect,
+        visibleFrame: CGRect,
+        onScreenNormalWindows: [CGRect],
+        dockVisibleOnScreen: Bool
+    ) -> CGRect {
+        let tolerance: CGFloat = 2
+        // If no Dock inset is reserved (e.g. Dock auto-hide), visibleFrame already reaches the
+        // bottom and sides; only check fullscreen when a Dock strip is subtracted or a window
+        // covers the full display.
+        guard !dockVisibleOnScreen else { return visibleFrame }
+
+        let fullscreenWindow = onScreenNormalWindows.first { w in
+            w.minX <= screenFrame.minX + tolerance
+                && w.maxX >= screenFrame.maxX - tolerance
+                && w.minY <= screenFrame.minY + tolerance
+                && w.height >= visibleFrame.height - tolerance
+                && (w.maxY >= screenFrame.maxY - tolerance || w.minY < visibleFrame.minY - tolerance
+                    || w.minX < visibleFrame.minX - tolerance || w.maxX > visibleFrame.maxX + tolerance)
+        }
+        guard let fullscreenWindow else { return visibleFrame }
+
+        // Keep the top edge below the menu bar if the fullscreen window stops beneath it (notch or
+        // "Always show menu bar in full screen"); otherwise use the full display height.
+        let topY = fullscreenWindow.maxY >= screenFrame.maxY - tolerance
+            ? screenFrame.maxY
+            : visibleFrame.maxY
+        return CGRect(
+            x: screenFrame.minX,
+            y: screenFrame.minY,
+            width: screenFrame.width,
+            height: topY - screenFrame.minY
+        )
+    }
+
+    /// Converts a CoreGraphics window rect (top-left origin of primary display, y down) into
+    /// AppKit screen coordinates (bottom-left origin of primary display, y up).
+    public static func appKitRect(fromCG cgRect: CGRect, primaryScreenHeight: CGFloat) -> CGRect {
+        CGRect(
+            x: cgRect.origin.x,
+            y: primaryScreenHeight - cgRect.origin.y - cgRect.height,
+            width: cgRect.width,
+            height: cgRect.height
+        )
+    }
 }

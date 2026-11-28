@@ -312,7 +312,7 @@ final class PaneController: NSObject {
             remembered: paneState.frames[Self.displayKey(screen)]?.rect,
             lastSize: paneState.lastSize?.size,
             titleBarHeight: PanePanel.titleBarHeight,
-            activeVisibleFrame: screen.visibleFrame,
+            activeVisibleFrame: PanePanel.effectiveVisibleFrame(for: screen),
             defaultWidth: PanePanel.defaultWidth,
             defaultHeight: max(PanelGeometry.minimumHeight, lastContentHeight)
         )
@@ -1357,10 +1357,18 @@ final class PaneController: NSObject {
         guard let screen = panel.screen ?? NSScreen.main else { return }
         let current = panel.rememberedFrame ?? panel.frame
 
+        // When auto-sizing is off and no overlay needs extra room, respect the user's manual size
+        // and position untouched — do not shrink the pane upward away from the screen edge (221).
+        if !paneState.autoSizing && !switcherIsOpen && !actionsIsOpen
+            && abs(desired - current.height) < 1
+        {
+            return
+        }
+
         let growth = PanelGeometry.grown(
             from: current,
             toContentHeight: desired,
-            visibleFrame: screen.visibleFrame
+            visibleFrame: PanePanel.effectiveVisibleFrame(for: screen)
         )
         guard abs(growth.frame.height - current.height) >= 1 else { return }
         panel.applyHeight(growth.frame)

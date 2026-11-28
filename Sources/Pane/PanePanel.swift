@@ -278,6 +278,57 @@ final class PanePanel: NSPanel {
             setFrame(frame, display: true)
         }
     }
+
+    /// Releases macOS's phantom Dock reservation during live resize and `setFrame` when another app
+    /// is fullscreen on this display (issue #10, decision 221). Non-fullscreen Spaces delegate to
+    /// AppKit's default constraints unchanged.
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        guard !parked, let target = screen ?? self.screen else {
+            return super.constrainFrameRect(frameRect, to: screen)
+        }
+        let effective = Self.effectiveVisibleFrame(for: target)
+        guard effective != target.visibleFrame else {
+            return super.constrainFrameRect(frameRect, to: screen)
+        }
+        var rect = frameRect
+        if rect.maxY > effective.maxY {
+            rect.origin.y = effective.maxY - rect.height
+        }
+        return rect
+    }
+
+    /// The usable area of `screen`, accounting for fullscreen Spaces where macOS hides the Dock
+    /// without updating `NSScreen.visibleFrame` (issue #10, decision 221).
+    ///
+    /// Uses `CGWindowListCopyWindowInfo` bounds/layers only — requires zero privacy permissions.
+    static func effectiveVisibleFrame(for screen: NSScreen) -> CGRect {
+        let primaryHeight = NSScreen.screens.first?.frame.height ?? screen.frame.height
+        let raw = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+        var normalWindows: [CGRect] = []
+        var dockVisibleOnScreen = false
+
+        for info in raw {
+            guard let layer = info[kCGWindowLayer as String] as? Int,
+                  let dict = info[kCGWindowBounds as String] as? NSDictionary,
+                  let cgRect = CGRect(dictionaryRepresentation: dict)
+            else { continue }
+            let rect = PanelGeometry.appKitRect(fromCG: cgRect, primaryScreenHeight: primaryHeight)
+            guard rect.intersects(screen.frame) else { continue }
+
+            if layer == 0 {
+                normalWindows.append(rect)
+            } else if layer == 20, (info[kCGWindowOwnerName as String] as? String) == "Dock" {
+                dockVisibleOnScreen = true
+            }
+        }
+
+        return PanelGeometry.effectiveVisibleFrame(
+            screenFrame: screen.frame,
+            visibleFrame: screen.visibleFrame,
+            onScreenNormalWindows: normalWindows,
+            dockVisibleOnScreen: dockVisibleOnScreen
+        )
+    }
 }
 
 extension PanePanel {
