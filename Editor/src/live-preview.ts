@@ -345,7 +345,7 @@ export function caretBlankLineSlack(view: EditorView): number {
   if (!range.empty) return 0;
 
   const line = view.state.doc.lineAt(range.head);
-  if (line.length !== 0) return 0;
+  if (line.length !== 0 || line.number === 1) return 0;
 
   // A blank line inside a code block is never collapsed, so it has no slack to give back.
   let node = syntaxTree(view.state).resolveInner(line.from, 1);

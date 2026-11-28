@@ -22,6 +22,8 @@ export const cases: Case[] = [
   { name: "a trailing blank line is where click-under-the-note lands", doc: "alpha\n|", want: "place" },
   { name: "the second of a run of blank lines is deliberate space", doc: "alpha\n\n|\nbravo", want: "place" },
   { name: "the first line of the note", doc: "|\nalpha", want: "place" },
+  { name: "(214) the break between an empty first line and the first paragraph", doc: "\n|\nalpha", want: "break" },
+  { name: "(214) a second blank line above another blank line stays a place", doc: "\n|\n\nalpha", want: "place" },
   { name: "a blank line inside a fence is content", doc: "```\na\n|\nb\n```", want: "place" },
   { name: "a line with text is a place", doc: "alpha\n|bravo", want: "place" },
   { name: "a whitespace-only line is not a break", doc: "alpha\n | \nbravo", want: "place" },

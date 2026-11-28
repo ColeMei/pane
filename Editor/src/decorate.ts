@@ -554,8 +554,9 @@ function linePass(w: Walk): void {
       // placeholder, and an 8px box would leave "Start writing…" spilling out of the line it is
       // drawn in. An unfocused empty pane is exactly when that shows, because nothing is active.
       //
+      // Line 1 has nothing above it, so it is never a blank separator between two blocks (214).
       const exempt = w.reveal.blankLineExempt(n);
-      if (w.doc.length > 0 && line.length === 0 && !w.codeLines.has(n) && !exempt) {
+      if (w.doc.length > 0 && n > 1 && line.length === 0 && !w.codeLines.has(n) && !exempt) {
         w.decorations.push(blankLine.range(line.from));
         continue;
       }

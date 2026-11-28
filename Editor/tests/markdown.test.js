@@ -2960,6 +2960,34 @@ export function runGestures(view, doc) {
   d.press("Enter"); d.type("Q");
   r.check("⏎ in the middle of a heading still leaves the rest as a paragraph (178)", "top\n\n## Head\n\nQ words\n\nPARA\n", d.text());
 
+  // 214: ⏎ at the start of the first paragraph opens a full paragraph above it, not an 8px strip.
+  const lineEl = (n) => view.contentDOM.querySelectorAll(".cm-line")[n - 1];
+  d.load("First paragraph.\n\nSecond paragraph.");
+  const beforeTop = lineEl(1).getBoundingClientRect().top;
+  const paraPitch = lineEl(3).getBoundingClientRect().top - beforeTop;
+  d.at("First");
+  d.press("Enter");
+  r.check("(214) ⏎ at line 1 start opens a paragraph above it", "\n\nFirst paragraph.\n\nSecond paragraph.", d.text());
+  const movedBy = lineEl(3).getBoundingClientRect().top - beforeTop;
+  r.check("(214) first paragraph drops by one full paragraph pitch (within 1px)", true,
+    Math.abs(movedBy - paraPitch) < 1, `movedBy=${movedBy.toFixed(1)}, pitch=${paraPitch.toFixed(1)}`);
+  const topLineH = lineEl(1).getBoundingClientRect().height;
+  r.check("(214) line 1 stays at full line height, never collapsed to 8px", true,
+    topLineH > 16, `line1Height=${topLineH.toFixed(1)}`);
+  d.press("ArrowUp");
+  r.check("(214) ↑ from line 3 skips the break onto line 1", 0, view.state.selection.main.head);
+  const topAfterUp = lineEl(3).getBoundingClientRect().top;
+  d.type("Intro");
+  r.check("(214) typing on line 1 creates a separate paragraph above", "Intro\n\nFirst paragraph.\n\nSecond paragraph.", d.text());
+  r.check("(214) typing on line 1 causes zero layout shift below", true,
+    Math.abs(lineEl(3).getBoundingClientRect().top - topAfterUp) < 0.5,
+    `before=${topAfterUp.toFixed(1)}, after=${lineEl(3).getBoundingClientRect().top.toFixed(1)}`);
+  d.load("First paragraph.");
+  d.at("First");
+  d.press("Enter");
+  d.press("Backspace");
+  r.check("(214) ⌫ at the pushed paragraph undoes the open paragraph in one press", "First paragraph.", d.text());
+
   // 179: ⇥ never writes spaces nobody can see. In a heading or a quote it does nothing; in code it
   // indents at the caret, to the next two-column stop.
   const tabbed = (text, needle, offset, times) => {

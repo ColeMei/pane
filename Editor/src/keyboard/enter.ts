@@ -72,7 +72,10 @@ export function exitListToParagraph(ctx: LineContext): KeyEdit | null {
 /** 5. In prose, ⏎ is a paragraph break. Declines inside any block where a newline must stay one. */
 export function newParagraph(ctx: LineContext): KeyEdit | null {
   if (ctx.caret.notProse) return null;
-  const insert = ctx.before.trim() === "" ? "\n" : "\n\n";
+  // At the start of a non-empty first line (`|hello`), open a paragraph above it (`\n\n`),
+  // matching `pushHeadingDown` (178) so the gap is a real paragraph rather than an 8px strip (214).
+  const firstLineStart = ctx.selectionEmpty && ctx.line.number === 1 && ctx.atLineStart && ctx.line.text.trim() !== "";
+  const insert = ctx.before.trim() === "" && !firstLineStart ? "\n" : "\n\n";
   return {
     changes: [{ from: ctx.selection.from, to: ctx.selection.to, insert }],
     anchor: ctx.selection.from + insert.length,

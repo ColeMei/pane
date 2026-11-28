@@ -46,10 +46,12 @@ export const cases: Case[] = [
   { name: "…nor on an empty heading", doc: "exits:## |", want: FALLTHROUGH },
   { name: "a quoted list item is not this row's", doc: "exits:> - one\n> - |", want: FALLTHROUGH },
 
-  // 5. A paragraph break (63)
+  // 5. A paragraph break (63, 214)
   { name: "⏎ at the end of prose writes a paragraph break", doc: "para:hello|", want: "hello\n\n|" },
   { name: "⏎ in the middle of prose splits it into two paragraphs", doc: "para:hel|lo", want: "hel\n\n|lo" },
+  { name: "(214) ⏎ at the start of the first paragraph opens a paragraph above it", doc: "para:|hello", want: "\n\n|hello" },
   { name: "⏎ on a blank line writes one newline, not a stack", doc: "para:a\n\n|", want: "a\n\n\n|" },
+  { name: "⏎ at the start of a soft-broken continuation line writes one newline", doc: "para:a\n|b", want: "a\n\n|b" },
   { name: "⏎ with only spaces before the caret writes one newline", doc: "para:a\n  |b", want: "a\n  \n|b" },
   { name: "⏎ inside a list item is not prose", doc: "para:- one|", want: FALLTHROUGH },
   { name: "⏎ inside a quote is not prose", doc: "para:> q|", want: FALLTHROUGH },

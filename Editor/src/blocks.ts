@@ -101,7 +101,12 @@ export function endOfOwnContent(state: EditorState, item: SyntaxNode): number {
 export function paragraphBreakLine(state: EditorState, n: number): boolean {
   const doc = state.doc;
   if (n <= 1 || n >= doc.lines) return false;
-  if (doc.line(n).length !== 0 || doc.line(n - 1).length === 0) return false;
+  if (doc.line(n).length !== 0) return false;
+  // Normally a break sits directly under text (146). When line 1 is an empty paragraph slot opened
+  // above a block (`\n\nHello`, `\n\n# Head`), line 2 is the break separating them (214).
+  const underText = doc.line(n - 1).length !== 0;
+  const underEmptyFirst = n === 2 && doc.line(1).length === 0 && doc.line(3).length !== 0;
+  if (!underText && !underEmptyFirst) return false;
   for (let node: SyntaxNode | null = syntaxTree(state).resolveInner(doc.line(n).from, 1); node; node = node.parent) {
     if (node.name === "FencedCode" || node.name === "CodeBlock") return false;
   }
