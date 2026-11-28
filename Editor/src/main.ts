@@ -475,7 +475,6 @@ const SELECTABLE_BLOCKS = new Set([
   "SetextHeading2",
   "FencedCode",
   "CodeBlock",
-  "HorizontalRule",
   "Table",
   "ListItem",
   "Blockquote",
@@ -504,14 +503,25 @@ function selectBlockThenAll(view: EditorView): boolean {
   // A code block's content is its code: its fences are never drawn either, and a range ending on the
   // closing one left its end on that 8px strip (162). A block with no code has nothing to select.
   const rangeOf = (block: SyntaxNode): { from: number; to: number } | null => {
-    if (block.name !== "FencedCode") return { from: markerSpanEnd(state, state.doc.lineAt(block.from).number), to: block.to };
-    const { first, last, closed } = fencesOf(state, block);
-    const lastCode = closed ? last - 1 : last;
-    if (lastCode <= first) return null;
-    return { from: state.doc.line(first + 1).from, to: state.doc.line(lastCode).to };
+    if (block.name === "FencedCode") {
+      const { first, last, closed } = fencesOf(state, block);
+      const lastCode = closed ? last - 1 : last;
+      if (lastCode <= first) return null;
+      return { from: state.doc.line(first + 1).from, to: state.doc.line(lastCode).to };
+    }
+    // A setext underline (`===` / `---`) is hidden and not a place (151, 215): select its text
+    // lines only, just as `FencedCode` selects its code without fences (162).
+    if (block.name === "SetextHeading1" || block.name === "SetextHeading2") {
+      const mark = block.getChild("HeaderMark");
+      const firstLine = state.doc.lineAt(block.from).number;
+      const lastLine = mark ? state.doc.lineAt(mark.from).number - 1 : state.doc.lineAt(block.to).number;
+      if (lastLine < firstLine) return null;
+      return { from: markerSpanEnd(state, firstLine), to: state.doc.line(lastLine).to };
+    }
+    return { from: markerSpanEnd(state, state.doc.lineAt(block.from).number), to: block.to };
   };
 
-  let best: SyntaxNode | null = null;
+  let best: { from: number; to: number } | null = null;
   for (const bias of [-1, 1] as const) {
     for (let node: SyntaxNode | null = syntaxTree(state).resolveInner(range.head, bias); node; node = node.parent) {
       if (!SELECTABLE_BLOCKS.has(node.name)) continue;
@@ -523,13 +533,17 @@ function selectBlockThenAll(view: EditorView): boolean {
       // past the marker, so comparing node starts made the second press pick the same block again
       // and ⌘A never stepped out.
       if (take.from === range.from && take.to === range.to) continue;
-      if (!best || block.to - block.from < best.to - best.from) best = block;
+      // Check the post-filter selection so `caretPlaces` clamping a candidate back onto `range`
+      // can never trap ⌘A in a loop on the same block (215).
+      const placed = state.update({ selection: one(EditorSelection.range(take.from, take.to)) }).state.selection.main;
+      if (placed.from > range.from || placed.to < range.to) continue;
+      if (placed.from === range.from && placed.to === range.to) continue;
+      if (!best || placed.to - placed.from < best.to - best.from) best = { from: placed.from, to: placed.to };
     }
   }
-  const take = best && rangeOf(best);
-  if (!take) return false;
+  if (!best) return false;
 
-  view.dispatch({ selection: one(EditorSelection.range(take.from, take.to)) });
+  view.dispatch({ selection: one(EditorSelection.range(best.from, best.to)) });
   return true;
 }
 
