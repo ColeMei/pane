@@ -22,6 +22,7 @@ import { syntaxTree } from "@codemirror/language";
 import { buildDecorations, TEXT_STYLE_CLASSES } from "./decorate";
 import { markerSpanEnd, notAPlace } from "./blocks";
 import { pendingPair } from "./format-bar";
+import { isAllowedLinkTarget } from "./link-target";
 import { arrivedByEditAfter, revealPolicy } from "./reveal";
 import { heldReveal, pointerSelect, released } from "./pointer-select";
 import type { SyntaxNode } from "@lezer/common";
@@ -195,6 +196,7 @@ const blankLineClickHandler = EditorView.domEventHandlers({
  */
 export function linkTargetAt(state: EditorState, pos: number): string | null {
   const text = (from: number, to: number) => state.doc.sliceString(from, to);
+  const allowed = (raw: string | null) => (raw !== null && isAllowedLinkTarget(raw) ? raw : null);
 
   for (let node: SyntaxNode | null = syntaxTree(state).resolveInner(pos, 1); node; node = node.parent) {
     // Checked before `Link`, and before the `URL` branch, because an image is the one construct
@@ -203,12 +205,12 @@ export function linkTargetAt(state: EditorState, pos: number): string | null {
 
     if (node.name === "URL") {
       if (node.parent?.name === "Image") return null;
-      return text(node.from, node.to);
+      return allowed(text(node.from, node.to));
     }
 
     if (node.name === "Link" || node.name === "Autolink") {
       const url = node.getChild("URL");
-      return url ? text(url.from, url.to) : referenceTarget(state, node);
+      return allowed(url ? text(url.from, url.to) : referenceTarget(state, node));
     }
   }
   return null;

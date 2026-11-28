@@ -12,6 +12,7 @@
 import { syntaxTree } from "@codemirror/language";
 import { endOfOwnContent } from "./blocks";
 import { pendingPair } from "./format-bar";
+import { isAllowedLinkTarget } from "./link-target";
 import { softBreakLines } from "./list-indent";
 import type { SyntaxNodeRef } from "@lezer/common";
 import { Decoration, type DecorationSet, EditorView, WidgetType } from "@codemirror/view";
@@ -376,9 +377,20 @@ function inlineConstruct(node: SyntaxNodeRef, w: Walk): void {
       ? undefined
       : INLINE_STYLE[name];
   if (inlineClass) {
+    // Only schemes Pane will open carry `.pane-link` (211, amending 138). A disallowed bare URL
+    // or autolink (`xmpp:`, `<ftp://...>`) renders as plain text; a disallowed explicit `[label](url)`
+    // still hides its syntax off the caret's line, just without the link accent.
+    if (name === "URL") {
+      if (!isAllowedLinkTarget(w.doc.sliceString(node.from, node.to))) return;
+    } else if (name === "Autolink") {
+      const url = node.node.getChild("URL");
+      if (!url || !isAllowedLinkTarget(w.doc.sliceString(url.from, url.to))) return;
+    }
     const revealed = w.reveal.touches(node.from, node.to);
     w.inlineRanges.push({ from: node.from, to: node.to, revealed });
-    if (!revealed) {
+    const linkUrl = name === "Link" ? node.node.getChild("URL") : null;
+    const styled = !linkUrl || isAllowedLinkTarget(w.doc.sliceString(linkUrl.from, linkUrl.to));
+    if (!revealed && styled) {
       w.decorations.push(Decoration.mark({ class: inlineClass }).range(node.from, node.to));
     }
     return;
@@ -494,6 +506,8 @@ function marker(node: SyntaxNodeRef, w: Walk): void {
   // block's marks — a heading's hashes, a quote's `>`, a fence and its language — are never
   // shown (151): the block is changed with the keys and the bar, not by editing its marks.
   const owner = w.inlineRanges.find((r) => r.from <= node.from && r.to >= node.to);
+  // A disallowed `Autolink` (e.g. `<ftp://x.com>`) was declined above, so leave its `<` `>` literal (211).
+  if (!owner && parentName === "Autolink") return;
   if (owner ? owner.revealed : false) {
     // Revealed, but muted, so the line reads as text rather than as punctuation.
     w.decorations.push(syntaxMark.range(node.from, node.to));

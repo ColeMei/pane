@@ -1404,18 +1404,23 @@ export function runLinkOpening(view, doc) {
   };
 
   /** ⌘-click at a document offset, and return the target that was sent — or null. */
-  const cmdClickAt = (pos, { meta = true } = {}) => {
+  const cmdClick = (pos, { meta = true } = {}) => {
     sent.length = 0;
     const at = view.coordsAtPos(pos);
-    if (!at) return "no coords";
+    if (!at) return { target: "no coords", head: view.state.selection.main.head };
     const event = new MouseEvent("mousedown", {
-      bubbles: true, cancelable: true, metaKey: meta, button: 0,
+      bubbles: true, cancelable: true, metaKey: meta, button: 0, detail: 1,
       clientX: (at.left + at.right) / 2, clientY: (at.top + at.bottom) / 2,
     });
     view.contentDOM.dispatchEvent(event);
+    document.dispatchEvent(new MouseEvent("mouseup", {
+      bubbles: true, cancelable: true, metaKey: meta, button: 0, detail: 1,
+      clientX: (at.left + at.right) / 2, clientY: (at.top + at.bottom) / 2,
+    }));
     const message = sent.find((m) => m.type === "openLink");
-    return message ? message.target : null;
+    return { target: message ? message.target : null, head: view.state.selection.main.head };
   };
+  const cmdClickAt = (pos, opts) => cmdClick(pos, opts).target;
 
   const DOC = [
     "labelled [Anthropic](https://www.anthropic.com) here",
@@ -1428,6 +1433,7 @@ export function runLinkOpening(view, doc) {
     "shortcut [ref] stop",
     "folded [TEXT][Ref] stop",
     "dangling [text][nope] stop",
+    "disallowed xmpp:a@b.com and <ftp://example.com/file> and [local](file:///etc/passwd) stop",
     "plain prose with no link at all",
     "",
     "[ref]: https://example.com/def",
@@ -1468,6 +1474,20 @@ export function runLinkOpening(view, doc) {
 
   // No definition in the note means no target in the note. Nothing to open, so nothing happens.
   check("a reference with no definition does nothing", null, cmdClickAt(at("text][nope]")));
+
+  // Decision 211: unallowed schemes (`xmpp:`, `ftp:`, `file:`) neither open nor swallow the click
+  // — the caret falls through to where the pointer clicked.
+  for (const [label, needle] of [
+    ["xmpp autolink", "xmpp:a@b.com"],
+    ["ftp angle autolink", "ftp://example.com/file"],
+    ["file markdown link", "local](file:///etc/passwd)"],
+  ]) {
+    view.dispatch({ selection: { anchor: view.state.doc.length } });
+    const res = cmdClick(at(needle));
+    check(`${label} sends nothing (211)`, null, res.target);
+    check(`${label} lets the caret fall through (211)`, true, res.head < view.state.doc.length);
+  }
+  view.dispatch({ selection: { anchor: view.state.doc.length } });
 
   check("prose is not a link", null, cmdClickAt(at("plain prose")));
 
