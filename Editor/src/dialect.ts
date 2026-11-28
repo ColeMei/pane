@@ -87,12 +87,14 @@ const listRule = (name: string, markerSize: (line: Line) => number): BlockParser
       return parse(cx, line);
     },
     // An empty nested marker indented inside a `ListItem` (`1. a\n   - `, `- a\n  1. `) interrupts
-    // the parent item's paragraph just as a same-kind marker already does (216).
+    // the parent item's paragraph just as a same-kind marker already does (216). Requiring both
+    // an empty marker and at least two spaces of matched `basePos` keeps top-level / same-indent
+    // markers (`1. a\n- `, `- Hi\n2. A`, `> 1. a\n> - `) untouched.
     endLeaf(cx, line) {
-      if (container(cx) !== "ListItem" || line.indent < line.baseIndent) return false;
+      if (container(cx) !== "ListItem" || !/[ \t]{2,}$/.test(line.text.slice(0, line.basePos))) return false;
       if (markerEarlierOnLine(line)) return false;
       const size = markerSize(line);
-      return size > 0 && spaced(line, size);
+      return size > 0 && spaced(line, size) && line.skipSpace(line.pos + size) === line.text.length;
     },
   };
 };
