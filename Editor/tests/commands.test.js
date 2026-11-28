@@ -1636,6 +1636,17 @@ export function runPasteLink(view) {
     const res = paste("one\ntwo", 0, 7, "https://example.com");
     check("multi-line selection falls through (212)", "https://example.com", res.doc);
   }
+  {
+    // 218: ⇧⌥⌘V (macOS key="◊", code="KeyV") bypasses URL-to-link wrapping and pastes raw plain text.
+    view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: "read docs now" }, selection: { anchor: 5, head: 9 } });
+    view.contentDOM.dispatchEvent(new KeyboardEvent("keydown", {
+      key: "◊", code: "KeyV", metaKey: true, altKey: true, shiftKey: true, bubbles: true, cancelable: true,
+    }));
+    const event = new Event("paste", { bubbles: true, cancelable: true });
+    Object.defineProperty(event, "clipboardData", { value: { getData: (type) => (type === "text/plain" ? "https://example.com" : "") } });
+    view.contentDOM.dispatchEvent(event);
+    check("⇧⌥⌘V pastes raw URL over selection instead of wrapping (218)", "read https://example.com now", view.state.doc.toString());
+  }
 
   return { checked, failures };
 }

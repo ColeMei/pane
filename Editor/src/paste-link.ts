@@ -45,8 +45,23 @@ function trimmedSingleLine(state: EditorState, from: number, to: number): { from
 }
 
 export function pasteLinkExtension(): Extension {
+  // Set when ⇧⌥⌘V (Paste and Match Style) is pressed so the paste that follows skips URL-to-link
+  // wrapping and lands as literal plain text (218).
+  let plainPasteUntil = 0;
+
   return EditorView.domEventHandlers({
+    keydown(event) {
+      if (event.metaKey && event.altKey && event.shiftKey && (event.code === "KeyV" || event.key.toLowerCase() === "v")) {
+        plainPasteUntil = Date.now() + 400;
+      }
+      return false;
+    },
     paste(event, view) {
+      if (Date.now() < plainPasteUntil) {
+        plainPasteUntil = 0;
+        return false;
+      }
+
       const state = view.state;
       if (state.selection.ranges.length !== 1) return false;
       const range = state.selection.main;
