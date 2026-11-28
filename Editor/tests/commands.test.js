@@ -1174,16 +1174,16 @@ export function runMarkerSelection(view, doc, bar) {
   check("…and ⌘A again takes the item holding it", "a\n  - Hi",
     view.state.doc.sliceString(view.state.selection.main.from, view.state.selection.main.to).trim());
 
-  // 215: ⌘A on a Setext heading selects its text (not the underline), and never loops at EOF.
-  for (const [label, text] of [
-    ["Setext === at EOF", "para\n\nTitle\n==="],
-    ["Setext --- at EOF", "para\n\nTitle\n---"],
-    ["Setext === mid-note", "para\n\nTitle\n===\n\nafter"],
+  // 215 / 219: ⌘A never loops on clamped blocks or `---`/`===` under text.
+  for (const [label, text, firstSel] of [
+    ["=== under text at EOF (plain paragraph, 219)", "para\n\nTitle\n===", "Title\n==="],
+    ["--- under text at EOF (paragraph + rule, 219)", "para\n\nTitle\n---", "Title"],
+    ["--- under text mid-note (paragraph + rule, 219)", "para\n\nTitle\n---\n\nafter", "Title"],
   ]) {
     set(text);
     view.dispatch({ selection: { anchor: text.indexOf("Title") + 2 } });
     selectAll();
-    check(`(215) ⌘A once on ${label} takes its title text only`, "Title",
+    check(`(215) ⌘A once on ${label} takes its block text only`, firstSel,
       view.state.doc.sliceString(view.state.selection.main.from, view.state.selection.main.to));
     selectAll();
     check(`(215) ⌘A twice on ${label} selects the entire note`, text.length,

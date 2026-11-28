@@ -433,6 +433,12 @@ function ruleInputRule(): Extension {
     // empty note is how a YAML frontmatter fence is typed — adding a line under it would break the
     // bytes of something Pane does not interpret and must not damage (121).
     if (line.number === 1) return false;
+    // Closing that same YAML frontmatter fence (`---\ntitle: x\n---`) stays verbatim too (121, 219).
+    if (text === "-" && state.doc.line(1).text.trim() === "---") {
+      let blank = false;
+      for (let m = 2; m < line.number; m++) if (state.doc.line(m).text.trim() === "") { blank = true; break; }
+      if (!blank) return false;
+    }
 
     const after = state.update({ changes: { from, to, insert: text } }).state;
     if (!ruleLine(after, line.number)) return false;

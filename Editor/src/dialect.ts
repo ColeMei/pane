@@ -1,5 +1,5 @@
 /*
- * Pane's markdown: CommonMark and GFM, with three rules of its own — decision 158.
+ * Pane's markdown: CommonMark and GFM, with four rules of its own — decisions 158, 219.
  *
  * The parser is the one reading every part of the app agrees on — what is drawn, where the caret
  * rests, what ⏎ continues, what renumbering counts — so the rules live here and nowhere else. The
@@ -15,6 +15,8 @@
  *      A note's first line is never a rule (159): it separates nothing, and front matter starts so.
  *   3. **A quote holds lists.** Paragraphs, lists and a deeper quote; no heading, rule, fence, code
  *      block, table or HTML.
+ *   4. **No Setext headings (219).** `# ` and ⌥⌘1–3 are the only headings; `---` under text is a
+ *      horizontal rule and `===` stays text.
  *
  * Each built-in block rule is replaced by name with a guard that calls the original, so everything
  * the original does (its node shapes, its continuation lines) is unchanged when the guard lets it
@@ -105,32 +107,6 @@ const orderedSize = (line: Line) => {
   return m ? m[0].length : -1;
 };
 
-/**
- * A setext underline inside a list item or a quote is part of the paragraph above it (158, rule 2).
- *
- * Not done by replacing the built-in setext parser: `isHorizontalRule` checks for that exact object
- * to let a top-level `---` under a paragraph be an underline, and a replacement turns every one of
- * them into a rule. So this runs just before it and takes the line first.
- */
-class ContainedUnderline implements LeafBlockParser {
-  nextLine(cx: BlockContext, line: Line, leaf: LeafBlock): boolean {
-    if (!/^(?:-+|=+)[ \t]*$/.test(line.text.slice(line.pos))) return false;
-    const scrubbed = line.text.slice(line.basePos);
-    leaf.content += "\n" + scrubbed;
-    // `marks` holds the quote markers inside the paragraph; internal, like the rest of this.
-    for (const m of line.markers) (leaf as unknown as { marks: unknown[] }).marks.push(m);
-    cx.nextLine();
-    cx.addLeafElement(
-      leaf,
-      cx.elt("Paragraph", leaf.start, cx.prevLineEnd(), cx.parser.parseInline(leaf.content, leaf.start))
-    );
-    return true;
-  }
-  finish(): boolean {
-    return false;
-  }
-}
-
 const table = originalLeaf("Table");
 const task = originalLeaf("TaskList");
 
@@ -157,6 +133,8 @@ const task = originalLeaf("TaskList");
 }
 
 export const paneDialect: MarkdownConfig = {
+  // No Setext headings (219): `# ` and ⌥⌘1–3 own headings; `---` under text is a rule, `===` is text.
+  remove: ["SetextHeading"],
   parseBlock: [
     {
       name: "ATXHeading",
@@ -207,11 +185,6 @@ export const paneDialect: MarkdownConfig = {
         if (!/[-*+][ \t]+$/.test(before)) return null;
         return task(cx, leaf);
       },
-    },
-    {
-      name: "ContainedUnderline",
-      before: "SetextHeading",
-      leaf: (cx) => (container(cx) ? new ContainedUnderline() : null),
     },
   ],
 };

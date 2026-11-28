@@ -55,6 +55,7 @@ export const cases: Case[] = [
   { name: "a vertical move keeps its column across the break", doc: "column:ab^c\n|\nxyz", want: "abc\n\nxy|z" },
   { name: "…and past a marker span", doc: "column:a^bc\n|- item", want: "abc\n- |item" },
   { name: "a rule going down lands past it", doc: "place:^a\n\n|---\n\nb", want: "a\n\n---\n\n|b" },
-  { name: "a setext underline is not a place either", doc: "place?:Title\n|=====", want: "no" },
+  { name: "(219) `=====` under text is plain text (no Setext headings), so it is a place", doc: "place?:Title\n|=====", want: "yes" },
+  { name: "(219) `---` under text is a horizontal rule, so it is not a place", doc: "place?:Title\n|---", want: "no" },
   { name: "a place stays where it is", doc: "place:te|xt", want: "te|xt" },
 ];

@@ -574,6 +574,21 @@ export function runTypedLists(view, doc) {
   convert("8");
   r.check("(216) switching empty nested number back to bullet keeps parent intact", "- alpha\n  - ", d.text());
 
+  // 220: Pure-typing nested list type switch via ⌫: 1st ⌫ drops only the nested marker, keeping
+  // the indent so typing `- ` / `1. ` / `[] ` starts the new kind at level 2; 2nd ⌫ exits to parent.
+  d.reset();
+  d.type("1. alpha");
+  d.press("Enter"); d.press("Tab"); d.press("Backspace");
+  r.check("(220) 1st ⌫ on empty nested number keeps the indent", "1. alpha\n   ", d.text());
+  d.type("- beta");
+  r.check("(220) typing `- ` after ⌫ makes a level-2 bullet", "1. alpha\n   - beta", d.text());
+  r.check("(220) …rendered at level 2 with a ring bullet", true,
+    i.lineEl(2).classList.contains("pane-line-li-2") && i.lineEl(2).querySelectorAll(".pane-bullet-2").length === 1);
+  d.reset();
+  d.type("1. alpha");
+  d.press("Enter"); d.press("Tab"); d.press("Backspace"); d.press("Backspace");
+  r.check("(220) 2nd ⌫ deletes the indented line back to parent", "1. alpha", d.text());
+
   // --- a marker typed into an item is text (decisions 135, 158) ----------------------------------
   //
   // `1. 1. three` is a nested list to CommonMark, which is never what anybody means by it — a
@@ -1325,11 +1340,15 @@ export function runBlockEdges(view, doc) {
   r.check("a rule at the end of the note gets a line under it (152)", "a\n\n---\n", d.text(), "--- at the end");
   r.check("…and the caret is on it", view.state.doc.lines, view.state.doc.lineAt(head()).number, "--- at the end");
 
-  // And the one case the caret must NOT move: `---` under a line is that line's setext underline,
-  // not a rule, and moving off it would scatter the rest of what they type (151).
+  // 219: No Setext headings — `---` directly under text is a horizontal rule (not H2), and `===`
+  // stays plain text.
   d.reset(); d.type("Title"); d.press("Enter", { shiftKey: true }); d.type("---");
-  r.check("--- under a line is a setext underline, and the caret stays (152)", "Title\n---", d.text(), "Title ⇧⏎ ---");
-  r.check("…on the underline itself", 2, view.state.doc.lineAt(head()).number, "Title ⇧⏎ ---");
+  r.check("(219) `---` under a line is a horizontal rule, not a Setext heading", "Title\n---\n", d.text(), "Title ⇧⏎ ---");
+  r.check("(219) …line 1 stays a plain paragraph (not H2)", false, i.classes(1).includes("pane-line-h2"), i.classes(1));
+  r.check("(219) …line 2 draws as a rule", true, i.classes(2).includes("pane-rule"), i.classes(2));
+  r.check("(219) …and the caret steps below the rule", 3, view.state.doc.lineAt(head()).number, "Title ⇧⏎ ---");
+  d.reset(); d.type("Title"); d.press("Enter", { shiftKey: true }); d.type("===");
+  r.check("(219) `===` under a line stays plain text (not H1)", false, i.classes(1).includes("pane-line-h1"), i.classes(1));
 
   // 159: a note's first line is never a rule. It separates nothing, `---` there is how front matter
   // is typed, and the caret had nowhere to go — it sat on the 0px line, drawn under it, and ⌫ took one
