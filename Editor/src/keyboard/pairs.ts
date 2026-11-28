@@ -131,6 +131,10 @@ function changesOf(plan: { deletions: Region[]; insertAt: number }, insert: stri
 export function keepPairs(): Extension {
   return EditorState.transactionFilter.of((tr: Transaction) => {
     if (!tr.docChanged) return tr;
+    // Never rewrite a transaction mid-composition: WebKit commits or cancels by first deleting the
+    // marked text and then inserting the chosen word, both as `input.type.compose`, and stripping
+    // an "emptied" pair on step 1 drops the markers around what is about to be committed (209).
+    if (tr.isUserEvent("input.type.compose")) return tr;
     if (!tr.isUserEvent("input.type") && !tr.isUserEvent("input.paste") && !tr.isUserEvent("delete")) return tr;
     const changes: { from: number; to: number; insert: string }[] = [];
     tr.changes.iterChanges((fromA, toA, _fromB, _toB, inserted) => changes.push({ from: fromA, to: toA, insert: inserted.toString() }));

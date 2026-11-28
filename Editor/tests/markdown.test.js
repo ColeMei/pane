@@ -3069,6 +3069,51 @@ export async function runComposition(view, doc) {
     r.check("a composition cancelled leaves nothing written (208)", "x\n\n", d.text(), "⌘B n Esc");
     d.type("a");
     r.check("…and the pair still waits for the first character", "x\n\n**a**", d.text(), "⌘B n Esc a");
+
+    // 209: WebKit commits (or cancels) a composition in two `input.type.compose` steps — deleting
+    // the marked text, then inserting the committed word. `keepPairs` used to strip the markers on
+    // step 1 whenever the construct was momentarily empty (mid-line toggles, or replacing a
+    // construct's whole text).
+    const twoStepCommit = async (doc, anchor, headPos, marked, word) => {
+      d.load(doc);
+      view.dispatch({ selection: { anchor, head: headPos } });
+      composing = true;
+      const start = Math.min(anchor, headPos);
+      compose(start, Math.max(anchor, headPos), marked.slice(0, 1));
+      compose(start + 1, start + 1, marked.slice(1));
+      // Step 1: WebKit clears the marked text; step 2: inserts the committed word.
+      compose(start, start + marked.length, "");
+      compose(start, start, word);
+      await end();
+      return d.text();
+    };
+    r.check("mid-line ⌘B then Pinyin keeps its markers (209)", "ab**中**",
+      await twoStepCommit("ab****", 4, 4, "zhong", "中"), "ab**** zhong→中");
+    r.check("mid-line ⌘I then Pinyin keeps its markers (209)", "ab*中*",
+      await twoStepCommit("ab**", 3, 3, "zhong", "中"), "ab** zhong→中");
+    r.check("mid-line ⇧⌘S then Pinyin keeps its markers (209)", "ab~~中~~",
+      await twoStepCommit("ab~~~~", 4, 4, "zhong", "中"), "ab~~~~ zhong→中");
+    r.check("mid-line ⌘E then Pinyin keeps its markers (209)", "ab`中`",
+      await twoStepCommit("ab``", 3, 3, "zhong", "中"), "ab`` zhong→中");
+    r.check("mid-line ⇧⌘M then Pinyin keeps its markers (209)", "ab==中==",
+      await twoStepCommit("ab====", 4, 4, "zhong", "中"), "ab==== zhong→中");
+    r.check("mid-line ⌘U then Pinyin keeps its markers (209)", "ab<u>中</u>",
+      await twoStepCommit("ab<u></u>", 5, 5, "zhong", "中"), "ab<u></u> zhong→中");
+    r.check("mid-line ⌘L then Pinyin keeps its markers (209)", "ab[中]()",
+      await twoStepCommit("ab[]()", 3, 3, "zhong", "中"), "ab[]() zhong→中");
+    r.check("composing over selected text inside bold keeps the markers (209)", "**中**",
+      await twoStepCommit("**ab**", 2, 4, "zhong", "中"), "**[ab]** zhong→中");
+    r.check("composing inside bold between letters keeps both letters (209)", "**a中b**",
+      await twoStepCommit("**ab**", 3, 3, "zhong", "中"), "**a|b** zhong→中");
+
+    // Cancelling a composition inside a mid-line empty pair leaves the pair intact.
+    d.load("ab****");
+    view.dispatch({ selection: { anchor: 4 } });
+    composing = true;
+    compose(4, 4, "z"); compose(5, 5, "h"); compose(4, 6, "");
+    await end();
+    r.check("cancelling Pinyin inside mid-line ⌘B keeps the empty pair (209)", "ab****", d.text(), "ab**** zh Esc");
+
     delete view.composing; delete view.compositionStarted;
   }
 

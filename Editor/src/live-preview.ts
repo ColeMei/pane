@@ -29,10 +29,14 @@ import {
   type EditorState,
   type Extension,
   RangeSet,
+  StateEffect,
   StateField,
   Transaction,
 } from "@codemirror/state";
 import { type DecorationSet, EditorView, ViewPlugin, type ViewUpdate } from "@codemirror/view";
+
+/** Dispatched after `compositionend` so decorations catch up even when Safari sends no update (209). */
+const compositionEnded = StateEffect.define<null>();
 
 /** Whether the caret got where it is by typing — see `arrivedByEditAfter`. Module state: one editor. */
 let caretArrivedByEdit = false;
@@ -42,6 +46,7 @@ const livePreviewPlugin = ViewPlugin.fromClass(
     decorations: DecorationSet;
     /** The decorations the caret may not stand inside: all of them but the text styles (168). */
     atoms: DecorationSet;
+    wasComposing = false;
 
     constructor(view: EditorView) {
       this.decorations = buildDecorations(view, revealPolicy(view.state, view.hasFocus, caretArrivedByEdit, heldReveal()));
@@ -65,9 +70,24 @@ const livePreviewPlugin = ViewPlugin.fromClass(
         caretArrivedByEdit
       );
 
+      // Hold the decoration DOM steady while an input method composes (209): rebuilding mark spans
+      // mid-composition splits or removes nodes around WebKit's marked text. Map existing ranges
+      // through the edit and rebuild once the composition ends.
+      if (update.view.composing) {
+        this.wasComposing = true;
+        if (update.docChanged) {
+          this.decorations = this.decorations.map(update.changes);
+          this.atoms = atomsOf(this.decorations);
+        }
+        return;
+      }
+      const ended = this.wasComposing;
+      this.wasComposing = false;
+
       // Selection is in the list because moving the caret onto a line reveals its source. That is
       // the feature, and it is also why this must stay cheap.
       if (
+        ended ||
         update.docChanged ||
         update.selectionSet ||
         update.viewportChanged ||
@@ -80,7 +100,7 @@ const livePreviewPlugin = ViewPlugin.fromClass(
         pendingPair(update.startState) !== pendingPair(update.state) ||
         syntaxTree(update.startState) !== syntaxTree(update.state) ||
         // A drag held the reveal still (207); its release lets it catch up.
-        update.transactions.some((tr) => tr.effects.some((effect) => effect.is(released)))
+        update.transactions.some((tr) => tr.effects.some((effect) => effect.is(released) || effect.is(compositionEnded)))
       ) {
         this.decorations = buildDecorations(update.view, revealPolicy(update.state, update.view.hasFocus, caretArrivedByEdit, heldReveal()));
         this.atoms = atomsOf(this.decorations);
@@ -372,6 +392,14 @@ const rangedSelectionAttribute = EditorView.editorAttributes.of((view) => {
 export function livePreview(openLink: (target: string) => void): Extension {
   return [
     livePreviewPlugin,
+    EditorView.domEventHandlers({
+      compositionend: (_event, view) => {
+        setTimeout(() => {
+          if (!view.composing) view.dispatch({ effects: compositionEnded.of(null) });
+        }, 80);
+        return false;
+      },
+    }),
     rangedSelectionAttribute,
     blankLineClickHandler,
     taskClickHandler,
