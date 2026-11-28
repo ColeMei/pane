@@ -71,6 +71,9 @@ export function mountSwitcher(options: SwitcherOptions) {
   let deleted: NoteSummary[] = [];
   /** Whether this opening has told Swift how tall it wants the pane — see `reportHeight`. */
   let heightReported = false;
+  /** Suppresses premature queries while an input method is composing raw letters (213). */
+  let composingQuery = false;
+  let lastQuery = "";
 
   function isOpen(): boolean {
     return pane.hasAttribute("data-switcher");
@@ -80,6 +83,8 @@ export function mountSwitcher(options: SwitcherOptions) {
     pane.setAttribute("data-switcher", "");
     search.value = "";
     query = "";
+    lastQuery = "";
+    composingQuery = false;
     selected = 0;
     search.focus();
     heightReported = false;
@@ -426,14 +431,33 @@ export function mountSwitcher(options: SwitcherOptions) {
 
   // ---- Events -------------------------------------------------------------------------------
 
-  search.addEventListener("input", () => {
+  function submitQuery(): void {
+    const value = search.value;
+    if (value === lastQuery) return;
+    lastQuery = value;
     selected = 0;
     if (mode === "deleted") {
-      query = search.value;
+      query = value;
       applyQuery();
     } else {
-      options.onQuery(search.value);
+      options.onQuery(value);
     }
+  }
+
+  // Wait for an input method to commit before querying, so typing Pinyin does not flash
+  // "No notes match 'ni hao'" on every keystroke (213).
+  search.addEventListener("compositionstart", () => {
+    composingQuery = true;
+  });
+
+  search.addEventListener("compositionend", () => {
+    composingQuery = false;
+    submitQuery();
+  });
+
+  search.addEventListener("input", () => {
+    if (composingQuery) return;
+    submitQuery();
   });
 
   search.addEventListener("keydown", (event) => {

@@ -637,5 +637,57 @@ export function run(view, bar, doc) {
     }
   }
 
+  // ---- (213) ⌘P holds search during IME composition, and CJK snippets keep the hit in frame ----
+  {
+    const queries = [];
+    const host = (window.webkit ??= {});
+    const handlers = (host.messageHandlers ??= {});
+    const real = handlers.pane;
+    handlers.pane = {
+      postMessage: (m) => {
+        if (m.type === "requestNotes") queries.push(m.query);
+        real?.postMessage?.(m);
+      },
+    };
+
+    openWith(6);
+    queries.length = 0;
+    search.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true, data: "" }));
+    search.value = "ni hao";
+    search.dispatchEvent(new Event("input", { bubbles: true }));
+    check("(213) ⌘P sends no query while Pinyin is composing", "", queries.join(","), queries.length === 0);
+
+    search.value = "你好";
+    search.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "你好" }));
+    search.dispatchEvent(new Event("input", { bubbles: true }));
+    check("(213) ⌘P queries once with the committed Chinese text", "你好", queries.join(","), queries.length === 1 && queries[0] === "你好");
+
+    // A 12-character CJK lead (matching PaneKit's 24-column budget) keeps the highlighted match
+    // completely inside the row's visible preview box, never clipped past the right ellipsis.
+    window.paneHost.showNotes([
+      {
+        filename: "2026-11-28-1000-cjk.md",
+        title: "中文笔记标题",
+        time: "now",
+        preview: "",
+        match: { pre: "…" + "甲".repeat(12), hit: "目标词", post: "乙".repeat(24) + "…" },
+      },
+    ], 1, "目标词");
+    const preview = list.querySelector(".switcher__preview");
+    const match = list.querySelector(".switcher__match");
+    const pb = preview.getBoundingClientRect();
+    const mb = match.getBoundingClientRect();
+    check(
+      "(213) a CJK body match sits visibly inside the preview box",
+      `match right <= preview right (${Math.round(pb.right)}px)`,
+      `match ${Math.round(mb.left)}..${Math.round(mb.right)}px inside ${Math.round(pb.left)}..${Math.round(pb.right)}px`,
+      mb.width > 0 && mb.left >= pb.left - 1 && mb.right <= pb.right + 1
+    );
+
+    if (real) handlers.pane = real;
+    else delete handlers.pane;
+    press("Escape");
+  }
+
   return { checked, failures };
 }

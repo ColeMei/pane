@@ -312,10 +312,33 @@ public enum NoteSearch {
         public var snippet: SwitcherRow.Match?
     }
 
-    /// Characters of context either side of a body hit. Enough for the phrase to make sense on a
-    /// 460 px row without wrapping to a second line.
+    /// Visual-column budget either side of a body hit: narrow characters count as 1, East Asian
+    /// wide/fullwidth characters as 2, so CJK snippets lead with ~12 characters instead of 24 wide
+    /// glyphs that would push the highlighted hit past the right ellipsis of a 460 px row (213).
     static let snippetLead = 24
     static let snippetTrail = 48
+
+    /// Approximate display column width in a proportional UI font: 2 for CJK/Kana/Hangul/fullwidth
+    /// scalars, 1 otherwise (213).
+    static func displayWidth(of character: Character) -> Int {
+        guard let scalar = character.unicodeScalars.first else { return 1 }
+        let v = scalar.value
+        if (0x1100...0x115F).contains(v) ||
+           (0x2E80...0x303E).contains(v) ||
+           (0x3041...0x33FF).contains(v) ||
+           (0x3400...0x4DBF).contains(v) ||
+           (0x4E00...0x9FFF).contains(v) ||
+           (0xAC00...0xD7A3).contains(v) ||
+           (0xF900...0xFAFF).contains(v) ||
+           (0xFE10...0xFE6F).contains(v) ||
+           (0xFF01...0xFF60).contains(v) ||
+           (0xFFE0...0xFFE6).contains(v) ||
+           (0x20000...0x2FFFD).contains(v) ||
+           (0x30000...0x3FFFD).contains(v) {
+            return 2
+        }
+        return 1
+    }
 
     public static func match(record: NoteRecord, query: String) -> Hit? {
         // A title hit always beats a body hit, and keeps the first-line preview: the row already
@@ -408,8 +431,22 @@ public enum NoteSearch {
         guard let start else { return nil }
 
         let end = start + pattern.count
-        let preStart = max(0, start - snippetLead)
-        let postEnd = min(chars.count, end + snippetTrail)
+        var preStart = start
+        var leadWidth = 0
+        while preStart > 0 {
+            let w = displayWidth(of: chars[preStart - 1])
+            if leadWidth + w > snippetLead { break }
+            leadWidth += w
+            preStart -= 1
+        }
+        var postEnd = end
+        var trailWidth = 0
+        while postEnd < chars.count {
+            let w = displayWidth(of: chars[postEnd])
+            if trailWidth + w > snippetTrail { break }
+            trailWidth += w
+            postEnd += 1
+        }
 
         var pre = String(chars[preStart..<start])
         var post = String(chars[end..<postEnd])
@@ -435,10 +472,23 @@ public enum NoteSearch {
         guard let range = text.range(of: query, options: [.caseInsensitive, .diacriticInsensitive]) else {
             return nil
         }
-        let preStart = text.index(range.lowerBound, offsetBy: -snippetLead, limitedBy: text.startIndex)
-            ?? text.startIndex
-        let postEnd = text.index(range.upperBound, offsetBy: snippetTrail, limitedBy: text.endIndex)
-            ?? text.endIndex
+        var preStart = range.lowerBound
+        var leadWidth = 0
+        while preStart > text.startIndex {
+            let prev = text.index(before: preStart)
+            let w = displayWidth(of: text[prev])
+            if leadWidth + w > snippetLead { break }
+            leadWidth += w
+            preStart = prev
+        }
+        var postEnd = range.upperBound
+        var trailWidth = 0
+        while postEnd < text.endIndex {
+            let w = displayWidth(of: text[postEnd])
+            if trailWidth + w > snippetTrail { break }
+            trailWidth += w
+            postEnd = text.index(after: postEnd)
+        }
 
         var pre = collapseWhitespace(String(text[preStart..<range.lowerBound]))
         var post = collapseWhitespace(String(text[range.upperBound..<postEnd]))

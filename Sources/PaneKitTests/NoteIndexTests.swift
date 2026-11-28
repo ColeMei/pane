@@ -107,5 +107,37 @@ func runNoteIndexTests() {
             Check.equal(row(index, name)?.title, "Real Title", "the title survives the eviction")
             Check.expect(row(index, name)?.text != nil, "and so does the body")
         }
+
+        Check.test("CJK body snippets budget lead and trail by display width (213)") {
+            let lead = String(repeating: "甲", count: 30)
+            let trail = String(repeating: "乙", count: 40)
+            let record = NoteRecord(
+                filename: "2026-11-28-1000-cjk.md",
+                modified: Date(),
+                title: "笔记",
+                preview: "",
+                text: "笔记\n\n\(lead)目标词\(trail)\n"
+            )
+            let hit = NoteSearch.match(record: record, query: "目标词")
+            Check.expect(hit?.snippet != nil, "Chinese body phrase matches")
+            if let m = hit?.snippet {
+                Check.equal(m.hit, "目标词")
+                // 24-column budget / 2 columns per CJK char = 12 leading chars (+ leading ellipsis).
+                Check.equal(m.pre, "…" + String(repeating: "甲", count: 12), "CJK lead fits in 24 columns")
+                Check.equal(m.post, String(repeating: "乙", count: 24) + "…", "CJK trail fits in 48 columns")
+            }
+
+            // Latin snippets keep the full 24/48 narrow character budget unchanged.
+            let latin = NoteRecord(
+                filename: "2026-11-28-1001-en.md",
+                modified: Date(),
+                title: "English",
+                preview: "",
+                text: "English\n\n" + String(repeating: "a", count: 40) + "target" + String(repeating: "b", count: 60) + "\n"
+            )
+            let latinHit = NoteSearch.match(record: latin, query: "target")
+            Check.equal(latinHit?.snippet?.pre, "…" + String(repeating: "a", count: 24))
+            Check.equal(latinHit?.snippet?.post, String(repeating: "b", count: 48) + "…")
+        }
     }
 }
