@@ -1182,7 +1182,7 @@ export function run(view, bar, doc) {
   let checked = 0;
 
   for (const suite of [runUndo, runRenumber, runLayout, runBackspace, runTooltips, runListKinds,
-                       runFooterCount, runLinkOpening, runMarkerSelection, runFindSurvives,
+                       runFooterCount, runLinkOpening, runPasteLink, runMarkerSelection, runFindSurvives,
                        runCaretToggles]) {
     const result = suite(view, doc, bar);
     checked += result.checked;
@@ -1548,5 +1548,78 @@ export function runLinkOpening(view, doc) {
   }
 
   handlers.pane = real;
+  return { checked, failures };
+}
+
+/** Pasting an HTTP(S) URL over a single-line selection turns it into `[label](url)` — decision 212. */
+export function runPasteLink(view) {
+  const failures = [];
+  let checked = 0;
+  const check = (name, want, got) => {
+    checked += 1;
+    if (got !== want) failures.push({ case: `paste-link · ${name}`, want, got });
+  };
+
+  const paste = (doc, from, to, text) => {
+    view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: doc }, selection: { anchor: from, head: to } });
+    const event = new Event("paste", { bubbles: true, cancelable: true });
+    Object.defineProperty(event, "clipboardData", { value: { getData: (type) => (type === "text/plain" ? text : "") } });
+    view.contentDOM.dispatchEvent(event);
+    return { doc: view.state.doc.toString(), head: view.state.selection.main.head, prevented: event.defaultPrevented };
+  };
+
+  {
+    const res = paste("read the docs now", 9, 13, "https://example.com");
+    check("plain word becomes a markdown link (212)", "read the [docs](https://example.com) now", res.doc);
+    check("caret lands after closing paren (212)", "read the [docs](https://example.com)".length, res.head);
+    check("paste event was handled (212)", true, res.prevented);
+    view.contentDOM.dispatchEvent(new KeyboardEvent("keydown", { key: "z", metaKey: true, keyCode: 90, bubbles: true, cancelable: true }));
+    check("⌘Z undoes the link paste in one step (212)", "read the docs now", view.state.doc.toString());
+  }
+  {
+    const res = paste("read docs now", 5, 10, "  https://example.com/a  ");
+    check("outer spaces stay outside the link brackets (212)", "read [docs](https://example.com/a) now", res.doc);
+  }
+  {
+    const res = paste("# Title", 0, 7, "https://example.com");
+    check("heading markers stay outside the link (212)", "# [Title](https://example.com)", res.doc);
+  }
+  {
+    const res = paste("- item", 0, 6, "https://example.com");
+    check("list markers stay outside the link (212)", "- [item](https://example.com)", res.doc);
+  }
+  {
+    const res = paste("plain word", 5, 5, "https://example.com");
+    check("empty caret falls through to normal paste (212)", "plainhttps://example.com word", res.doc);
+  }
+  {
+    const res = paste("word", 0, 4, "not a url");
+    check("non-URL clipboard falls through (212)", "not a url", res.doc);
+  }
+  {
+    const res = paste("word", 0, 4, "file:///etc/passwd");
+    check("non-http scheme falls through (212)", "file:///etc/passwd", res.doc);
+  }
+  {
+    const res = paste("```\ncode\n```", 4, 8, "https://example.com");
+    check("inside fenced code falls through (212)", "```\nhttps://example.com\n```", res.doc);
+  }
+  {
+    const res = paste("see `code`", 5, 9, "https://example.com");
+    check("inside inline code falls through (212)", "see `https://example.com`", res.doc);
+  }
+  {
+    const res = paste("[old](https://a.com)", 1, 4, "https://b.com");
+    check("inside an existing link falls through (212)", "[https://b.com](https://a.com)", res.doc);
+  }
+  {
+    const res = paste("https://old.com", 0, 15, "https://new.com");
+    check("URL over selected URL falls through to replace (212)", "https://new.com", res.doc);
+  }
+  {
+    const res = paste("one\ntwo", 0, 7, "https://example.com");
+    check("multi-line selection falls through (212)", "https://example.com", res.doc);
+  }
+
   return { checked, failures };
 }

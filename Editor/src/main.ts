@@ -64,6 +64,7 @@ import { openAbove, openAboveLeft, openBelow, openBelowRight } from "./keyboard/
 import { moveBlockDown, moveBlockUp, nothing, selectBlockEnd, selectBlockStart } from "./keyboard/move-block";
 import { shiftTab, tab } from "./keyboard/tab";
 import { caretBlankLineSlack, livePreview } from "./live-preview";
+import { pasteLinkExtension } from "./paste-link";
 import { renumberOrderedLists } from "./renumber";
 import { paneDialect } from "./dialect";
 import { mountSwitcher, type NoteSummary } from "./switcher";
@@ -645,12 +646,15 @@ function baseExtensions(): Extension[] {
     // `addKeymap: false`: the default Enter makes a list loose instead of exiting it (`keyboard/enter.ts`).
     // `autoCloseTags: false`: a typed `<div>` gained a second `</div>`, breaking decision 5
     // (decision 108, amended 2026-09-17).
+    // `pasteURLAsLink: false`: CodeMirror's built-in paste wraps multi-line selections and leaves
+    // the caret on `]` instead of after `)`; `pasteLinkExtension` owns this with Pane's rules (212).
     markdown({
       base: markdownLanguage,
       // Pane's three rules over CommonMark: markers wait for their space, an item holds text, a
       // quote holds lists (158).
       extensions: paneDialect,
       addKeymap: false,
+      pasteURLAsLink: false,
       htmlTagLanguage: html({ matchClosingTags: false, autoCloseTags: false }),
     }),
 
@@ -680,6 +684,8 @@ function baseExtensions(): Extension[] {
     placeholder("Start writing…"),
     // First among the input rules: a pair waiting at a line start takes the first character (148).
     pendingWrapExtension(),
+    // Pasting a URL over selected text turns it into a markdown link (212).
+    pasteLinkExtension(),
     checkboxInputRule(),
     bulletInputRule(),
     // The character that completes `---` also steps the caret off the rule it just made (152).
