@@ -291,7 +291,8 @@ public enum PanelGeometry {
     ///
     /// On macOS, `NSScreen.visibleFrame` continues to subtract the Dock's strip even in a
     /// fullscreen Space where the Dock is hidden. In normal desktop Spaces — or whenever the Dock
-    /// itself is on-screen on this display — `visibleFrame` is returned untouched.
+    /// itself is on-screen on this display, or has no Dock reservation at all (auto-hide on) —
+    /// `visibleFrame` is returned untouched.
     ///
     /// All rectangles are in AppKit screen coordinates (bottom-left origin, y up).
     public static func effectiveVisibleFrame(
@@ -301,24 +302,31 @@ public enum PanelGeometry {
         dockVisibleOnScreen: Bool
     ) -> CGRect {
         let tolerance: CGFloat = 2
-        // If no Dock inset is reserved (e.g. Dock auto-hide), visibleFrame already reaches the
-        // bottom and sides; only check fullscreen when a Dock strip is subtracted or a window
-        // covers the full display.
+        // If the Dock is on-screen on this display, we are on a normal desktop Space.
         guard !dockVisibleOnScreen else { return visibleFrame }
 
-        let fullscreenWindow = onScreenNormalWindows.first { w in
-            w.minX <= screenFrame.minX + tolerance
-                && w.maxX >= screenFrame.maxX - tolerance
-                && w.minY <= screenFrame.minY + tolerance
-                && w.height >= visibleFrame.height - tolerance
-                && (w.maxY >= screenFrame.maxY - tolerance || w.minY < visibleFrame.minY - tolerance
-                    || w.minX < visibleFrame.minX - tolerance || w.maxX > visibleFrame.maxX + tolerance)
-        }
-        guard let fullscreenWindow else { return visibleFrame }
+        // If visibleFrame already reaches the bottom and both sides of the display (e.g. Dock
+        // auto-hide is on), there is no phantom Dock reservation to release. Returning early also
+        // prevents full-screen desktop overlays from stripping the menu bar inset.
+        let hasDockInset = visibleFrame.minY > screenFrame.minY + tolerance
+            || visibleFrame.minX > screenFrame.minX + tolerance
+            || visibleFrame.maxX < screenFrame.maxX - tolerance
+        guard hasDockInset else { return visibleFrame }
 
-        // Keep the top edge below the menu bar if the fullscreen window stops beneath it (notch or
+        // Match any opaque normal-layer window with fullscreen height that extends into the Dock
+        // reservation strip (covers both single-app fullscreen and Split View fullscreen).
+        let fullscreenWindows = onScreenNormalWindows.filter { w in
+            w.height >= visibleFrame.height - tolerance
+                && (w.minY < visibleFrame.minY - tolerance
+                    || w.minX < visibleFrame.minX - tolerance
+                    || w.maxX > visibleFrame.maxX + tolerance)
+        }
+        guard !fullscreenWindows.isEmpty else { return visibleFrame }
+
+        // Keep the top edge below the menu bar if fullscreen windows stop beneath it (notch or
         // "Always show menu bar in full screen"); otherwise use the full display height.
-        let topY = fullscreenWindow.maxY >= screenFrame.maxY - tolerance
+        let highestTop = fullscreenWindows.map(\.maxY).max() ?? visibleFrame.maxY
+        let topY = highestTop >= screenFrame.maxY - tolerance
             ? screenFrame.maxY
             : visibleFrame.maxY
         return CGRect(
@@ -326,6 +334,135 @@ public enum PanelGeometry {
             y: screenFrame.minY,
             width: screenFrame.width,
             height: topY - screenFrame.minY
+        )
+    }
+
+    /// Which edges of a borderless resizable panel a pointer drag is resizing (221).
+    public struct ResizeEdges: OptionSet, Equatable, Sendable {
+        public let rawValue: Int
+        public init(rawValue: Int) { self.rawValue = rawValue }
+
+        public static let left   = ResizeEdges(rawValue: 1 << 0)
+        public static let right  = ResizeEdges(rawValue: 1 << 1)
+        public static let bottom = ResizeEdges(rawValue: 1 << 2)
+        public static let top    = ResizeEdges(rawValue: 1 << 3)
+    }
+
+    /// Returns the resize edges hit at `localPoint` (window coordinates, y up) when that drag
+    /// would be blocked by macOS's phantom Dock reservation in a fullscreen Space (221).
+    /// Returns empty on normal desktop Spaces or on edges/interior that AppKit already handles.
+    public static func fullscreenBlockedResizeEdges(
+        at localPoint: CGPoint,
+        in windowSize: CGSize,
+        visibleFrame: CGRect,
+        effectiveVisibleFrame: CGRect,
+        edgeMargin: CGFloat = 5,
+        cornerMargin: CGFloat = 14
+    ) -> ResizeEdges {
+        let tolerance: CGFloat = 2
+        var blocked: ResizeEdges = []
+        if effectiveVisibleFrame.minY < visibleFrame.minY - tolerance { blocked.insert(.bottom) }
+        if effectiveVisibleFrame.minX < visibleFrame.minX - tolerance { blocked.insert(.left) }
+        if effectiveVisibleFrame.maxX > visibleFrame.maxX + tolerance { blocked.insert(.right) }
+        guard !blocked.isEmpty else { return [] }
+
+        // Require the pointer to sit within the window's border halo on both axes.
+        guard localPoint.x >= -edgeMargin,
+              localPoint.x <= windowSize.width + edgeMargin,
+              localPoint.y >= -edgeMargin,
+              localPoint.y <= windowSize.height + edgeMargin
+        else { return [] }
+
+        var hit: ResizeEdges = []
+        if abs(localPoint.y) <= edgeMargin { hit.insert(.bottom) }
+        if abs(localPoint.y - windowSize.height) <= edgeMargin { hit.insert(.top) }
+        if abs(localPoint.x) <= edgeMargin { hit.insert(.left) }
+        if abs(localPoint.x - windowSize.width) <= edgeMargin { hit.insert(.right) }
+        guard !hit.isEmpty else { return [] }
+
+        // Widen corner grabs to match AppKit's diagonal resize zones.
+        if hit.contains(.bottom) || hit.contains(.top) {
+            if localPoint.x <= cornerMargin { hit.insert(.left) }
+            else if localPoint.x >= windowSize.width - cornerMargin { hit.insert(.right) }
+        }
+        if hit.contains(.left) || hit.contains(.right) {
+            if localPoint.y <= cornerMargin { hit.insert(.bottom) }
+            else if localPoint.y >= windowSize.height - cornerMargin { hit.insert(.top) }
+        }
+
+        return hit.isDisjoint(with: blocked) ? [] : hit
+    }
+
+    /// Computes a resized frame during a fullscreen edge drag, keeping opposite edges anchored and
+    /// clamping to `minSize`, `maxSize`, and `bounds` (221).
+    public static func resizedFrame(
+        from startFrame: CGRect,
+        edges: ResizeEdges,
+        delta: CGSize,
+        minSize: CGSize = CGSize(width: minimumWidth, height: minimumHeight),
+        maxSize: CGSize = CGSize(width: maximumWidth, height: maximumHeight),
+        bounds: CGRect
+    ) -> CGRect {
+        var minX = startFrame.minX
+        var maxX = startFrame.maxX
+        var minY = startFrame.minY
+        var maxY = startFrame.maxY
+
+        if edges.contains(.bottom) {
+            let lowest = max(bounds.minY, maxY - maxSize.height)
+            let highest = maxY - minSize.height
+            minY = min(max(startFrame.minY + delta.height, lowest), highest)
+        }
+        if edges.contains(.top) {
+            let lowest = minY + minSize.height
+            let highest = min(bounds.maxY, minY + maxSize.height)
+            maxY = min(max(startFrame.maxY + delta.height, lowest), highest)
+        }
+        if edges.contains(.left) {
+            let leftmost = max(bounds.minX, maxX - maxSize.width)
+            let rightmost = maxX - minSize.width
+            minX = min(max(startFrame.minX + delta.width, leftmost), rightmost)
+        }
+        if edges.contains(.right) {
+            let leftmost = minX + minSize.width
+            let rightmost = min(bounds.maxX, minX + maxSize.width)
+            maxX = min(max(startFrame.maxX + delta.width, leftmost), rightmost)
+        }
+
+        return CGRect(
+            x: minX.rounded(),
+            y: minY.rounded(),
+            width: (maxX - minX).rounded(),
+            height: (maxY - minY).rounded()
+        )
+    }
+
+    /// Adjusts a manually sized pane (`autoSizing == false`) for overlays without shrinking a
+    /// user-positioned bottom edge upward to satisfy `bottomMargin` (221).
+    public static func manualAdjustedFrame(
+        from current: CGRect,
+        toDesiredHeight desired: CGFloat,
+        visibleFrame: CGRect
+    ) -> CGRect {
+        if abs(desired - current.height) < 1 { return current }
+        let topY = current.maxY
+        let clampedDesired = max(minimumHeight, min(maximumHeight, desired))
+        let targetHeight: CGFloat
+        if clampedDesired < current.height {
+            // Shrinking back down (e.g. closing an overlay) moves the bottom edge upward, so it
+            // never pushes closer to the screen edge.
+            targetHeight = clampedDesired
+        } else {
+            // Growing (e.g. opening an overlay on a short pane) respects the screen ceiling, but
+            // never shrinks a pane that is already taller than `maxHeight`.
+            let cap = max(current.height, maxHeight(topY: topY, visibleFrame: visibleFrame))
+            targetHeight = min(clampedDesired, cap)
+        }
+        return CGRect(
+            x: current.minX,
+            y: (topY - targetHeight).rounded(),
+            width: current.width,
+            height: targetHeight.rounded()
         )
     }
 

@@ -1353,22 +1353,28 @@ final class PaneController: NSObject {
         // reports a new content height, this sets the frame back, the observer fires again. The pane
         // flickers between the two answers for as long as the mouse is down. The drag's own height
         // is taken in `windowDidEndLiveResize`, so nothing is lost by staying out of the way.
-        guard !panel.inLiveResize else { return }
+        guard !panel.isResizing else { return }
         guard let screen = panel.screen ?? NSScreen.main else { return }
         let current = panel.rememberedFrame ?? panel.frame
+        let effective = PanePanel.effectiveVisibleFrame(for: screen)
 
-        // When auto-sizing is off and no overlay needs extra room, respect the user's manual size
-        // and position untouched — do not shrink the pane upward away from the screen edge (221).
-        if !paneState.autoSizing && !switcherIsOpen && !actionsIsOpen
-            && abs(desired - current.height) < 1
-        {
+        // When auto-sizing is off, keep a manually positioned pane put — including while opening
+        // or closing ⌘P / ⌘K — instead of shrinking it upward by `bottomMargin` (221).
+        if !paneState.autoSizing {
+            let next = PanelGeometry.manualAdjustedFrame(
+                from: current,
+                toDesiredHeight: desired,
+                visibleFrame: effective
+            )
+            guard abs(next.height - current.height) >= 1 else { return }
+            panel.applyHeight(next)
             return
         }
 
         let growth = PanelGeometry.grown(
             from: current,
             toContentHeight: desired,
-            visibleFrame: PanePanel.effectiveVisibleFrame(for: screen)
+            visibleFrame: effective
         )
         guard abs(growth.frame.height - current.height) >= 1 else { return }
         panel.applyHeight(growth.frame)

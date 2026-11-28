@@ -487,16 +487,89 @@ func runPaneWidthTests() {
             Check.equal(effective, withDock)
         }
 
-        Check.test("auto-hidden Dock on desktop with maximized window keeps menu bar inset (221)") {
-            let full = CGRect(x: 0, y: 0, width: 1920, height: 1080)
-            let visible = CGRect(x: 0, y: 0, width: 1920, height: 1050)
+        Check.test("auto-hidden Dock on desktop with full-screen overlay keeps menu bar inset (221)") {
+            let full = CGRect(x: 0, y: 0, width: 1512, height: 982)
+            let visible = CGRect(x: 0, y: 0, width: 1512, height: 948)
+            // Even if an opaque window covers the whole screen, Dock auto-hide has no Dock inset.
             let effective = PanelGeometry.effectiveVisibleFrame(
                 screenFrame: full,
                 visibleFrame: visible,
-                onScreenNormalWindows: [visible],
+                onScreenNormalWindows: [full],
                 dockVisibleOnScreen: false
             )
             Check.equal(effective, visible)
+        }
+
+        Check.test("Split View fullscreen releases phantom bottom Dock reservation (221)") {
+            let full = CGRect(x: 0, y: 0, width: 1512, height: 982)
+            let withDock = CGRect(x: 0, y: 67, width: 1512, height: 881) // maxY = 948
+            let leftHalf = CGRect(x: 0, y: 0, width: 750, height: 948)
+            let rightHalf = CGRect(x: 762, y: 0, width: 750, height: 948)
+            let effective = PanelGeometry.effectiveVisibleFrame(
+                screenFrame: full,
+                visibleFrame: withDock,
+                onScreenNormalWindows: [leftHalf, rightHalf],
+                dockVisibleOnScreen: false
+            )
+            Check.equal(effective, CGRect(x: 0, y: 0, width: 1512, height: 948))
+        }
+
+        Check.test("fullscreenBlockedResizeEdges triggers on bottom edge/corners only in fullscreen (221)") {
+            let withDock = CGRect(x: 0, y: 67, width: 1512, height: 881)
+            let effective = CGRect(x: 0, y: 0, width: 1512, height: 949)
+            let size = CGSize(width: 460, height: 400)
+            Check.equal(
+                PanelGeometry.fullscreenBlockedResizeEdges(
+                    at: CGPoint(x: 200, y: 1), in: size, visibleFrame: withDock, effectiveVisibleFrame: effective
+                ),
+                .bottom
+            )
+            Check.equal(
+                PanelGeometry.fullscreenBlockedResizeEdges(
+                    at: CGPoint(x: 8, y: 1), in: size, visibleFrame: withDock, effectiveVisibleFrame: effective
+                ),
+                [.bottom, .left]
+            )
+            Check.equal(
+                PanelGeometry.fullscreenBlockedResizeEdges(
+                    at: CGPoint(x: 200, y: 200), in: size, visibleFrame: withDock, effectiveVisibleFrame: effective
+                ),
+                []
+            )
+            Check.equal(
+                PanelGeometry.fullscreenBlockedResizeEdges(
+                    at: CGPoint(x: 200, y: 1), in: size, visibleFrame: withDock, effectiveVisibleFrame: withDock
+                ),
+                []
+            )
+        }
+
+        Check.test("resizedFrame drags bottom edge down to fullscreen bottom while anchoring top (221)") {
+            let start = CGRect(x: 200, y: 200, width: 460, height: 400)
+            let bounds = CGRect(x: 0, y: 0, width: 1512, height: 949)
+            let resized = PanelGeometry.resizedFrame(
+                from: start,
+                edges: .bottom,
+                delta: CGSize(width: 0, height: -220),
+                bounds: bounds
+            )
+            Check.equal(resized, CGRect(x: 200, y: 0, width: 460, height: 600))
+        }
+
+        Check.test("manualAdjustedFrame keeps bottom-pinned pane put when overlay opens or closes (221)") {
+            let bounds = CGRect(x: 0, y: 0, width: 1512, height: 949)
+            let pinnedBottom = CGRect(x: 206, y: 2, width: 465, height: 627)
+            // Opening ⌘P when pane is already tall enough does not shrink upward by bottomMargin.
+            Check.equal(
+                PanelGeometry.manualAdjustedFrame(from: pinnedBottom, toDesiredHeight: 627, visibleFrame: bounds),
+                pinnedBottom
+            )
+            // Opening ⌘P on a short pane sitting at the bottom never shrinks it upward.
+            let shortBottom = CGRect(x: 206, y: 2, width: 465, height: 200)
+            Check.equal(
+                PanelGeometry.manualAdjustedFrame(from: shortBottom, toDesiredHeight: 450, visibleFrame: bounds),
+                shortBottom
+            )
         }
 
         Check.test("CG to AppKit coordinate conversion handles multi-monitor negative offsets (221)") {

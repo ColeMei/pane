@@ -279,7 +279,14 @@ final class PanePanel: NSPanel {
         }
     }
 
-    /// Releases macOS's phantom Dock reservation during live resize and `setFrame` when another app
+    /// True while `performFullscreenResize` is tracking an edge drag past macOS's phantom Dock
+    /// reservation (221).
+    private var customLiveResize = false
+
+    /// Whether a live resize drag is in progress (native AppKit or fullscreen edge track).
+    var isResizing: Bool { inLiveResize || customLiveResize }
+
+    /// Releases macOS's phantom Dock reservation during programmatic `setFrame` when another app
     /// is fullscreen on this display (issue #10, decision 221). Non-fullscreen Spaces delegate to
     /// AppKit's default constraints unchanged.
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
@@ -297,10 +304,81 @@ final class PanePanel: NSPanel {
         return rect
     }
 
+    /// AppKit's built-in `.resizable` border drag clamps directly to `NSScreen.visibleFrame`
+    /// without calling `constrainFrameRect` (measured on macOS 26, LAB 2026-11-28). In a
+    /// fullscreen Space with a phantom Dock reservation, track drags on the Dock-blocked resize
+    /// edges directly so resizing reaches the real screen bottom/side (221).
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .leftMouseDown,
+           !parked,
+           let screen = self.screen
+        {
+            let effective = Self.effectiveVisibleFrame(for: screen)
+            let edges = PanelGeometry.fullscreenBlockedResizeEdges(
+                at: event.locationInWindow,
+                in: frame.size,
+                visibleFrame: screen.visibleFrame,
+                effectiveVisibleFrame: effective
+            )
+            if !edges.isEmpty {
+                performFullscreenResize(from: NSEvent.mouseLocation, edges: edges, bounds: effective)
+                return
+            }
+        }
+        super.sendEvent(event)
+    }
+
+    private func performFullscreenResize(
+        from startMouse: CGPoint,
+        edges: PanelGeometry.ResizeEdges,
+        bounds: CGRect
+    ) {
+        let startFrame = frame
+        customLiveResize = true
+        delegate?.windowWillStartLiveResize?(
+            Notification(name: NSWindow.willStartLiveResizeNotification, object: self)
+        )
+        defer {
+            customLiveResize = false
+            delegate?.windowDidEndLiveResize?(
+                Notification(name: NSWindow.didEndLiveResizeNotification, object: self)
+            )
+        }
+
+        trackEvents(
+            matching: [.leftMouseDragged, .leftMouseUp],
+            timeout: NSEvent.foreverDuration,
+            mode: .eventTracking
+        ) { event, stop in
+            guard let event else {
+                stop.pointee = true
+                return
+            }
+            if event.type == .leftMouseUp {
+                stop.pointee = true
+                return
+            }
+            let now = NSEvent.mouseLocation
+            let delta = CGSize(width: now.x - startMouse.x, height: now.y - startMouse.y)
+            let next = PanelGeometry.resizedFrame(
+                from: startFrame,
+                edges: edges,
+                delta: delta,
+                minSize: minSize,
+                maxSize: maxSize,
+                bounds: bounds
+            )
+            if next != frame {
+                onscreenFrame = next
+                setFrame(next, display: true)
+            }
+        }
+    }
+
     /// The usable area of `screen`, accounting for fullscreen Spaces where macOS hides the Dock
     /// without updating `NSScreen.visibleFrame` (issue #10, decision 221).
     ///
-    /// Uses `CGWindowListCopyWindowInfo` bounds/layers only — requires zero privacy permissions.
+    /// Uses `CGWindowListCopyWindowInfo` bounds/layers/alpha only — requires zero privacy permissions.
     static func effectiveVisibleFrame(for screen: NSScreen) -> CGRect {
         let primaryHeight = NSScreen.screens.first?.frame.height ?? screen.frame.height
         let raw = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
@@ -316,7 +394,11 @@ final class PanePanel: NSPanel {
             guard rect.intersects(screen.frame) else { continue }
 
             if layer == 0 {
-                normalWindows.append(rect)
+                // Ignore translucent screen-wide overlays (e.g. HazeOver dimmers at alpha ~0.2).
+                let alpha = info[kCGWindowAlpha as String] as? Double ?? 1.0
+                if alpha >= 0.99 {
+                    normalWindows.append(rect)
+                }
             } else if layer == 20, (info[kCGWindowOwnerName as String] as? String) == "Dock" {
                 dockVisibleOnScreen = true
             }
