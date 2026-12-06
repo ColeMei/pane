@@ -1,20 +1,22 @@
 #!/usr/bin/env python3
-"""Pane v0.8.0 benchmark harness (PLAN-0.8.0.md section 2 & build step 0).
+"""Pane v0.8.0 benchmark harness (PLAN-0.8.0.md sections 2, 4, and 7).
 
 Generates deterministic scratch vaults under ~/Pane-scratch-bench (never iCloud),
 runs optimized (-O) PaneKit micro-benchmarks (reusing work Mac's method from
-docs/compare/v0.8-performance-evidence.zip), and drives isolated copies of the
-debug build (build/Pane.app with PaneScratchBuild=true) to measure every release
-budget in PLAN-0.8.0.md section 2.
+docs/compare/v0.8-performance-evidence.zip), and drives isolated copies of an
+optimized (-c release) bundle assembled inside .build/bench/ with PaneScratchBuild=true
+stamped on that bench-only copy (leaving Scripts/build-app.sh and build/Pane.app untouched).
 
 Usage:
-  Scripts/bench                     # generate vaults, build debug app, run full suite
+  Scripts/bench                     # generate vaults, build optimized scratch copy, run full suite
   Scripts/bench --generate          # only generate/verify vaults under ~/Pane-scratch-bench
   Scripts/bench --panekit           # only run PaneKit (-O) micro-benchmarks
-  Scripts/bench --app               # only run live debug Pane.app benchmarks
-  Scripts/bench --stress            # also launch debug Pane.app on the 50k stress vault
-  Scripts/bench --skip-build        # reuse existing build/Pane.app (still checks PaneScratchBuild)
-  Scripts/bench --trials 20         # override warm-summon / switcher / 1 MiB trial counts
+  Scripts/bench --app               # only run live app benchmarks
+  Scripts/bench --stress            # also launch the app on the 50k stress vault
+  Scripts/bench --debug-app         # benchmark build/Pane.app (unoptimized debug) instead of release
+  Scripts/bench --skip-build        # reuse existing bench app bundle (still checks PaneScratchBuild)
+  Scripts/bench --trials 20         # samples per warm-summon, ⌘P query (>=20 for gate), and 1 MiB
+  Scripts/bench --post-settle-s 60  # post-session parked settle duration (default 60 s, section 7)
   Scripts/bench --cold-runs 3       # override cold-launch runs per vault
   Scripts/bench --json out.json     # write full structured results to JSON
   Scripts/bench --regenerate        # force rewrite synthetic vaults under ~/Pane-scratch-bench
@@ -29,6 +31,8 @@ import json
 import os
 import pathlib
 import plistlib
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -37,6 +41,7 @@ import time
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SRC_DIR = ROOT / "Scripts" / "bench-src"
 BUILD_DIR = ROOT / ".build" / "bench"
+OPT_SCRATCH_APP = BUILD_DIR / "Pane-opt-scratch.app"
 DEBUG_APP = ROOT / "build" / "Pane.app"
 DEFAULT_VAULT_ROOT = pathlib.Path.home() / "Pane-scratch-bench"
 
@@ -45,23 +50,122 @@ def say(msg: str) -> None:
     print(f"\n==> {msg}", flush=True)
 
 
+class _BenchInterrupted(BaseException):
+    def __init__(self, signum: int) -> None:
+        self.signum = signum
+
+
+_active_proc: subprocess.Popen | None = None
+_in_spawn = False
+_interrupted_sig: int | None = None
+
+
+def _install_signal_forwarding() -> None:
+    def _handler(signum: int, _frame: object) -> None:
+        global _interrupted_sig
+        if _interrupted_sig is not None:
+            # First signal already initiated shutdown/cleanup; ignore subsequent signals so
+            # the 15 s child-reap deadline runs uninterrupted.
+            return
+        _interrupted_sig = signum
+        if _in_spawn:
+            return
+        proc = _active_proc
+        if proc is not None:
+            if proc.poll() is None:
+                try:
+                    proc.send_signal(signum)
+                except ProcessLookupError:
+                    pass
+            raise _BenchInterrupted(signum)
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGINT, _handler)
+    signal.signal(signal.SIGTERM, _handler)
+
+
+def _run_managed(
+    cmd: list[str],
+    *,
+    cwd: pathlib.Path | None = None,
+    env: dict[str, str] | None = None,
+    capture_stdout: bool = False,
+) -> tuple[int, str]:
+    global _active_proc, _in_spawn
+    if _interrupted_sig is not None:
+        raise SystemExit(128 + _interrupted_sig)
+    proc: subprocess.Popen | None = None
+    try:
+        _in_spawn = True
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=cwd,
+                env=env,
+                stdout=subprocess.PIPE if capture_stdout else None,
+                text=capture_stdout,
+            )
+            _active_proc = proc
+        finally:
+            _in_spawn = False
+        if _interrupted_sig is not None:
+            sig = _interrupted_sig
+            if proc.poll() is None:
+                try:
+                    proc.send_signal(sig)
+                except ProcessLookupError:
+                    pass
+            raise _BenchInterrupted(sig)
+        if capture_stdout:
+            stdout, _ = proc.communicate()
+            return proc.returncode, stdout
+        return proc.wait(), ""
+    except _BenchInterrupted as exc:
+        if proc is not None:
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+            deadline = time.monotonic() + 15.0
+            while proc.poll() is None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    proc.kill()
+                    proc.wait()
+                    break
+                try:
+                    proc.wait(timeout=remaining)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                    break
+        raise SystemExit(128 + exc.signum)
+    finally:
+        _active_proc = None
+
+
 def run_checked(cmd: list[str], *, cwd: pathlib.Path | None = None) -> None:
-    res = subprocess.run(cmd, cwd=cwd)
-    if res.returncode != 0:
-        sys.exit(f"command failed ({res.returncode}): {' '.join(cmd)}")
+    rc, _ = _run_managed(cmd, cwd=cwd, capture_stdout=False)
+    if _interrupted_sig is not None:
+        raise SystemExit(128 + _interrupted_sig)
+    if rc != 0:
+        sys.exit(f"command failed ({rc}): {' '.join(cmd)}")
 
 
 def run_json(cmd: list[str], *, cwd: pathlib.Path | None = None, env: dict[str, str] | None = None) -> dict:
-    res = subprocess.run(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, text=True)
-    if res.returncode != 0:
-        sys.exit(f"command failed ({res.returncode}): {' '.join(cmd)}")
-    lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+    rc, stdout = _run_managed(cmd, cwd=cwd, env=env, capture_stdout=True)
+    if _interrupted_sig is not None:
+        raise SystemExit(128 + _interrupted_sig)
+    if rc != 0:
+        sys.exit(f"command failed ({rc}): {' '.join(cmd)}")
+    lines = [ln.strip() for ln in stdout.splitlines() if ln.strip()]
     if not lines:
         sys.exit(f"no JSON output from: {' '.join(cmd)}")
     try:
         return json.loads(lines[-1])
     except json.JSONDecodeError as exc:
-        sys.exit(f"invalid JSON from {' '.join(cmd)}: {exc}\nstdout:\n{res.stdout}")
+        sys.exit(f"invalid JSON from {' '.join(cmd)}: {exc}\nstdout:\n{stdout}")
 
 
 def run_panekit_isolated(cmd: list[str]) -> dict:
@@ -95,17 +199,98 @@ def assert_safe_vault_root(root: pathlib.Path) -> pathlib.Path:
     return resolved
 
 
-def assert_debug_app(app: pathlib.Path) -> None:
+def assert_scratch_app(app: pathlib.Path) -> None:
     plist_path = app / "Contents" / "Info.plist"
     if not plist_path.is_file():
-        sys.exit(f"debug app missing at {app}; run Scripts/build-app.sh --debug")
+        sys.exit(f"scratch app missing at {app}")
     with plist_path.open("rb") as f:
         plist = plistlib.load(f)
     if plist.get("PaneScratchBuild") is not True:
         sys.exit(
-            f"REFUSING non-debug bundle at {app}: Info.plist lacks PaneScratchBuild=true.\n"
-            f"Rebuild with: Scripts/build-app.sh --debug"
+            f"REFUSING non-scratch bundle at {app}: Info.plist lacks PaneScratchBuild=true."
         )
+
+
+def build_optimized_scratch_app() -> pathlib.Path:
+    """Assemble an optimized (-c release) Pane bundle inside .build/bench/ with PaneScratchBuild=true
+    stamped onto the bench copy only (PLAN-0.8.0.md section 7 item 1). Leaves Scripts/build-app.sh
+    and build/Pane.app completely untouched."""
+    say("Building editor bundle and optimized Pane (-c release) for bench copy")
+    editor_dir = ROOT / "Editor"
+    if not (editor_dir / "node_modules").is_dir():
+        run_checked(["npm", "ci", "--no-audit", "--no-fund"], cwd=editor_dir)
+    run_checked(["npm", "run", "build"], cwd=editor_dir)
+    if not (editor_dir / "dist" / "index.html").is_file():
+        sys.exit("Editor/dist/index.html missing after npm run build")
+
+    run_checked(["swift", "build", "-c", "release", "--product", "Pane"], cwd=ROOT)
+    bin_dir = pathlib.Path(
+        subprocess.check_output(
+            ["swift", "build", "-c", "release", "--product", "Pane", "--show-bin-path"],
+            cwd=ROOT,
+            text=True,
+        ).strip()
+    )
+    pane_bin = bin_dir / "Pane"
+    sparkle_fw = bin_dir / "Sparkle.framework"
+    if not pane_bin.is_file():
+        sys.exit(f"release binary missing at {pane_bin}")
+    if not sparkle_fw.is_dir():
+        sys.exit(f"Sparkle.framework missing beside {pane_bin}")
+
+    BUILD_DIR.mkdir(parents=True, exist_ok=True)
+    staging = BUILD_DIR / "Pane-opt-scratch.app.staging"
+    if staging.exists():
+        shutil.rmtree(staging)
+
+    contents = staging / "Contents"
+    macos = contents / "MacOS"
+    resources = contents / "Resources"
+    frameworks = contents / "Frameworks"
+    for d in (macos, resources, frameworks):
+        d.mkdir(parents=True, exist_ok=True)
+
+    dst_bin = macos / "Pane"
+    shutil.copy2(pane_bin, dst_bin)
+    run_checked(["ditto", str(sparkle_fw), str(frameworks / "Sparkle.framework")])
+    otool_out = subprocess.check_output(["otool", "-l", str(dst_bin)], text=True)
+    if "@executable_path/../Frameworks" not in otool_out:
+        run_checked(["install_name_tool", "-add_rpath", "@executable_path/../Frameworks", str(dst_bin)])
+
+    shutil.copytree(editor_dir / "dist", resources / "Editor")
+    if (ROOT / "Resources").is_dir():
+        shutil.copytree(ROOT / "Resources", resources, dirs_exist_ok=True)
+    if (ROOT / "Themes").is_dir():
+        shutil.copytree(ROOT / "Themes", resources / "Themes")
+
+    try:
+        build_num = subprocess.check_output(["git", "rev-list", "--count", "HEAD"], cwd=ROOT, text=True).strip()
+    except Exception:
+        build_num = "1"
+    raw_plist = (ROOT / "Scripts" / "Info.plist").read_text(encoding="utf-8")
+    raw_plist = raw_plist.replace("__VERSION__", "0.8.0-bench").replace("__BUILD__", build_num)
+    plist = plistlib.loads(raw_plist.encode("utf-8"))
+    # Stamp scratch build + strip Sparkle feed/key strictly on this bench copy (decision 99 & section 7).
+    plist["PaneScratchBuild"] = True
+    plist.pop("SUFeedURL", None)
+    plist.pop("SUPublicEDKey", None)
+    icon_src = ROOT / "Scripts" / "AppIcon.icns"
+    if icon_src.is_file():
+        shutil.copy2(icon_src, resources / "AppIcon.icns")
+        plist["CFBundleIconFile"] = "AppIcon"
+    with (contents / "Info.plist").open("wb") as f:
+        plistlib.dump(plist, f)
+
+    (contents / "PkgInfo").write_bytes(b"APPL????")
+
+    run_checked(["codesign", "--force", "--sign", "-", "--timestamp=none", str(staging)])
+    run_checked(["codesign", "--verify", "--deep", "--strict", str(staging)])
+
+    if OPT_SCRATCH_APP.exists():
+        shutil.rmtree(OPT_SCRATCH_APP)
+    staging.rename(OPT_SCRATCH_APP)
+    assert_scratch_app(OPT_SCRATCH_APP)
+    return OPT_SCRATCH_APP
 
 
 def git_rev() -> str:
@@ -156,8 +341,10 @@ def fmt_mib(v: float | None) -> str:
 
 
 def print_summary(results: dict) -> None:
-    print("\n" + "=" * 86)
+    print("\n" + "=" * 96)
     print(f"Pane v0.8.0 Benchmark Report  |  rev {results['git_rev']}  |  {results['timestamp']}")
+    if results.get("app_build"):
+        print(f"App build: {results['app_build']}")
     env = results.get("host_env")
     if env:
         disp = ", ".join(
@@ -167,7 +354,7 @@ def print_summary(results: dict) -> None:
         print(f"Host: {env['hwModel']}  |  {env['ramGiB']:.0f} GiB RAM  |  {env['macOSVersion']}")
         print(f"Displays: {disp or 'none detected'}")
     print("Memory metric: kernel ri_phys_footprint in MiB (proc_pid_rusage V4), never RSS.")
-    print("=" * 86)
+    print("=" * 96)
 
     # 1. PaneKit (-O) table
     pk_sized = results.get("panekit", {}).get("sized", [])
@@ -200,32 +387,37 @@ def print_summary(results: dict) -> None:
             f"match(miss)={fmt_ms(pk_1mb['matchMissMedianMs'])}"
         )
 
-    # 2. Live debug app memory
+    # 2. Live app memory: post-session at-rest (budget) beside fresh parked
+    app_label = results.get("app_build_short", "Pane.app")
     app_parked = results.get("app", {}).get("parked", {})
     if app_parked:
-        print("\n[2] Debug Pane.app parked memory at rest (4-process budget vs full coalition)")
-        hdr = f"{'Vault':<8} {'Pane':>9} {'WebCont':>9} {'GPU':>9} {'Net':>8} {'4-proc':>10} {'Coalition':>11} {'Procs':>5} {'vmmap(Pane)':>12}"
+        print(f"\n[2] {app_label} memory: at rest (after scripted session + settle) beside fresh parked")
+        hdr = f"{'Vault':<8} {'Phase':<11} {'Pane':>9} {'WebCont':>9} {'GPU':>9} {'Net':>8} {'4-proc':>10} {'Coalition':>11} {'Procs':>5} {'vmmap(Pane)':>12}"
         print(hdr)
         print("-" * len(hdr))
         for name in sorted(app_parked.keys(), key=lambda k: app_parked[k]["notes"]):
             r = app_parked[name]
-            m = r["memory"]
-            print(
-                f"{name:<8} "
-                f"{fmt_mib(m['paneMiB']):>9} "
-                f"{fmt_mib(m['webContentMiB']):>9} "
-                f"{fmt_mib(m['gpuMiB']):>9} "
-                f"{fmt_mib(m['networkingMiB']):>8} "
-                f"{fmt_mib(m['fourProcessMiB']):>10} "
-                f"{fmt_mib(m['coalitionMiB']):>11} "
-                f"{m['coalitionCount']:>5} "
-                f"{(r.get('vmmapPaneFootprint') or 'n/a'):>12}"
-            )
+            for phase_label, m, vm in (
+                ("fresh", r["freshMemory"], r.get("freshVmmapPaneFootprint")),
+                ("at-rest", r["memory"], r.get("vmmapPaneFootprint")),
+            ):
+                print(
+                    f"{name:<8} "
+                    f"{phase_label:<11} "
+                    f"{fmt_mib(m['paneMiB']):>9} "
+                    f"{fmt_mib(m['webContentMiB']):>9} "
+                    f"{fmt_mib(m['gpuMiB']):>9} "
+                    f"{fmt_mib(m['networkingMiB']):>8} "
+                    f"{fmt_mib(m['fourProcessMiB']):>10} "
+                    f"{fmt_mib(m['coalitionMiB']):>11} "
+                    f"{m['coalitionCount']:>5} "
+                    f"{(vm or 'n/a'):>12}"
+                )
 
     # 3. Cold launch to usable ⌘P
     app_cold = results.get("app", {}).get("cold_switcher", {})
     if app_cold:
-        print("\n[3] Debug Pane.app cold launch to usable ⌘P")
+        print(f"\n[3] {app_label} cold launch to usable ⌘P")
         for name in sorted(app_cold.keys(), key=lambda k: app_cold[k]["notes"]):
             r = app_cold[name]
             runs_str = ", ".join(fmt_ms(s["switcherUsableMs"]) for s in r["runs"])
@@ -234,20 +426,20 @@ def print_summary(results: dict) -> None:
     # 4. Warm summon
     warm_rows = [(k, v["warmSummon"]) for k, v in app_parked.items() if v.get("warmSummon")]
     if warm_rows:
-        print("\n[4] Debug Pane.app warm summon (dedicated hotkey -> window -> 'x' in AX)")
+        print(f"\n[4] {app_label} warm summon (dedicated hotkey -> window -> 'x' in AX)")
         for name, w in sorted(warm_rows, key=lambda kv: app_parked[kv[0]]["notes"]):
             print(
                 f"  {name:<8} n={w['trials']}  "
                 f"win p50={fmt_ms(w['windowP50Ms'])} p95={fmt_ms(w['windowP95Ms'])}  |  "
                 f"first-char p50={fmt_ms(w['firstCharP50Ms'])} p95={fmt_ms(w['firstCharP95Ms'])}  |  "
-                f"1st-summon={fmt_ms(w['firstSummonWindowMs'])}/{fmt_ms(w['firstSummonCharMs'])}  "
+                f"1st-post-session={fmt_ms(w['firstSummonWindowMs'])}/{fmt_ms(w['firstSummonCharMs'])}  "
                 f"(disk Δx={w['diskVerifiedXDelta']}/{w['trials'] + 1})"
             )
 
     # 5. ⌘P single-keystroke to painted rows (AX-observed proxy)
     sw_rows = [(k, v["switcher"]) for k, v in app_parked.items() if v.get("switcher")]
     if sw_rows:
-        print("\n[5] Debug Pane.app ⌘P single-keystroke latency (AX-observed proxy: DOM/layout commit + AX IPC)")
+        print(f"\n[5] {app_label} ⌘P single-keystroke latency (AX-observed proxy: DOM/layout commit + AX IPC)")
         for name, sw in sorted(sw_rows, key=lambda kv: app_parked[kv[0]]["notes"]):
             print(f"  {name} (warm ⌘P open: {fmt_ms(sw['warmOpenMs'])}, worst p95: {fmt_ms(sw['worstP95Ms'])}):")
             for q in sw["queries"]:
@@ -262,7 +454,7 @@ def print_summary(results: dict) -> None:
     if one_mb:
         pm = one_mb["parkedMemory"]
         om = one_mb["openMemory"]
-        print("\n[6] Debug Pane.app worst single note (1 MiB)")
+        print(f"\n[6] {app_label} worst single note (1 MiB)")
         print(
             f"  parked: Pane={fmt_mib(pm['paneMiB'])}, 4-proc={fmt_mib(pm['fourProcessMiB'])}, "
             f"coalition={fmt_mib(pm['coalitionMiB'])}"
@@ -279,31 +471,50 @@ def print_summary(results: dict) -> None:
         )
 
     # 7. Section 2 Release-Gate Budget Summary
-    print("\n" + "=" * 86)
-    print("Section 2 Budgets (PLAN-0.8.0.md release gate)")
-    print("-" * 86)
-    print(f"{'Budget':<42} {'Gate':<18} {'Measured':<18} {'Status'}")
-    print("-" * 86)
+    is_debug = bool(results.get("debug_app", False))
+    post_settle_s = int(results.get("post_settle_s", 60))
+    build_tag = "debug (-c debug)" if is_debug else "optimized (-c release)"
+    print("\n" + "=" * 96)
+    print(f"Section 2 Budgets (PLAN-0.8.0.md release gate — {build_tag}, post-session {post_settle_s} s at-rest)")
+    print("-" * 96)
+    print(f"{'Budget':<42} {'Gate':<18} {'Measured':<24} {'Status'}")
+    print("-" * 96)
 
     def row(label: str, gate: str, measured: str, ok: bool | None, custom_status: str | None = None) -> None:
         st = custom_status if custom_status is not None else ("—" if ok is None else ("PASS" if ok else "FAIL"))
-        print(f"{label:<42} {gate:<18} {measured:<18} {st}")
+        print(f"{label:<42} {gate:<18} {measured:<24} {st}")
+
+    def gate_status(ok: bool | None, *, needs_60s: bool = False) -> str | None:
+        if ok is None:
+            return None
+        if is_debug:
+            return "UNVERIFIED (debug build)"
+        if needs_60s and post_settle_s < 60:
+            return f"UNVERIFIED (settle {post_settle_s}s<60s)"
+        return "PASS" if ok else "FAIL"
 
     p200 = app_parked.get("v200")
     p10k = app_parked.get("v10000")
     c10k = app_cold.get("v10000")
 
-    sw10k_p95 = p10k["switcher"]["worstP95Ms"] if (p10k and p10k.get("switcher")) else None
+    sw10k = p10k.get("switcher") if p10k else None
+    sw10k_p95 = sw10k["worstP95Ms"] if sw10k else None
+    sw10k_min_n = min((q["trials"] for q in sw10k["queries"]), default=0) if sw10k else 0
     # AX polling/IPC is an indirect proxy for display paint in both directions (it can observe
     # DOM commit before pixels hit the screen, or lag slightly past paint due to AX IPC), so
     # report AX threshold status while keeping the paint gate explicitly unverified.
     sw_status: str | None = None
     if sw10k_p95 is not None:
-        sw_status = "AX>16 (paint unverified)" if sw10k_p95 > 16.0 else "AX<=16 (paint unverified)"
+        if is_debug:
+            sw_status = "UNVERIFIED (debug build)"
+        elif sw10k_min_n < 20:
+            sw_status = f"UNVERIFIED (n={sw10k_min_n}<20)"
+        else:
+            sw_status = "AX>16 (paint unverified)" if sw10k_p95 > 16.0 else "AX<=16 (paint unverified)"
     row(
         "⌘P keystroke (10k, AX proxy)",
         "<= 16 ms p95",
-        fmt_ms(sw10k_p95) + (" p95" if sw10k_p95 is not None else ""),
+        (f"{fmt_ms(sw10k_p95)} p95 (n={sw10k_min_n})" if sw10k_p95 is not None else "—"),
         None,
         custom_status=sw_status,
     )
@@ -313,7 +524,8 @@ def print_summary(results: dict) -> None:
         "Cold launch to usable ⌘P (10k)",
         "<= 1.00 s",
         fmt_ms(cold10k_ms),
-        (cold10k_ms <= 1000.0) if cold10k_ms is not None else None,
+        None,
+        custom_status=gate_status((cold10k_ms <= 1000.0) if cold10k_ms is not None else None),
     )
 
     w200 = p200.get("warmSummon") if p200 else None
@@ -333,59 +545,80 @@ def print_summary(results: dict) -> None:
             "Warm summon first char (200 vs 10k)",
             "flat; <= 100 ms",
             f"{w200['firstCharP50Ms']:.0f}/{w10k['firstCharP50Ms']:.0f}ms (p95 {worst_char_p95:.0f})",
-            all_delivered and worst_char_p95 <= 100.0 and delta_char <= 25.0,
+            None,
+            custom_status=gate_status(all_delivered and worst_char_p95 <= 100.0 and delta_char <= 25.0),
         )
     else:
         row("Warm summon first char (200 vs 10k)", "flat; <= 100 ms", "—", None)
 
     pane200 = p200["memory"]["paneMiB"] if p200 else None
+    fresh_pane200 = p200["freshMemory"]["paneMiB"] if p200 else None
     row(
-        "Pane process at rest (200 notes)",
+        f"Pane at rest (200, post-session {post_settle_s}s)",
         "<= 30 MiB",
-        fmt_mib(pane200),
-        (pane200 <= 30.0) if pane200 is not None else None,
+        f"{fmt_mib(pane200)} (fresh {fmt_mib(fresh_pane200)})" if pane200 is not None else "—",
+        None,
+        custom_status=gate_status((pane200 <= 30.0) if pane200 is not None else None, needs_60s=True),
     )
 
     pane10k = p10k["memory"]["paneMiB"] if p10k else None
+    fresh_pane10k = p10k["freshMemory"]["paneMiB"] if p10k else None
     growth = (pane10k - pane200) if (pane200 is not None and pane10k is not None) else None
+    fresh_growth = (fresh_pane10k - fresh_pane200) if (fresh_pane200 is not None and fresh_pane10k is not None) else None
     row(
-        "Pane process growth (200 -> 10k)",
+        f"Pane growth (200 -> 10k, {post_settle_s}s rest)",
         "<= 5 MiB",
-        (f"+{growth:.1f} MiB" if growth is not None and growth >= 0 else fmt_mib(growth)),
-        (growth <= 5.0) if growth is not None else None,
+        (
+            f"{growth:+.1f} MiB (fresh {fresh_growth:+.1f})"
+            if growth is not None and fresh_growth is not None
+            else "—"
+        ),
+        None,
+        custom_status=gate_status((growth <= 5.0) if growth is not None else None, needs_60s=True),
     )
 
     four200 = p200["memory"]["fourProcessMiB"] if p200 else None
     coal200 = p200["memory"]["coalitionMiB"] if p200 else None
     row(
-        "Total at rest, 4 processes (200)",
+        f"Total at rest, 4 processes (200, {post_settle_s}s)",
         "<= 80 MiB",
         f"{fmt_mib(four200)} (coal {fmt_mib(coal200)})" if four200 is not None else "—",
-        (four200 <= 80.0) if four200 is not None else None,
+        None,
+        custom_status=gate_status((four200 <= 80.0) if four200 is not None else None, needs_60s=True),
     )
 
     if one_mb:
         want_1mb = one_mb["trials"] + 1
+        if is_debug:
+            one_mb_status = "UNVERIFIED (debug build)"
+        elif one_mb["diskVerifiedXDelta"] != want_1mb:
+            one_mb_status = "FAIL (disk mismatch)"
+        else:
+            one_mb_status = "AX>16.7 (frame unverified)" if one_mb["keystrokeP95Ms"] > 16.7 else "AX<=16.7 (frame unverified)"
         row(
-            "1 MiB note typing (D9 check)",
+            "1 MiB note typing (AX proxy, D9 check)",
             "<= 16.7 ms frame",
             f"p50 {one_mb['keystrokeP50Ms']:.1f} / p95 {one_mb['keystrokeP95Ms']:.1f} ms",
-            one_mb["diskVerifiedXDelta"] == want_1mb and one_mb["keystrokeP95Ms"] <= 16.7,
+            None,
+            custom_status=one_mb_status,
         )
 
-    print("=" * 86)
+    print("=" * 96)
 
 
 def main() -> None:
+    _install_signal_forwarding()
     parser = argparse.ArgumentParser(description="Pane v0.8.0 benchmark suite.")
     parser.add_argument("--generate", action="store_true", help="Only generate/verify vaults.")
     parser.add_argument("--panekit", action="store_true", help="Only run PaneKit (-O) benchmarks.")
-    parser.add_argument("--app", action="store_true", help="Only run live debug Pane.app benchmarks.")
-    parser.add_argument("--stress", action="store_true", help="Also run debug Pane.app parked check on v50000.")
-    parser.add_argument("--skip-build", action="store_true", help="Reuse existing build/Pane.app.")
+    parser.add_argument("--app", action="store_true", help="Only run live app benchmarks.")
+    parser.add_argument("--stress", action="store_true", help="Also run app parked check on v50000.")
+    parser.add_argument("--debug-app", action="store_true", help="Use unoptimized build/Pane.app instead of release scratch copy.")
+    parser.add_argument("--skip-build", action="store_true", help="Reuse existing bench app bundle.")
     parser.add_argument("--regenerate", action="store_true", help="Force regenerate vaults.")
     parser.add_argument("--sizes", default="200,2000,10000,50000", help="Vault sizes to generate & run in PaneKit.")
-    parser.add_argument("--trials", type=int, default=20, help="Trials for warm summon, ⌘P, and 1 MiB typing.")
+    parser.add_argument("--trials", type=int, default=20, help="Trials for warm summon, ⌘P (>=20 for gate), and 1 MiB typing.")
+    parser.add_argument("--post-settle-s", type=int, default=60, help="Seconds to settle parked after scripted session (default 60).")
     parser.add_argument("--cold-runs", type=int, default=3, help="Fresh launches per vault for cold-switcher.")
     parser.add_argument("--json", dest="json_out", help="Write full structured JSON results to file.")
     parser.add_argument("--vault-root", default=str(DEFAULT_VAULT_ROOT), help="Must stay ~/Pane-scratch-bench.")
@@ -417,6 +650,8 @@ def main() -> None:
         "timestamp": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
         "git_rev": git_rev(),
         "vault_root": str(vault_root),
+        "debug_app": args.debug_app,
+        "post_settle_s": args.post_settle_s,
         "panekit": {"sized": [], "one_mb": None},
         "app": {"parked": {}, "cold_switcher": {}, "one_mb": None},
     }
@@ -434,35 +669,47 @@ def main() -> None:
         print("  -> v1mb...", flush=True)
         results["panekit"]["one_mb"] = run_panekit_isolated([str(pk_bin), "--one-mb", str(v1mb)])
 
-    # 3. Live debug Pane.app benchmarks
+    # 3. Live app benchmarks (default: optimized -c release bundle stamped scratch inside .build/bench/)
     if run_app:
-        if not args.skip_build:
-            say("Building debug Pane.app (Scripts/build-app.sh --debug)")
-            run_checked([str(ROOT / "Scripts" / "build-app.sh"), "--debug"], cwd=ROOT)
-        assert_debug_app(DEBUG_APP)
+        if args.debug_app:
+            target_app = DEBUG_APP
+            results["app_build"] = "debug (-c debug, build/Pane.app)"
+            results["app_build_short"] = "Debug Pane.app"
+            if not args.skip_build:
+                say("Building debug Pane.app (Scripts/build-app.sh --debug)")
+                run_checked([str(ROOT / "Scripts" / "build-app.sh"), "--debug"], cwd=ROOT)
+        else:
+            target_app = OPT_SCRATCH_APP
+            results["app_build"] = "optimized (-c release, scratch-stamped bench copy)"
+            results["app_build_short"] = "Optimized scratch Pane.app"
+            if not args.skip_build:
+                target_app = build_optimized_scratch_app()
+        assert_scratch_app(target_app)
         app_bin = compile_app_bench()
 
         results["host_env"] = run_json([str(app_bin), "env"])
 
-        # Parked memory + warm summon + ⌘P single-keystroke
+        # Fresh parked + scripted session + 60 s at-rest + warm summon + ⌘P single-keystroke
         app_sizes = [n for n in (200, 2000, 10000) if n in sizes]
         if args.stress and 50000 in sizes:
             app_sizes.append(50000)
 
-        say("Running debug Pane.app parked memory, warm summon, and ⌘P benchmarks")
+        say(f"Running {results['app_build_short']} memory (fresh + post-session {args.post_settle_s}s), warm summon, and ⌘P benchmarks")
         for n in app_sizes:
             v = vault_root / f"v{n}"
             cmd = [
                 str(app_bin),
                 "parked",
                 "--app",
-                str(DEBUG_APP),
+                str(target_app),
                 "--vault",
                 str(v),
                 "--settle-min-s",
                 "12",
                 "--settle-max-s",
                 "180" if n >= 50000 else "90",
+                "--post-settle-s",
+                str(args.post_settle_s),
             ]
             if n in (200, 10000):
                 cmd += [
@@ -473,11 +720,11 @@ def main() -> None:
                     "--switcher-trials",
                     str(args.trials),
                 ]
-            print(f"  -> parked{' + warm-summon + ⌘P' if n in (200, 10000) else ''} on {v.name}...", flush=True)
+            print(f"  -> parked + session({args.post_settle_s}s){' + warm-summon + ⌘P' if n in (200, 10000) else ''} on {v.name}...", flush=True)
             results["app"]["parked"][v.name] = run_json(cmd)
 
         # Cold launch to usable ⌘P
-        say("Running debug Pane.app cold launch to usable ⌘P")
+        say(f"Running {results['app_build_short']} cold launch to usable ⌘P")
         for n in [s for s in (200, 2000, 10000) if s in sizes]:
             v = vault_root / f"v{n}"
             print(f"  -> cold-switcher on {v.name} ({args.cold_runs} runs)...", flush=True)
@@ -485,7 +732,7 @@ def main() -> None:
                 str(app_bin),
                 "cold-switcher",
                 "--app",
-                str(DEBUG_APP),
+                str(target_app),
                 "--vault",
                 str(v),
                 "--runs",
@@ -493,12 +740,12 @@ def main() -> None:
             ])
 
         # 1 MiB note
-        say("Running debug Pane.app 1 MiB note benchmark")
+        say(f"Running {results['app_build_short']} 1 MiB note benchmark")
         results["app"]["one_mb"] = run_json([
             str(app_bin),
             "one-mb",
             "--app",
-            str(DEBUG_APP),
+            str(target_app),
             "--vault",
             str(vault_root / "v1mb"),
             "--trials",

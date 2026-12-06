@@ -17,18 +17,78 @@ import Cocoa
 import Darwin
 import ApplicationServices
 
-// Track currently running isolated Pane PID so SIGINT/SIGTERM never leaves an orphan app.
-private nonisolated(unsafe) var activeChildPid: pid_t = 0
+// Coordinate shutdown and fixture restoration on both normal exit and SIGINT/SIGTERM so
+// interrupting a run during a 60 s wait or query loop never leaves an orphan app or edited note.
+private final class CleanupCoordinator: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pane: IsolatedPane?
+    private var backup: (vault: URL, backup: NoteBackup)?
+    private var signalSources: [DispatchSourceSignal] = []
+
+    func installSignalHandlers() {
+        signal(SIGINT, SIG_IGN)
+        signal(SIGTERM, SIG_IGN)
+        for sig in [SIGINT, SIGTERM] {
+            let src = DispatchSource.makeSignalSource(signal: sig, queue: .global(qos: .userInitiated))
+            src.setEventHandler { [weak self] in
+                self?.handleSignal(sig)
+            }
+            src.resume()
+            signalSources.append(src)
+        }
+    }
+
+    func register(pane: IsolatedPane, vault: URL? = nil, backup: NoteBackup? = nil) {
+        lock.lock()
+        self.pane = pane
+        if let vault, let backup {
+            self.backup = (vault, backup)
+        } else {
+            self.backup = nil
+        }
+        lock.unlock()
+    }
+
+    /// Shuts down the active pane, runs optional post-shutdown disk inspection, restores the
+    /// backed-up fixture, and disarms signal restoration — all under one lock so normal exit
+    /// and a concurrent signal cannot race or leave the fixture mutated.
+    func finishAndRestore(afterShutdown: (() -> Void)? = nil) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        let p = pane; pane = nil
+        let b = backup; backup = nil
+        p?.shutdownAndClean()
+        afterShutdown?()
+        if let b {
+            try b.backup.restore(in: b.vault)
+        }
+    }
+
+    func cleanupBestEffort() {
+        lock.lock()
+        defer { lock.unlock() }
+        let p = pane; pane = nil
+        let b = backup; backup = nil
+        p?.shutdownAndClean()
+        if let b {
+            do {
+                try b.backup.restore(in: b.vault)
+            } catch {
+                logErr("WARNING: failed to restore fixture \(b.backup.url.path): \(error)")
+            }
+        }
+    }
+
+    private func handleSignal(_ sig: Int32) -> Never {
+        cleanupBestEffort()
+        exit(128 + sig)
+    }
+}
+
+private let cleanupCoordinator = CleanupCoordinator()
 
 private func installSignalCleanup() {
-    let handler: @convention(c) (Int32) -> Void = { sig in
-        if activeChildPid > 0 {
-            kill(activeChildPid, SIGTERM)
-        }
-        _exit(128 + sig)
-    }
-    signal(SIGINT, handler)
-    signal(SIGTERM, handler)
+    cleanupCoordinator.installSignalHandlers()
 }
 
 // MARK: - Low-level kernel memory and coalition accounting
@@ -352,6 +412,8 @@ private func runTool(_ path: String, _ args: [String]) throws {
 }
 
 private final class IsolatedPane {
+    private let shutdownLock = NSLock()
+    private var cleaned = false
     let tempRoot: URL
     let appURL: URL
     let execPath: String
@@ -396,8 +458,15 @@ private final class IsolatedPane {
     }
 
     /// Launches the isolated copy via LaunchServices (`open -n -g`) so it gets its own coalition.
+    /// Serialized with `shutdownAndClean()` so a signal during LaunchServices startup cannot
+    /// delete `tempRoot` before the child PID is discovered and terminated.
     /// Returns monotonic launch start timestamp (ms) and PID discovery latency (ms).
     func launch() throws -> (launchStartMs: Double, pidReadyMs: Double) {
+        shutdownLock.lock()
+        defer { shutdownLock.unlock() }
+        guard !cleaned else {
+            throw BenchError(message: "launch cancelled by shutdown")
+        }
         let t0 = nowMs()
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
@@ -421,7 +490,6 @@ private final class IsolatedPane {
                 if let path = processPath(pid: candidate),
                    URL(fileURLWithPath: path).resolvingSymlinksInPath().path == targetPath {
                     self.pid = candidate
-                    activeChildPid = candidate
                     return (t0, nowMs() - t0)
                 }
             }
@@ -431,6 +499,19 @@ private final class IsolatedPane {
     }
 
     func shutdownAndClean() {
+        shutdownLock.lock()
+        defer { shutdownLock.unlock() }
+        cleaned = true
+        if pid == 0 {
+            let targetPath = URL(fileURLWithPath: execPath).resolvingSymlinksInPath().path
+            for candidate in allPids() {
+                if let path = processPath(pid: candidate),
+                   URL(fileURLWithPath: path).resolvingSymlinksInPath().path == targetPath {
+                    pid = candidate
+                    break
+                }
+            }
+        }
         if pid > 0 {
             if let app = NSRunningApplication(processIdentifier: pid) {
                 app.terminate()
@@ -447,7 +528,6 @@ private final class IsolatedPane {
             }
             // Wait briefly for WebKit XPC helpers to wind down.
             usleep(200_000)
-            if activeChildPid == pid { activeChildPid = 0 }
             pid = 0
         }
         try? FileManager.default.removeItem(at: tempRoot)
@@ -801,8 +881,11 @@ private struct ParkedRunResult: Codable {
     var kind: String
     var vault: String
     var notes: Int
-    var settleSeconds: Double
-    var settled: Bool
+    var freshSettleSeconds: Double
+    var freshSettled: Bool
+    var freshVmmapPaneFootprint: String?
+    var freshMemory: MemorySnapshot
+    var postSessionSettleSeconds: Double
     var vmmapPaneFootprint: String?
     var memory: MemorySnapshot
     var warmSummon: WarmSummonResult?
@@ -982,7 +1065,7 @@ private func runSwitcherBench(driver: PaneDriver, web: AXUIElement, notes: Int, 
     while nowMs() < openDeadline {
         if let s = driver.switcherDialog(in: web) {
             let st = driver.switcherStatus(s)
-            if !st.footer.isEmpty && st.hasSelectableRow {
+            if firstInteger(in: st.footer) == notes && !st.footer.contains("match") && st.hasSelectableRow {
                 sw = s
                 break
             }
@@ -1109,8 +1192,7 @@ private func runSwitcherBench(driver: PaneDriver, web: AXUIElement, notes: Int, 
     var results: [SwitcherQueryResult] = []
     for tc in cases {
         var samples: [Double] = []
-        let budgetStart = nowMs()
-        while samples.count < maxTrials {
+        for trialIdx in 1...maxTrials {
             // If the current switcher state already satisfies `prefixSettled` (e.g., previous case
             // ended with the same match count), transition through a unique miss first so
             // `setSearchPrefix` always waits for the real prefix search to complete.
@@ -1146,10 +1228,8 @@ private func runSwitcherBench(driver: PaneDriver, web: AXUIElement, notes: Int, 
             _ = try waitSwitcher(predicate: tc.targetSettled)
             let dt = nowMs() - t0
             samples.append(dt)
-            // Always collect 3..maxTrials when fast; cap slow unoptimized debug baselines cleanly.
-            let minTrials = dt > 3_000.0 ? 1 : 3
-            if samples.count >= minTrials && (nowMs() - budgetStart) > 15_000.0 {
-                break
+            if trialIdx % 5 == 0 && trialIdx < maxTrials && dt > 1000.0 {
+                logErr("switcher \(tc.name) progress: \(trialIdx)/\(maxTrials) (last=\(String(format: "%.0f", dt))ms)")
             }
         }
         results.append(SwitcherQueryResult(
@@ -1172,11 +1252,89 @@ private func runSwitcherBench(driver: PaneDriver, web: AXUIElement, notes: Int, 
     return SwitcherBenchResult(warmOpenMs: warmOpenMs, queries: results, worstP95Ms: worstP95)
 }
 
+/// Scripted everyday session (PLAN-0.8.0.md section 7 item 3): summon, type into the open note,
+/// open ⌘P with a query, close ⌘P, dismiss, then settle parked for `postSettleS` (60 s).
+/// Typed text intentionally contains no `'x'` characters so a follow-up warm-summon disk check
+/// (`countAddedXOnDisk`) remains exact.
+private func runScriptedSession(driver: PaneDriver, web: AXUIElement) throws {
+    if !driver.paneUp() {
+        driver.postHotkey(holdMs: 30)
+        let dl = nowMs() + 10_000
+        while !driver.paneUp() && nowMs() < dl { usleep(1_000) }
+        guard driver.paneUp() else { throw BenchError(message: "scripted session: pane did not summon") }
+        sleepMs(250)
+    }
+
+    var ta: AXUIElement?
+    let tdl = nowMs() + 30_000
+    while nowMs() < tdl {
+        let activeWeb = driver.webArea() ?? web
+        if let t = driver.textArea(in: activeWeb), (driver.charCount(t) ?? 0) > 0 {
+            ta = t; break
+        }
+        usleep(10_000)
+    }
+    guard let ta else { throw BenchError(message: "scripted session: editor text area did not load") }
+
+    let beforeChars = driver.charCount(ta) ?? 0
+    // Post >=55 ms apart (LAB.md / t1.swift: faster synthetic bursts drop characters in CodeMirror).
+    // Phrase deliberately contains zero 'x' characters so warm-summon disk delta remains exact.
+    let phrase = "benchrun"
+    driver.postUnicode(phrase, delayUs: 55_000)
+    let typeDl = nowMs() + 10_000
+    while (driver.charCount(ta) ?? 0) < beforeChars + phrase.count && nowMs() < typeDl {
+        usleep(2_000)
+    }
+    guard (driver.charCount(ta) ?? 0) >= beforeChars + phrase.count else {
+        throw BenchError(message: "scripted session: typed phrase did not land in editor AX (before=\(beforeChars) after=\(driver.charCount(ta) ?? -1))")
+    }
+    sleepMs(200)
+
+    // Open ⌘P, wait for selectable rows, run a query ("zephyrk" -> 1 match across all vault sizes).
+    driver.postKey(35, .maskCommand) // ⌘P
+    var sw: AXUIElement?
+    let openDl = nowMs() + 120_000
+    while nowMs() < openDl {
+        let activeWeb = driver.webArea() ?? web
+        if let s = driver.switcherDialog(in: activeWeb) {
+            let st = driver.switcherStatus(s)
+            if !st.footer.isEmpty && st.hasSelectableRow {
+                sw = s; break
+            }
+        }
+        usleep(2_000)
+    }
+    guard let sw, let searchInput = driver.switcherSearchInput(sw) else {
+        throw BenchError(message: "scripted session: ⌘P switcher did not open")
+    }
+
+    _ = driver.setSearchValue(searchInput, "zephyrk")
+    let qDl = nowMs() + 120_000
+    var qDone = false
+    while nowMs() < qDl {
+        let st = driver.switcherStatus(sw)
+        if firstInteger(in: st.footer) == 1
+            && st.footer.contains("match")
+            && (st.firstRowText ?? "").contains("Zephyrk Log 15") {
+            qDone = true; break
+        }
+        usleep(2_000)
+    }
+    guard qDone else { throw BenchError(message: "scripted session: ⌘P query 'zephyrk' timed out") }
+    sleepMs(150)
+
+    // Close ⌘P, then dismiss the pane and verify it parked.
+    driver.postKey(53) // Esc closes ⌘P
+    sleepMs(200)
+    guard driver.dismiss() else { throw BenchError(message: "scripted session: pane did not dismiss") }
+}
+
 private func cmdParked(
     appURL: URL,
     vaultURL: URL,
     settleMinS: Double,
     settleMaxS: Double,
+    postSettleS: Double,
     withWarmSummon: Bool,
     summonTrials: Int,
     withSwitcher: Bool,
@@ -1191,64 +1349,74 @@ private func cmdParked(
         throw BenchError(message: "missing .bench-manifest.json in \(vaultURL.path)")
     }
 
-    let backup = withWarmSummon ? (try NoteBackup.captureNewest(in: vaultURL)) : nil
+    let backup = try NoteBackup.captureNewest(in: vaultURL)
     let pane = try IsolatedPane(sourceApp: appURL, vault: vaultURL, tag: "parked-\(notes)")
-    var restored = false
-    defer {
-        pane.shutdownAndClean()
-        if let backup, !restored {
-            do {
-                try backup.restore(in: vaultURL)
-            } catch {
-                logErr("WARNING: failed to restore fixture \(backup.url.path): \(error)")
-            }
-        }
-    }
+    cleanupCoordinator.register(pane: pane, vault: vaultURL, backup: backup)
+    defer { cleanupCoordinator.cleanupBestEffort() }
     _ = try pane.launch()
 
-    logErr("parked v\(notes) (pid \(pane.pid)): settling (\(Int(settleMinS))–\(Int(settleMaxS))s)...")
-    let settle = try waitForSettle(pid: pane.pid, minSeconds: settleMinS, maxSeconds: settleMaxS)
-    let vmmapStr = vmmapFootprintString(pid: pane.pid)
-    logErr(String(format: "parked v%d settled=%@ (%.1fs): Pane=%.2f 4-proc=%.2f coalition=%.2f MiB (vmmap=%@)",
-                  notes, "\(settle.settled)", settle.elapsed, settle.medianSnap.paneMiB,
-                  settle.medianSnap.fourProcessMiB, settle.medianSnap.coalitionMiB, vmmapStr ?? "n/a"))
+    // 1. Fresh parked memory (before first summon).
+    logErr("fresh parked v\(notes) (pid \(pane.pid)): settling (\(Int(settleMinS))–\(Int(settleMaxS))s)...")
+    let freshSettle = try waitForSettle(pid: pane.pid, minSeconds: settleMinS, maxSeconds: settleMaxS)
+    let freshVmmap = vmmapFootprintString(pid: pane.pid)
+    logErr(String(format: "fresh parked v%d settled=%@ (%.1fs): Pane=%.2f 4-proc=%.2f coalition=%.2f MiB (vmmap=%@)",
+                  notes, "\(freshSettle.settled)", freshSettle.elapsed, freshSettle.medianSnap.paneMiB,
+                  freshSettle.medianSnap.fourProcessMiB, freshSettle.medianSnap.coalitionMiB, freshVmmap ?? "n/a"))
+
+    // 2. Scripted session (summon, type, ⌘P query, dismiss) + 60 s at-rest settle (section 7 item 3).
+    let driver = PaneDriver(pane: pane)
+    guard let web = driver.waitForWebArea(timeoutMs: 30_000) else {
+        throw BenchError(message: "AXWebArea did not become ready")
+    }
+    logErr("running scripted session on v\(notes) (summon, type, ⌘P query, dismiss)...")
+    try runScriptedSession(driver: driver, web: web)
+
+    logErr("waiting \(Int(postSettleS))s parked after scripted session on v\(notes)...")
+    let postStart = nowMs()
+    sleep(UInt32(max(1, Int(postSettleS))))
+    var postSamples: [MemorySnapshot] = []
+    for i in 0..<3 {
+        if let s = sampleMemory(rootPid: pane.pid) { postSamples.append(s) }
+        if i < 2 { sleep(1) }
+    }
+    guard !postSamples.isEmpty else { throw BenchError(message: "process \(pane.pid) disappeared during post-session settle") }
+    let atRestSnap = postSamples.sorted { $0.fourProcessMiB < $1.fourProcessMiB }[postSamples.count / 2]
+    let atRestVmmap = vmmapFootprintString(pid: pane.pid)
+    let postElapsed = (nowMs() - postStart) / 1000.0
+    logErr(String(format: "at-rest v%d (after session + %.0fs): Pane=%.2f 4-proc=%.2f coalition=%.2f MiB (vmmap=%@)",
+                  notes, postElapsed, atRestSnap.paneMiB,
+                  atRestSnap.fourProcessMiB, atRestSnap.coalitionMiB, atRestVmmap ?? "n/a"))
 
     var warmResult: WarmSummonResult? = nil
     var switcherResult: SwitcherBenchResult? = nil
 
-    if withWarmSummon || withSwitcher {
-        let driver = PaneDriver(pane: pane)
-        guard let web = driver.waitForWebArea(timeoutMs: 30_000) else {
-            throw BenchError(message: "AXWebArea did not become ready")
-        }
-        if withWarmSummon {
-            logErr("running warm summon on v\(notes) (\(summonTrials) trials)...")
-            warmResult = try runWarmSummon(driver: driver, web: web, trials: summonTrials)
-        }
-        if withSwitcher {
-            logErr("running ⌘P keystroke bench on v\(notes)...")
-            switcherResult = try runSwitcherBench(driver: driver, web: web, notes: notes, maxTrials: switcherTrials)
-        }
+    if withWarmSummon {
+        logErr("running warm summon on v\(notes) (\(summonTrials) trials)...")
+        warmResult = try runWarmSummon(driver: driver, web: web, trials: summonTrials)
+    }
+    if withSwitcher {
+        logErr("running ⌘P keystroke bench on v\(notes) (\(switcherTrials) samples/query)...")
+        switcherResult = try runSwitcherBench(driver: driver, web: web, notes: notes, maxTrials: switcherTrials)
     }
 
-    pane.shutdownAndClean()
-    if let backup {
+    try cleanupCoordinator.finishAndRestore {
         if var w = warmResult {
             w.diskVerifiedXDelta = backup.countAddedXOnDisk()
             warmResult = w
         }
-        try backup.restore(in: vaultURL)
-        restored = true
     }
 
     emitJSON(ParkedRunResult(
         kind: "app_parked",
         vault: vaultURL.lastPathComponent,
         notes: notes,
-        settleSeconds: settle.elapsed,
-        settled: settle.settled,
-        vmmapPaneFootprint: vmmapStr,
-        memory: settle.medianSnap,
+        freshSettleSeconds: freshSettle.elapsed,
+        freshSettled: freshSettle.settled,
+        freshVmmapPaneFootprint: freshVmmap,
+        freshMemory: freshSettle.medianSnap,
+        postSessionSettleSeconds: postElapsed,
+        vmmapPaneFootprint: atRestVmmap,
+        memory: atRestSnap,
         warmSummon: warmResult,
         switcher: switcherResult
     ))
@@ -1267,7 +1435,8 @@ private func cmdColdSwitcher(appURL: URL, vaultURL: URL, runs: Int) throws {
     var samples: [ColdRunSample] = []
     for r in 1...runs {
         let pane = try IsolatedPane(sourceApp: appURL, vault: vaultURL, tag: "cold-\(notes)-r\(r)")
-        defer { pane.shutdownAndClean() }
+        cleanupCoordinator.register(pane: pane)
+        defer { cleanupCoordinator.cleanupBestEffort() }
         let (launchStart, pidReady) = try pane.launch()
 
         let driver = PaneDriver(pane: pane)
@@ -1314,7 +1483,7 @@ private func cmdColdSwitcher(appURL: URL, vaultURL: URL, runs: Int) throws {
             }
             usleep(2_000)
         }
-        pane.shutdownAndClean()
+        try cleanupCoordinator.finishAndRestore()
         guard usableMs >= 0 else { throw BenchError(message: "cold launch: ⌘P never became usable within 120s") }
 
         samples.append(ColdRunSample(
@@ -1344,17 +1513,8 @@ private func cmdOneMB(appURL: URL, vaultURL: URL, trials: Int) throws {
     assertSafeVault(vaultURL)
     let backup = try NoteBackup.captureNewest(in: vaultURL)
     let pane = try IsolatedPane(sourceApp: appURL, vault: vaultURL, tag: "onemb")
-    var restored = false
-    defer {
-        pane.shutdownAndClean()
-        if !restored {
-            do {
-                try backup.restore(in: vaultURL)
-            } catch {
-                logErr("WARNING: failed to restore fixture \(backup.url.path): \(error)")
-            }
-        }
-    }
+    cleanupCoordinator.register(pane: pane, vault: vaultURL, backup: backup)
+    defer { cleanupCoordinator.cleanupBestEffort() }
     _ = try pane.launch()
 
     logErr("1 MiB vault (pid \(pane.pid)): settling parked memory...")
@@ -1412,10 +1572,10 @@ private func cmdOneMB(appURL: URL, vaultURL: URL, trials: Int) throws {
     // Dismiss to flush to disk, wait briefly, then terminate and verify on disk.
     _ = driver.dismiss()
     sleepMs(700)
-    pane.shutdownAndClean()
-    let diskDelta = backup.countAddedXOnDisk()
-    try backup.restore(in: vaultURL)
-    restored = true
+    var diskDelta = -1
+    try cleanupCoordinator.finishAndRestore {
+        diskDelta = backup.countAddedXOnDisk()
+    }
 
     emitJSON(OneMBAppResult(
         kind: "app_one_mb",
@@ -1457,6 +1617,7 @@ struct AppBenchMain {
         var vaultPath = ""
         var settleMinS = 12.0
         var settleMaxS = 90.0
+        var postSettleS = 60.0
         var withWarmSummon = false
         var summonTrials = 20
         var withSwitcher = false
@@ -1471,6 +1632,7 @@ struct AppBenchMain {
             case "--vault": i += 1; vaultPath = args[i]
             case "--settle-min-s": i += 1; settleMinS = Double(args[i]) ?? 12.0
             case "--settle-max-s": i += 1; settleMaxS = Double(args[i]) ?? 90.0
+            case "--post-settle-s": i += 1; postSettleS = Double(args[i]) ?? 60.0
             case "--with-warm-summon": withWarmSummon = true
             case "--summon-trials": i += 1; summonTrials = Int(args[i]) ?? 20
             case "--with-switcher": withSwitcher = true
@@ -1496,6 +1658,7 @@ struct AppBenchMain {
                     vaultURL: vaultURL,
                     settleMinS: settleMinS,
                     settleMaxS: settleMaxS,
+                    postSettleS: postSettleS,
                     withWarmSummon: withWarmSummon,
                     summonTrials: summonTrials,
                     withSwitcher: withSwitcher,

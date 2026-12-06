@@ -227,14 +227,42 @@ def verify_manifest(root_fd: int, vault_name: str, expected: dict) -> bool:
             return False
         if data != expected:
             return False
-        # Count regular non-symlink .md files and refuse to reuse any vault containing symlinks.
+        # Count regular non-symlink .md files, verify exact expected byte sizes (catching any
+        # note left mutated by an interrupted/killed bench run), and refuse any symlinked entry.
         md_count = 0
+        expected_size = expected.get("bytes_per_note")
+        big_name = expected.get("big_note")
+        big_size = expected.get("big_note_bytes")
+        newest_name = None
+        newest_mtime = -1.0
         for entry in os.scandir(dir_fd):
             if entry.is_symlink():
                 sys.exit(f"REFUSING symlinked entry inside bench vault {vault_name}: {entry.name}")
             if entry.name.endswith(".md") and entry.is_file(follow_symlinks=False):
+                st = entry.stat(follow_symlinks=False)
+                if expected_size is not None and st.st_size != expected_size:
+                    return False
+                if big_name is not None:
+                    want = big_size if entry.name == big_name else NOTE_BYTES
+                    if st.st_size != want:
+                        return False
+                if st.st_mtime > newest_mtime or (st.st_mtime == newest_mtime and (newest_name is None or entry.name > newest_name)):
+                    newest_mtime = st.st_mtime
+                    newest_name = entry.name
                 md_count += 1
-        return md_count == expected["notes"]
+        if md_count != expected["notes"]:
+            return False
+        # Also verify the newest note's exact content for sized vaults (catches same-length overwrites).
+        if expected.get("kind") == "sized" and newest_name is not None:
+            _, want_bytes = make_note_content(expected["notes"], NOTE_BYTES)
+            nfd = os.open(newest_name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
+            try:
+                with os.fdopen(nfd, "rb") as nf:
+                    if nf.read() != want_bytes:
+                        return False
+            except OSError:
+                return False
+        return True
     finally:
         os.close(dir_fd)
 
