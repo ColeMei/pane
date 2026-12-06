@@ -412,7 +412,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 MainActor.assumeIsolated {
                     guard let self, self.vault.isCurrent(session) else { return }
                     self.pane?.vaultChanged(filenames: names)
-                    self.refreshMenuBar()
+                    self.refreshMenuBar(changed: Set(names))
                 }
             }
         }
@@ -589,9 +589,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// can go stale.
     private var titles: [String: String] = [:]
 
-    private func refreshMenuBar() {
+    private func refreshMenuBar(changed: Set<String> = []) {
         let pinned = Set(state.value.notes.filter(\.value.isPinned).keys)
-        vault.titles(including: pinned) { [weak self] titles in
+        // Skip indexQueue entirely when nothing is pinned (223).
+        guard !pinned.isEmpty else {
+            titles = [:]
+            menuBar?.rebuild(hotkey: settings.value.summonHotkey)
+            return
+        }
+        vault.titles(for: pinned, refreshing: pinned.intersection(changed)) { [weak self] titles in
             guard let self else { return }
             self.titles = titles
             self.menuBar?.rebuild(hotkey: self.settings.value.summonHotkey)

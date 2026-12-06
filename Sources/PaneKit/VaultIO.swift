@@ -415,4 +415,24 @@ public enum VaultIO {
             .filter(NoteFilename.isNoteFile)
             .map { vault.appendingPathComponent($0) }
     }
+
+    /// Note filenames with their modification dates from directory metadata alone (`getattrlistbulk`),
+    /// never opening a file or materialising an iCloud placeholder (223).
+    public static func listNotesWithModified(in vault: URL) throws -> [(filename: String, modified: Date)] {
+        let urls = try FileManager.default.contentsOfDirectory(
+            at: vault,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        )
+        var out: [(filename: String, modified: Date)] = []
+        out.reserveCapacity(urls.count)
+        for url in urls {
+            let name = url.lastPathComponent
+            guard NoteFilename.isNoteFile(name) else { continue }
+            let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey])
+                .contentModificationDate) ?? Date.distantPast
+            out.append((filename: name, modified: modified))
+        }
+        return out
+    }
 }

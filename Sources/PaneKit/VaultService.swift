@@ -239,14 +239,55 @@ public final class VaultService: @unchecked Sendable {
         }
     }
 
-    /// Every note filename currently in the vault, for state pruning and the menu bar.
+    /// Every note filename currently in the vault, from directory listing alone — never reading
+    /// note bodies or populating `NoteIndex` at startup (223).
     public func present(completion: @escaping @MainActor (Set<String>) -> Void) {
         let session = currentSession
         indexQueue.async {
             guard self.isCurrent(session) else { return }
-            self.syncIndexSession(session)
-            let names = (try? self.index.refresh(vault: session.url, availabilityOf: self.availabilityOf)) ?? []
+            let names = Set((try? VaultIO.listNotes(in: session.url))?.map(\.lastPathComponent) ?? [])
             self.deliverOnMain(session: session) { completion(names) }
+        }
+    }
+
+    /// Picks the single highest-priority note to open on launch or vault switch when no
+    /// `lastUsedFilename` is remembered, using filenames and directory mtimes only so startup never
+    /// reads every note body in the vault (223). Matches `NoteIndex.rows(query: "")` ordering.
+    public func mostRecentFilename(
+        state: AppState,
+        order: Settings.NoteOrder = .modified,
+        completion: @escaping @MainActor (String?) -> Void
+    ) {
+        let session = currentSession
+        indexQueue.async {
+            guard self.isCurrent(session) else { return }
+            let entries = (try? VaultIO.listNotesWithModified(in: session.url)) ?? []
+            var best: (filename: String, activity: Date, pinned: Bool)?
+            for entry in entries {
+                let noteState = state.note(entry.filename)
+                let activity = NoteOrdering.activity(
+                    order,
+                    filename: entry.filename,
+                    modified: entry.modified,
+                    lastOpened: noteState.lastOpened
+                )
+                let pinned = noteState.isPinned
+                if let current = best {
+                    let wins: Bool
+                    if pinned != current.pinned {
+                        wins = pinned
+                    } else if activity != current.activity {
+                        wins = activity > current.activity
+                    } else {
+                        wins = entry.filename > current.filename
+                    }
+                    if wins { best = (entry.filename, activity, pinned) }
+                } else {
+                    best = (entry.filename, activity, pinned)
+                }
+            }
+            let winner = best?.filename
+            self.deliverOnMain(session: session) { completion(winner) }
         }
     }
 
@@ -735,20 +776,29 @@ public final class VaultService: @unchecked Sendable {
         enqueueIndexUpdate(session: session, filename: filename, text: text, modified: Date())
     }
 
-    /// Returns cached note titles plus on-disk titles for any `including` filenames (e.g., pinned
-    /// notes) not yet populated in `NoteIndex`, such as right after a vault switch reset (222).
+    /// Returns titles ONLY for the requested `filenames` (the pinned notes shown in the menu bar),
+    /// never copying or scanning the rest of the vault (222, 223).
     public func titles(
-        including filenames: Set<String> = [],
+        for filenames: Set<String>,
+        refreshing: Set<String> = [],
         completion: @escaping @MainActor ([String: String]) -> Void
     ) {
         let session = currentSession
+        if filenames.isEmpty {
+            deliverOnMain(session: session) { completion([:]) }
+            return
+        }
         indexQueue.async {
             guard self.isCurrent(session) else { return }
             self.syncIndexSession(session)
             var map: [String: String] = [:]
-            for record in self.index.records { map[record.filename] = record.title }
-            for name in filenames where map[name] == nil {
+            map.reserveCapacity(filenames.count)
+            for name in filenames {
                 guard self.isCurrent(session) else { return }
+                if !refreshing.contains(name), let cached = self.index.record(name) {
+                    map[name] = cached.title
+                    continue
+                }
                 let url = session.url.appendingPathComponent(name)
                 switch self.availabilityOf(url) {
                 case .available:

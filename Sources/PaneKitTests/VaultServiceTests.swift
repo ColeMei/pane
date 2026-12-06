@@ -95,7 +95,7 @@ func runVaultServiceTests() {
             }
         }
 
-        Check.test("a new draft create and drain finish immediately while present() scans the vault (222)") {
+        Check.test("a new draft create and drain finish immediately while an index refresh scans the vault (222)") {
             MainActor.assumeIsolated {
             let vault = makeTempDir("pane-vs-draft")
             let deleted = makeTempDir("pane-vs-del")
@@ -116,9 +116,9 @@ func runVaultServiceTests() {
                 }
             )
 
-            var presentDone = false
-            service.present { _ in presentDone = true }
-            Check.expect(scanEntered.wait(timeout: .now() + 2) == .success, "present scan started")
+            var scanDone = false
+            service.rows(query: "", state: AppState(), current: nil, refresh: true) { _ in scanDone = true }
+            Check.expect(scanEntered.wait(timeout: .now() + 2) == .success, "index scan started")
 
             var createdName: String?
             service.create(text: "# Draft Title\nbody line\n") { result in
@@ -126,8 +126,8 @@ func runVaultServiceTests() {
             }
             let drained = service.drain(timeout: 0.5)
 
-            Check.equal(drained, true, "draft create drains ahead of present()")
-            Check.equal(presentDone, false, "present() is still blocked")
+            Check.equal(drained, true, "draft create drains ahead of index scan")
+            Check.equal(scanDone, false, "index scan is still blocked")
             Check.expect(createdName != nil, "draft file name returned")
             if let name = createdName {
                 Check.equal(
@@ -137,7 +137,7 @@ func runVaultServiceTests() {
             }
 
             releaseScan.signal()
-            Check.expect(waitOnMain(timeout: 2.0) { presentDone }, "present() finishes after release")
+            Check.expect(waitOnMain(timeout: 2.0) { scanDone }, "index scan finishes after release")
             }
         }
 
@@ -262,7 +262,7 @@ func runVaultServiceTests() {
             releaseDownload.signal()
 
             var titlesInB: [String: String]?
-            service.titles { titlesInB = $0 }
+            service.titles(for: ["alpha.md"]) { titlesInB = $0 }
             Check.expect(waitOnMain(timeout: 2.0) { titlesInB != nil }, "titles in Vault B completed")
             pumpMain(for: 0.1)
 
@@ -333,7 +333,7 @@ func runVaultServiceTests() {
             Check.equal(staleWriteReplyFired, false, "stale write reply dropped after vault switch")
 
             var titlesInB: [String: String]?
-            service.titles { titlesInB = $0 }
+            service.titles(for: ["a.md"]) { titlesInB = $0 }
             Check.expect(waitOnMain(timeout: 2.0) { titlesInB != nil })
             Check.equal(titlesInB?["a.md"], nil, "old-session write did not pollute new vault's index")
             }
@@ -470,7 +470,7 @@ func runVaultServiceTests() {
             pumpMain(for: 0.05)
         }
 
-        Check.test("titles(including:) resolves pinned titles immediately after a vault switch reset (222)") {
+        Check.test("titles(for:) resolves pinned titles immediately after a vault switch reset (222, 223)") {
             MainActor.assumeIsolated {
             let vaultA = makeTempDir("pane-vs-ta")
             let vaultB = makeTempDir("pane-vs-tb")
@@ -482,7 +482,7 @@ func runVaultServiceTests() {
             service.setVault(vaultB)
 
             var titles: [String: String]?
-            service.titles(including: ["pin.md"]) { titles = $0 }
+            service.titles(for: ["pin.md"]) { titles = $0 }
             Check.expect(waitOnMain(timeout: 2.0) { titles != nil }, "titles resolved")
             Check.equal(titles?["pin.md"], "Pinned After Move", "pinned note keeps title without full scan")
             Check.equal(titles?["a.md"], nil, "old vault title cleared")
@@ -772,6 +772,153 @@ func runVaultServiceTests() {
                 "newer buffer saved instead of archiving stale failed snapshot"
             )
             Check.equal(RecentlyDeleted.list(in: deleted).isEmpty, true, "nothing archived to Recently Deleted")
+            }
+        }
+
+        Check.test("present() lists note filenames without reading bodies or probing availability (223)") {
+            MainActor.assumeIsolated {
+            let vault = makeTempDir("pane-vs-present-fast")
+            let deleted = makeTempDir("pane-vs-present-fast-del")
+            for i in 0..<5 {
+                _ = try? VaultIO.write(
+                    text: "# Note \(i)\nbody \(i)\n",
+                    to: vault.appendingPathComponent("note-\(i).md"),
+                    expectedHash: nil
+                )
+            }
+            try? Data("ignored".utf8).write(to: vault.appendingPathComponent(".hidden.md"))
+            try? Data("ignored".utf8).write(to: vault.appendingPathComponent("readme.txt"))
+
+            let probes = OSAllocatedUnfairLock(initialState: 0)
+            let service = VaultService(
+                vault: vault,
+                deletedStore: deleted,
+                availabilityOf: { url in
+                    probes.withLock { $0 += 1 }
+                    return VaultIO.availability(of: url)
+                }
+            )
+
+            var names: Set<String>?
+            service.present { names = $0 }
+            Check.expect(waitOnMain(timeout: 2.0) { names != nil }, "present completed")
+            Check.equal(names, Set((0..<5).map { "note-\($0).md" }))
+            Check.equal(probes.withLock { $0 }, 0, "present() must not stat/read note bodies")
+            }
+        }
+
+        Check.test("menu titles return only the requested pinned notes without scanning the vault (223)") {
+            MainActor.assumeIsolated {
+            let vault = makeTempDir("pane-vs-pin-titles")
+            let deleted = makeTempDir("pane-vs-pin-titles-del")
+            for i in 0..<5 {
+                _ = try? VaultIO.write(
+                    text: "# Note \(i)\nbody\n",
+                    to: vault.appendingPathComponent("n\(i).md"),
+                    expectedHash: nil
+                )
+            }
+            _ = try? VaultIO.write(
+                text: "# Pinned One\nbody\n",
+                to: vault.appendingPathComponent("pin.md"),
+                expectedHash: nil
+            )
+
+            let probes = OSAllocatedUnfairLock(initialState: [String]())
+            let service = VaultService(
+                vault: vault,
+                deletedStore: deleted,
+                availabilityOf: { url in
+                    probes.withLock { $0.append(url.lastPathComponent) }
+                    return VaultIO.availability(of: url)
+                }
+            )
+
+            // 1. Before index exists: asking for one pinned note probes only that file.
+            var pinOnly: [String: String]?
+            service.titles(for: ["pin.md"]) { pinOnly = $0 }
+            Check.expect(waitOnMain(timeout: 2.0) { pinOnly != nil })
+            Check.equal(pinOnly, ["pin.md": "Pinned One"])
+            Check.equal(probes.withLock { $0 }, ["pin.md"], "only pinned file read on startup")
+
+            // 2. Even after the full index is warm, asking for pinned titles returns ONLY pinned notes.
+            var warmed = false
+            service.rows(query: "", state: AppState(), current: nil, refresh: true) { _ in warmed = true }
+            Check.expect(waitOnMain(timeout: 2.0) { warmed })
+
+            var afterWarm: [String: String]?
+            service.titles(for: ["pin.md"]) { afterWarm = $0 }
+            Check.expect(waitOnMain(timeout: 2.0) { afterWarm != nil })
+            Check.equal(afterWarm, ["pin.md": "Pinned One"], "no unrequested vault titles in menu map")
+
+            // 3. Refreshing a changed pinned note picks up its new disk title without full scan.
+            _ = try? VaultIO.write(
+                text: "# Pinned Renamed\nbody\n",
+                to: vault.appendingPathComponent("pin.md"),
+                expectedHash: nil
+            )
+            var refreshed: [String: String]?
+            service.titles(for: ["pin.md"], refreshing: ["pin.md"]) { refreshed = $0 }
+            Check.expect(waitOnMain(timeout: 2.0) { refreshed != nil })
+            Check.equal(refreshed, ["pin.md": "Pinned Renamed"], "changed pinned title refreshes from disk")
+
+            var empty: [String: String]?
+            service.titles(for: []) { empty = $0 }
+            Check.expect(waitOnMain(timeout: 2.0) { empty != nil })
+            Check.equal(empty, [:], "zero pins returns empty map")
+            }
+        }
+
+        Check.test("mostRecentFilename picks top note across all sort modes without reading bodies (223)") {
+            MainActor.assumeIsolated {
+            let vault = makeTempDir("pane-vs-most-recent")
+            let deleted = makeTempDir("pane-vs-most-recent-del")
+            let oldCreated = "2026-01-05-0900-old.md"
+            let midCreated = "2026-06-10-1200-mid.md"
+            let newCreated = "2026-11-20-1500-new.md"
+
+            for (name, mtime) in [
+                (oldCreated, Date(timeIntervalSince1970: 1_795_000_300)), // newest mtime
+                (midCreated, Date(timeIntervalSince1970: 1_795_000_200)),
+                (newCreated, Date(timeIntervalSince1970: 1_795_000_100)), // newest creation timestamp
+            ] {
+                let u = vault.appendingPathComponent(name)
+                _ = try? VaultIO.write(text: "# \(name)\n", to: u, expectedHash: nil)
+                try? FileManager.default.setAttributes([.modificationDate: mtime], ofItemAtPath: u.path)
+            }
+
+            let probes = OSAllocatedUnfairLock(initialState: 0)
+            let service = VaultService(
+                vault: vault,
+                deletedStore: deleted,
+                availabilityOf: { url in
+                    probes.withLock { $0 += 1 }
+                    return VaultIO.availability(of: url)
+                }
+            )
+
+            var state = AppState()
+            state.notes[midCreated] = NoteState(lastOpened: Date(timeIntervalSince1970: 1_795_000_999))
+
+            @MainActor
+            func top(_ order: Settings.NoteOrder, _ st: AppState) -> String? {
+                var got: String??
+                service.mostRecentFilename(state: st, order: order) { got = $0 }
+                Check.expect(waitOnMain(timeout: 2.0) { got != nil })
+                return got ?? nil
+            }
+
+            Check.equal(top(.modified, state), oldCreated, "modified picks newest mtime")
+            Check.equal(top(.opened, state), midCreated, "opened picks newest max(mtime, lastOpened)")
+            Check.equal(top(.created, state), newCreated, "created picks newest filename timestamp")
+
+            state.notes[newCreated] = NoteState(isPinned: true)
+            Check.equal(top(.modified, state), newCreated, "pinned note outranks newer unpinned note")
+            Check.equal(probes.withLock { $0 }, 0, "mostRecentFilename never probes availability or reads bodies")
+
+            let emptyVault = makeTempDir("pane-vs-most-recent-empty")
+            _ = service.setVault(emptyVault)
+            Check.equal(top(.modified, AppState()), nil, "empty vault returns nil")
             }
         }
     }

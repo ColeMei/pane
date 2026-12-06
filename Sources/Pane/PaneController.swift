@@ -472,15 +472,15 @@ final class PaneController: NSObject {
             open(last, automaticVaultSwitch: fromVaultSwitch)
             return
         }
-        // Nothing remembered: take whatever the vault has, most recent first.
-        vault.rows(query: "", state: state.value, current: nil, order: settings.value.noteOrder) {
-            [weak self] snapshot in
+        // Nothing remembered: pick the newest note from filenames + mtimes without reading bodies (223).
+        vault.mostRecentFilename(state: state.value, order: settings.value.noteOrder) {
+            [weak self] filename in
             guard let self else { return }
             if fromVaultSwitch {
                 guard self.canCompleteAutomaticOpen(originGeneration: originGeneration) else { return }
             }
-            if let first = snapshot.rows.first {
-                self.open(first.filename, automaticVaultSwitch: fromVaultSwitch)
+            if let filename {
+                self.open(filename, automaticVaultSwitch: fromVaultSwitch)
             } else {
                 self.pendingVaultSwitchOpen = false
                 if !fromVaultSwitch || !self.isDraft {
