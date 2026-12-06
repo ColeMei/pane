@@ -88,6 +88,42 @@ public struct SwitcherRow: Codable, Equatable, Sendable {
 /// re-read only when their size or modification date moves. That check is a `stat`, not a read.
 public final class NoteIndex {
 
+    /// Maximum rows delivered per switcher page (225, PLAN-0.8.0 D6).
+    public static let pageSize = 100
+
+    /// One page of switcher rows produced by `beginQuery` or `nextPage` (225).
+    public struct Page: Equatable, Sendable {
+        public var generation: Int
+        public var query: String
+        public var rows: [SwitcherRow]
+        /// Total notes matching `query` across the vault (equals `totalNotes` when `query` is empty).
+        public var totalMatches: Int
+        /// Total notes currently in the vault.
+        public var totalNotes: Int
+        /// Starting index of `rows` within the frozen ordered list.
+        public var offset: Int
+        /// True when another page can be fetched from the frozen ordered list (empty query only).
+        public var hasMore: Bool
+
+        public init(
+            generation: Int,
+            query: String,
+            rows: [SwitcherRow],
+            totalMatches: Int,
+            totalNotes: Int,
+            offset: Int,
+            hasMore: Bool
+        ) {
+            self.generation = generation
+            self.query = query
+            self.rows = rows
+            self.totalMatches = totalMatches
+            self.totalNotes = totalNotes
+            self.offset = offset
+            self.hasMore = hasMore
+        }
+    }
+
     /// Cached per note, so `refresh` can skip files that have not moved.
     private struct Entry {
         var record: NoteRecord
@@ -96,7 +132,26 @@ public final class NoteIndex {
         var textFlags: NoteSearch.TextFlags
     }
 
+    private struct FrozenItem {
+        let filename: String
+        let title: String
+        let preview: String
+        let activity: Date
+        let pinned: Bool
+    }
+
+    private struct FrozenQuery {
+        let generation: Int
+        let query: String
+        let items: [FrozenItem]
+        let banded: Bool
+        let totalNotes: Int
+        let current: String?
+        let formatContext: NoteOrdering.FormatContext
+    }
+
     private var entries: [String: Entry] = [:]
+    private var frozen: FrozenQuery?
 
     public init() {}
 
@@ -211,6 +266,207 @@ public final class NoteIndex {
     /// Drops every cached note record, used when `VaultService` switches vault sessions (222).
     public func reset() {
         entries.removeAll()
+        frozen = nil
+    }
+
+    // MARK: - Paged queries (225)
+
+    /// Evaluates `query`, freezes its ordered list for empty-query paging, and formats dates,
+    /// bands, and snippets ONLY for the returned page of at most `pageSize` rows (225, D6).
+    ///
+    /// Returns `nil` early when `shouldCancel()` reports a newer query generation has arrived.
+    public func beginQuery(
+        query: String,
+        generation: Int,
+        state: AppState,
+        current: String?,
+        order: Settings.NoteOrder = .modified,
+        pageSize: Int = NoteIndex.pageSize,
+        now: Date = Date(),
+        calendar: Calendar = .current,
+        locale: Locale = .current,
+        shouldCancel: () -> Bool = { false }
+    ) -> Page? {
+        let limit = max(1, pageSize)
+        let trimmed = query.trimmingCharacters(in: .whitespaces)
+        let totalNotes = entries.count
+
+        if trimmed.isEmpty {
+            var items: [FrozenItem] = []
+            items.reserveCapacity(totalNotes)
+            var visited = 0
+            for entry in entries.values {
+                if (visited & 255) == 0, shouldCancel() { return nil }
+                visited += 1
+                let record = entry.record
+                let noteState = state.note(record.filename)
+                items.append(FrozenItem(
+                    filename: record.filename,
+                    title: record.title,
+                    preview: record.preview,
+                    activity: NoteOrdering.activity(
+                        order,
+                        filename: record.filename,
+                        modified: record.modified,
+                        lastOpened: noteState.lastOpened
+                    ),
+                    pinned: noteState.isPinned
+                ))
+            }
+            if shouldCancel() { return nil }
+
+            items.sort { a, b in
+                if a.pinned != b.pinned { return a.pinned }
+                if a.activity != b.activity { return a.activity > b.activity }
+                return a.filename > b.filename
+            }
+            if shouldCancel() { return nil }
+
+            let banded = items.count >= NoteOrdering.groupingThreshold
+            let fmt = NoteOrdering.FormatContext(now: now, calendar: calendar, locale: locale)
+            let frozenQuery = FrozenQuery(
+                generation: generation,
+                query: query,
+                items: items,
+                banded: banded,
+                totalNotes: totalNotes,
+                current: current,
+                formatContext: fmt
+            )
+            self.frozen = frozenQuery
+            let end = min(limit, items.count)
+            let pageRows = materialize(frozenQuery, range: 0..<end)
+            return Page(
+                generation: generation,
+                query: query,
+                rows: pageRows,
+                totalMatches: items.count,
+                totalNotes: totalNotes,
+                offset: 0,
+                hasMore: end < items.count
+            )
+        }
+
+        // Non-empty query: score matches, sort by relevance then recency, and format only the best
+        // `limit` rows (dates and body snippets are never built for rows outside the cap) (225).
+        struct Scored {
+            let record: NoteRecord
+            let activity: Date
+            let pinned: Bool
+            let bodyRange: Range<String.Index>?
+            let score: Int
+        }
+
+        let prepared = NoteSearch.PreparedQuery(trimmed)
+        var scored: [Scored] = []
+        var visited = 0
+        for entry in entries.values {
+            if (visited & 255) == 0, shouldCancel() { return nil }
+            visited += 1
+            let record = entry.record
+            guard let hit = NoteSearch.score(
+                record: record, query: prepared, textFlags: entry.textFlags
+            ) else { continue }
+            let noteState = state.note(record.filename)
+            scored.append(Scored(
+                record: record,
+                activity: NoteOrdering.activity(
+                    order,
+                    filename: record.filename,
+                    modified: record.modified,
+                    lastOpened: noteState.lastOpened
+                ),
+                pinned: noteState.isPinned,
+                bodyRange: hit.bodyRange,
+                score: hit.score
+            ))
+        }
+        if shouldCancel() { return nil }
+
+        scored.sort { a, b in
+            if a.score != b.score { return a.score > b.score }
+            if a.activity != b.activity { return a.activity > b.activity }
+            return a.record.filename > b.record.filename
+        }
+        if shouldCancel() { return nil }
+
+        self.frozen = nil
+        let fmt = NoteOrdering.FormatContext(now: now, calendar: calendar, locale: locale)
+        let end = min(limit, scored.count)
+        var pageRows: [SwitcherRow] = []
+        pageRows.reserveCapacity(end)
+        for item in scored[0..<end] {
+            let match: SwitcherRow.Match? = item.bodyRange.flatMap { range in
+                item.record.text.map { NoteSearch.snippet(in: $0, range: range) }
+            }
+            pageRows.append(SwitcherRow(
+                filename: item.record.filename,
+                title: item.record.title,
+                time: fmt.relativeTime(item.activity),
+                preview: item.record.preview,
+                band: nil,
+                pinned: item.pinned ? true : nil,
+                current: item.record.filename == current ? true : nil,
+                match: match
+            ))
+        }
+
+        return Page(
+            generation: generation,
+            query: query,
+            rows: pageRows,
+            totalMatches: scored.count,
+            totalNotes: totalNotes,
+            offset: 0,
+            hasMore: false
+        )
+    }
+
+    /// Slices the next page from the frozen empty-query list for `generation`, formatting dates and
+    /// bands only for the requested slice (225).
+    public func nextPage(
+        generation: Int,
+        offset: Int,
+        pageSize: Int = NoteIndex.pageSize
+    ) -> Page? {
+        guard let frozen,
+              frozen.generation == generation,
+              offset >= 0,
+              offset < frozen.items.count
+        else { return nil }
+        let end = min(offset + max(1, pageSize), frozen.items.count)
+        return Page(
+            generation: generation,
+            query: frozen.query,
+            rows: materialize(frozen, range: offset..<end),
+            totalMatches: frozen.items.count,
+            totalNotes: frozen.totalNotes,
+            offset: offset,
+            hasMore: end < frozen.items.count
+        )
+    }
+
+    private func materialize(_ frozen: FrozenQuery, range: Range<Int>) -> [SwitcherRow] {
+        var rows: [SwitcherRow] = []
+        rows.reserveCapacity(range.count)
+        for item in frozen.items[range] {
+            let band: String? = frozen.banded
+                ? frozen.formatContext.label(
+                    for: frozen.formatContext.band(modified: item.activity, isPinned: item.pinned)
+                )
+                : nil
+            rows.append(SwitcherRow(
+                filename: item.filename,
+                title: item.title,
+                time: frozen.formatContext.relativeTime(item.activity),
+                preview: item.preview,
+                band: band,
+                pinned: item.pinned ? true : nil,
+                current: item.filename == frozen.current ? true : nil,
+                match: nil
+            ))
+        }
+        return rows
     }
 
     // MARK: - Rows

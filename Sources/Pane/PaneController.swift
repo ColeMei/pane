@@ -1133,11 +1133,15 @@ final class PaneController: NSObject {
             self.restoreFocusIfVisible()
         }
         if switcherIsOpen {
+            renderedSwitcherGeneration = 0
             if switcherShowsDeleted {
                 editor.callJSON("showDeleted", ["[]"])
                 sendDeletedRows()
             } else {
-                editor.callJSON("showNotes", ["[]", "0", "\"\""])
+                editor.callJSON(
+                    "showNotes",
+                    ["[]", "0", "\"\"", String(activeSwitcherGeneration), "0", "false"]
+                )
             }
         }
         hideBanner()
@@ -1298,7 +1302,7 @@ final class PaneController: NSObject {
 
     /// Reacts to the vault changing underneath us. Called on the main thread by the watcher.
     func vaultChanged(filenames: [String]) {
-        refreshSwitcherIfOpen()
+        refreshSwitcherIfOpen(refreshDisk: true)
 
         guard let current = currentFilename else { return }
         guard filenames.contains(current) else {
@@ -1549,9 +1553,15 @@ final class PaneController: NSObject {
 
     // MARK: - Switcher
 
-    private func refreshSwitcherIfOpen() {
+    private var lastQuery = ""
+    /// Latest query generation requested by the web layer (225, PLAN-0.8.0 D6).
+    private var activeSwitcherGeneration = 0
+    /// Query generation WebContent has finished rendering; row actions and page fetches must match.
+    private var renderedSwitcherGeneration = 0
+
+    private func refreshSwitcherIfOpen(refreshDisk: Bool = false) {
         guard switcherIsOpen, !switcherShowsDeleted else { return }
-        sendRows(query: lastQuery)
+        sendRows(query: lastQuery, generation: activeSwitcherGeneration, refresh: refreshDisk)
     }
 
     private func sendDeletedRows() {
@@ -1565,31 +1575,72 @@ final class PaneController: NSObject {
         }
     }
 
-    private var lastQuery = ""
-
-    private func sendRows(query: String) {
+    private func sendRows(query: String, generation: Int, refresh: Bool) {
+        guard generation >= activeSwitcherGeneration else { return }
         lastQuery = query
+        activeSwitcherGeneration = generation
         let session = vault.currentSession
-        vault.rows(
+        vault.queryNotes(
             query: query,
+            generation: generation,
             state: state.value,
             current: currentFilename,
-            order: settings.value.noteOrder
-        ) { [weak self] snapshot in
-            guard let self, self.vault.isCurrent(session) else { return }
-            // Arm `switcherSessionID` only after WebContent has finished rendering these rows so
-            // any `postMessage` already in transit from the previous vault is still dropped (222).
+            order: settings.value.noteOrder,
+            refresh: refresh
+        ) { [weak self] page in
+            guard let self,
+                  self.vault.isCurrent(session),
+                  self.switcherIsOpen,
+                  !self.switcherShowsDeleted,
+                  page.generation == self.activeSwitcherGeneration
+            else { return }
+            // Arm `switcherSessionID` and `renderedSwitcherGeneration` only after WebContent has
+            // finished rendering these rows so stale clicks/actions are dropped (222, 225).
             self.editor.callJSON(
                 "showNotes",
                 [
-                    EditorWebView.encode(snapshot.rows),
-                    String(snapshot.total),
-                    EditorWebView.encode(snapshot.query),
+                    EditorWebView.encode(page.rows),
+                    String(page.totalNotes),
+                    EditorWebView.encode(page.query),
+                    String(page.generation),
+                    String(page.totalMatches),
+                    page.hasMore ? "true" : "false",
                 ]
             ) { [weak self] in
-                guard let self, self.vault.isCurrent(session) else { return }
+                guard let self,
+                      self.vault.isCurrent(session),
+                      page.generation == self.activeSwitcherGeneration
+                else { return }
                 self.switcherSessionID = session.id
+                self.renderedSwitcherGeneration = page.generation
             }
+        }
+    }
+
+    private func sendNextRowsPage(generation: Int, offset: Int) {
+        guard switcherIsOpen,
+              !switcherShowsDeleted,
+              switcherSessionID == vault.currentSession.id,
+              generation == activeSwitcherGeneration,
+              generation == renderedSwitcherGeneration
+        else { return }
+        let session = vault.currentSession
+        vault.nextNotesPage(generation: generation, offset: offset) { [weak self] page in
+            guard let self,
+                  self.vault.isCurrent(session),
+                  self.switcherIsOpen,
+                  !self.switcherShowsDeleted,
+                  page.generation == self.activeSwitcherGeneration,
+                  page.generation == self.renderedSwitcherGeneration
+            else { return }
+            self.editor.callJSON(
+                "appendNotes",
+                [
+                    EditorWebView.encode(page.rows),
+                    String(page.generation),
+                    page.hasMore ? "true" : "false",
+                ]
+            )
         }
     }
 
@@ -1760,7 +1811,7 @@ final class PaneController: NSObject {
         // `settings.json` reloads live (decision 32), and the switcher is the one surface whose
         // *content* a setting changes. An open list would otherwise keep the old order until it was
         // closed and reopened, which reads as the setting not having taken.
-        if switcherIsOpen { sendRows(query: lastQuery) }
+        if switcherIsOpen { refreshSwitcherIfOpen(refreshDisk: false) }
     }
 
     // MARK: - Hide from Screen Capture
@@ -1873,24 +1924,39 @@ extension PaneController: EditorWebViewDelegate {
             guard let filename = currentFilename else { return }
             state.update { $0.recordCaret(filename, offset: caret, scrollLine: scrollLine) }
 
-        case .requestNotes(let query):
+        case .requestNotes(let query, let generation, let refresh):
             switcherShowsDeleted = false
-            sendRows(query: query)
+            sendRows(query: query, generation: generation, refresh: refresh)
 
-        case .openNote(let filename):
+        case .requestMoreNotes(let generation, let offset):
+            sendNextRowsPage(generation: generation, offset: offset)
+
+        case .openNote(let filename, let generation):
             guard switcherSessionID == vault.currentSession.id else { return }
+            if let generation {
+                guard generation == renderedSwitcherGeneration,
+                      generation == activeSwitcherGeneration else { return }
+            }
             open(filename)
 
-        case .createNote(let title):
-            if title.isEmpty {
+        case .createNote(let title, let generation):
+            if let generation {
+                guard switcherSessionID == vault.currentSession.id,
+                      generation == renderedSwitcherGeneration,
+                      generation == activeSwitcherGeneration else { return }
+            } else if title.isEmpty {
                 guard editorSessionID == vault.currentSession.id else { return }
             } else {
                 guard switcherSessionID == vault.currentSession.id else { return }
             }
             createNote(title: title)
 
-        case .togglePin(let filename):
-            if switcherIsOpen {
+        case .togglePin(let filename, let generation):
+            if let generation {
+                guard switcherSessionID == vault.currentSession.id,
+                      generation == renderedSwitcherGeneration,
+                      generation == activeSwitcherGeneration else { return }
+            } else if switcherIsOpen {
                 guard switcherSessionID == vault.currentSession.id else { return }
             } else {
                 guard editorSessionID == vault.currentSession.id else { return }
@@ -1898,8 +1964,12 @@ extension PaneController: EditorWebViewDelegate {
             }
             togglePin(filename)
 
-        case .deleteNote(let filename):
-            if switcherIsOpen {
+        case .deleteNote(let filename, let generation):
+            if let generation {
+                guard switcherSessionID == vault.currentSession.id,
+                      generation == renderedSwitcherGeneration,
+                      generation == activeSwitcherGeneration else { return }
+            } else if switcherIsOpen {
                 guard switcherSessionID == vault.currentSession.id else { return }
             } else {
                 guard editorSessionID == vault.currentSession.id, filename == currentFilename else { return }
@@ -1920,7 +1990,11 @@ extension PaneController: EditorWebViewDelegate {
 
         case .switcherOpen(let open, let height):
             switcherIsOpen = open
-            if !open { switcherShowsDeleted = false }
+            if !open {
+                switcherShowsDeleted = false
+                renderedSwitcherGeneration = 0
+                vault.invalidateQueries()
+            }
             // Zero on open, because the rows are a round trip away and there is nothing to measure
             // yet; the first render sends the real one. Holding the previous value until then keeps
             // a re-opened switcher from collapsing the pane for a frame.

@@ -36,11 +36,12 @@ export interface SwitcherPaintSample {
 interface SwitcherOptions {
   root: HTMLElement;
   pane: HTMLElement;
-  onQuery: (query: string) => void;
-  onOpen: (filename: string) => void;
-  onCreate: (title: string) => void;
-  onPin: (filename: string) => void;
-  onDelete: (filename: string) => void;
+  onQuery: (query: string, generation: number, refresh: boolean) => void;
+  onLoadMore: (generation: number, offset: number) => void;
+  onOpen: (filename: string, generation: number) => void;
+  onCreate: (title: string, generation: number) => void;
+  onPin: (filename: string, generation: number) => void;
+  onDelete: (filename: string, generation: number) => void;
   /** Delete Note's binding in force, so ⌃X deletes the selected row and its ✕ names the key (182). */
   isDeleteKey: (event: KeyboardEvent) => boolean;
   deleteKeyCaps: () => string;
@@ -77,6 +78,8 @@ export function mountSwitcher(options: SwitcherOptions) {
 
   let rows: NoteSummary[] = [];
   let selected = 0;
+  /** Filename currently selected, so in-place list updates follow the note (225). */
+  let selectedFilename: string | null = null;
   let query = "";
   let mode: Mode = "notes";
   /** Every deleted note, unfiltered. Searching this list is done here — see `applyQuery`. */
@@ -86,10 +89,18 @@ export function mountSwitcher(options: SwitcherOptions) {
   /** Suppresses premature queries while an input method is composing raw letters (213). */
   let composingQuery = false;
   let lastQuery = "";
+  /** Monotonic generation incremented on every open, close, and search keystroke (225). */
+  let queryGeneration = 0;
+  /** Generation of the rows currently painted in the DOM; stale replies and actions are dropped. */
+  let activeGeneration = 0;
+  let totalMatches = 0;
+  let hasMore = false;
+  let loadingMore = false;
+  let lastRenderedBand: string | undefined;
   /** Scratch-only bench timing: armed only when Swift enables it in a bench scratch build. */
   let benchPaintEnabled = false;
   let paintSeq = 0;
-  let pendingPaint: { seq: number; query: string; startedAt: number } | null = null;
+  let pendingPaint: { seq: number; generation: number; query: string; startedAt: number } | null = null;
 
   function setBenchPaintEnabled(enabled: boolean): void {
     benchPaintEnabled = enabled;
@@ -138,13 +149,18 @@ export function mountSwitcher(options: SwitcherOptions) {
   function open(): void {
     if (isOpen()) return;
     mode = "notes";
+    queryGeneration += 1;
+    selectedFilename = null;
+    hasMore = false;
+    loadingMore = false;
+    lastRenderedBand = undefined;
     if (benchPaintEnabled) {
       paintSeq += 1;
       pendingPaint = null;
     }
     pointer.reset();
     show();
-    options.onQuery("");
+    options.onQuery("", queryGeneration, true);
   }
 
   /**
@@ -155,6 +171,11 @@ export function mountSwitcher(options: SwitcherOptions) {
    */
   function openDeleted(): void {
     mode = "deleted";
+    queryGeneration += 1;
+    selectedFilename = null;
+    hasMore = false;
+    loadingMore = false;
+    lastRenderedBand = undefined;
     pointer.reset();
     deleted = [];
     show();
@@ -163,6 +184,9 @@ export function mountSwitcher(options: SwitcherOptions) {
 
   function close(): void {
     if (!isOpen()) return;
+    queryGeneration += 1;
+    hasMore = false;
+    loadingMore = false;
     if (benchPaintEnabled) {
       paintSeq += 1;
       pendingPaint = null;
@@ -201,14 +225,42 @@ export function mountSwitcher(options: SwitcherOptions) {
     );
   }
 
-  function render(notes: NoteSummary[], total: number, forQuery: string): void {
+  function render(
+    notes: NoteSummary[],
+    total: number,
+    forQuery: string,
+    generation?: number,
+    matchCount?: number,
+    more?: boolean
+  ): void {
     // A `requestNotes` already in flight when Recently Deleted opened would otherwise land here and
     // replace the deleted list with the vault's — the two share one panel and one round trip.
     if (mode !== "notes") return;
 
+    // Latest-only: ignore stale replies from a superseded query or closed opening (225).
+    const gen = generation ?? queryGeneration;
+    if (gen !== queryGeneration) return;
+
+    const preserveSelection = forQuery === query && activeGeneration === gen && selectedFilename !== null;
+    activeGeneration = gen;
     rows = notes;
     query = forQuery;
-    if (selected >= rows.length) selected = Math.max(0, rows.length - 1);
+    totalMatches = matchCount ?? notes.length;
+    hasMore = Boolean(more);
+    loadingMore = false;
+    lastRenderedBand = undefined;
+
+    if (preserveSelection && selectedFilename) {
+      const idx = rows.findIndex((n) => n.filename === selectedFilename);
+      if (idx >= 0) {
+        selected = idx;
+      } else if (selected >= rows.length) {
+        selected = Math.max(0, rows.length - 1);
+      }
+    } else if (selected >= rows.length) {
+      selected = Math.max(0, rows.length - 1);
+    }
+    selectedFilename = rows[selected]?.filename ?? null;
 
     search.placeholder = total === 0 ? "Search notes…" : `Search ${total} notes…`;
 
@@ -224,7 +276,12 @@ export function mountSwitcher(options: SwitcherOptions) {
       renderRows(total);
     }
 
-    if (benchPaintEnabled && pendingPaint && pendingPaint.query === forQuery) {
+    if (
+      benchPaintEnabled &&
+      pendingPaint &&
+      pendingPaint.generation === gen &&
+      pendingPaint.query === forQuery
+    ) {
       const { seq, startedAt } = pendingPaint;
       pendingPaint = null;
       const renderMs = performance.now() - startedAt;
@@ -246,6 +303,29 @@ export function mountSwitcher(options: SwitcherOptions) {
         });
       });
     }
+  }
+
+  /** Appends the next page of the frozen empty-query list without disturbing existing DOM or scroll (225). */
+  function append(moreRows: NoteSummary[], generation: number, more: boolean): void {
+    if (mode !== "notes" || !isOpen()) return;
+    if (generation !== queryGeneration || generation !== activeGeneration) return;
+    loadingMore = false;
+    hasMore = more;
+    if (moreRows.length === 0) {
+      updateFade();
+      return;
+    }
+
+    const startIndex = rows.length;
+    rows = rows.concat(moreRows);
+    const html = buildRowsHtml(moreRows, startIndex);
+    const fade = list.querySelector(".switcher__fade");
+    if (fade) {
+      fade.insertAdjacentHTML("beforebegin", html);
+    } else {
+      list.insertAdjacentHTML("beforeend", html);
+    }
+    updateFade();
   }
 
   /**
@@ -325,17 +405,14 @@ export function mountSwitcher(options: SwitcherOptions) {
     reportHeight();
   }
 
-  function renderRows(total: number): void {
-    // Say the retention where the deleted notes are. It was only ever on the Storage tab, which is
-    // the one screen you are not looking at while trying to get something back — and "how long have
-    // I got?" is the question this list exists to answer.
+  function buildRowsHtml(slice: NoteSummary[], startIndex: number): string {
     let html = "";
-    let lastBand: string | undefined;
-
-    rows.forEach((note, index) => {
-      if (note.band && note.band !== lastBand) {
+    for (let i = 0; i < slice.length; i += 1) {
+      const note = slice[i]!;
+      const index = startIndex + i;
+      if (note.band && note.band !== lastRenderedBand) {
         html += `<div class="switcher__group">${escapeHtml(note.band)}</div>`;
-        lastBand = note.band;
+        lastRenderedBand = note.band;
       }
 
       // A body match replaces the first-line preview with the matched snippet.
@@ -384,7 +461,13 @@ export function mountSwitcher(options: SwitcherOptions) {
           </div>
           <div class="switcher__meta">${meta}</div>
         </div>`;
-    });
+    }
+    return html;
+  }
+
+  function renderRows(total: number): void {
+    lastRenderedBand = undefined;
+    const html = buildRowsHtml(rows, 0);
 
     list.innerHTML = html + `<div class="switcher__fade" aria-hidden="true"></div>`;
 
@@ -395,7 +478,7 @@ export function mountSwitcher(options: SwitcherOptions) {
       mode === "deleted"
         ? `<span>${total} deleted</span><span class="switcher__footer-spacer"></span><span>↑↓ navigate</span><span>⏎ restore</span>`
         : query
-          ? `<span>${rows.length} of ${total} notes match</span><span class="switcher__footer-spacer"></span><span>⏎ open</span>`
+          ? `<span>${totalMatches} of ${total} notes match</span><span class="switcher__footer-spacer"></span><span>⏎ open</span>`
           : total < 8
             ? `<span>${total} notes</span><span class="switcher__footer-spacer"></span><span>⏎ open</span><span>⌘N new</span>`
             : `<span>${total} notes</span><span class="switcher__footer-spacer"></span><span>↑↓ navigate</span><span>⏎ open</span><span>⌘⏎ pin</span>`;
@@ -418,10 +501,18 @@ export function mountSwitcher(options: SwitcherOptions) {
     const overflows = list.scrollHeight > list.clientHeight + 1;
     root.toggleAttribute("data-overflows", overflows);
     // A pixel of slack: fractional layout means `scrollTop` can stop a hair short of the arithmetic.
+    // While more pages remain on an empty query, the fade stays visible to show there is more below.
     root.toggleAttribute(
       "data-at-end",
-      overflows && list.scrollTop + list.clientHeight >= list.scrollHeight - 1
+      overflows && !hasMore && list.scrollTop + list.clientHeight >= list.scrollHeight - 1
     );
+  }
+
+  function maybeLoadMore(): void {
+    if (mode !== "notes" || !isOpen() || query !== "" || !hasMore || loadingMore) return;
+    if (activeGeneration !== queryGeneration) return;
+    loadingMore = true;
+    options.onLoadMore(activeGeneration, rows.length);
   }
 
   function scrollSelectedIntoView(): void {
@@ -444,12 +535,16 @@ export function mountSwitcher(options: SwitcherOptions) {
   function move(delta: number): void {
     if (rows.length === 0) return;
     select(Math.min(rows.length - 1, Math.max(0, selected + delta)), { scroll: true });
+    if (delta > 0 && selected >= rows.length - 15) {
+      maybeLoadMore();
+    }
   }
 
   /** One selected row, and the pointer moves it — see the note on `select` in action-panel.ts. */
   function select(index: number, options: { scroll?: boolean } = {}): void {
     if (index === selected && !options.scroll) return;
     selected = index;
+    selectedFilename = rows[selected]?.filename ?? null;
     list.querySelectorAll<HTMLElement>(".switcher__row").forEach((row) => {
       row.setAttribute("aria-selected", String(Number(row.dataset.index) === selected));
     });
@@ -469,13 +564,15 @@ export function mountSwitcher(options: SwitcherOptions) {
       return;
     }
 
+    if (activeGeneration !== queryGeneration) return;
+
     if (rows.length === 0) {
       // Empty vault or no results — either way, ⏎ makes a note.
-      options.onCreate(query);
+      options.onCreate(query, activeGeneration);
       close();
       return;
     }
-    options.onOpen(rows[selected]!.filename);
+    options.onOpen(rows[selected]!.filename, activeGeneration);
     close();
   }
 
@@ -487,15 +584,19 @@ export function mountSwitcher(options: SwitcherOptions) {
     if (value === lastQuery) return;
     lastQuery = value;
     selected = 0;
+    selectedFilename = null;
     if (mode === "deleted") {
       query = value;
       applyQuery();
     } else {
+      queryGeneration += 1;
+      hasMore = false;
+      loadingMore = false;
       if (benchPaintEnabled) {
         paintSeq += 1;
-        pendingPaint = { seq: paintSeq, query: value, startedAt };
+        pendingPaint = { seq: paintSeq, generation: queryGeneration, query: value, startedAt };
       }
-      options.onQuery(value);
+      options.onQuery(value, queryGeneration, false);
     }
   }
 
@@ -522,7 +623,9 @@ export function mountSwitcher(options: SwitcherOptions) {
     // Deleted, where the row's only delete has no undo behind it.
     if (mode === "notes" && rows.length > 0 && options.isDeleteKey(event)) {
       event.preventDefault();
-      options.onDelete(rows[selected]!.filename);
+      if (activeGeneration === queryGeneration) {
+        options.onDelete(rows[selected]!.filename, activeGeneration);
+      }
       return;
     }
     switch (event.key) {
@@ -537,7 +640,9 @@ export function mountSwitcher(options: SwitcherOptions) {
       case "Enter":
         event.preventDefault();
         if (event.metaKey && mode === "notes" && rows.length > 0) {
-          options.onPin(rows[selected]!.filename);
+          if (activeGeneration === queryGeneration) {
+            options.onPin(rows[selected]!.filename, activeGeneration);
+          }
         } else {
           activate();
         }
@@ -550,7 +655,12 @@ export function mountSwitcher(options: SwitcherOptions) {
   });
 
   // Programmatic scrolls fire this too, so the arrow keys are covered by the same line as the wheel.
-  list.addEventListener("scroll", updateFade);
+  list.addEventListener("scroll", () => {
+    updateFade();
+    if (list.scrollTop + list.clientHeight >= list.scrollHeight - 400) {
+      maybeLoadMore();
+    }
+  });
 
   // Only a pointer that moved takes the selection (183).
   const pointer = pointerMotion();
@@ -565,8 +675,10 @@ export function mountSwitcher(options: SwitcherOptions) {
 
     if (target.closest("[data-create]")) {
       event.preventDefault();
-      options.onCreate(query);
-      close();
+      if (activeGeneration === queryGeneration) {
+        options.onCreate(query, activeGeneration);
+        close();
+      }
       return;
     }
 
@@ -578,6 +690,7 @@ export function mountSwitcher(options: SwitcherOptions) {
 
     event.preventDefault();
     selected = index;
+    selectedFilename = note.filename;
     // The row's own buttons come first, and `data-forget` in particular *must*: in deleted mode a
     // bare row click restores, so testing that branch first swallows every click on the trash and
     // silently does the opposite of what the button says. Measured — the note came back into the
@@ -587,16 +700,18 @@ export function mountSwitcher(options: SwitcherOptions) {
     } else if (mode === "deleted") {
       options.onRestore(note.filename);
       close();
+    } else if (activeGeneration !== queryGeneration) {
+      return;
     } else if (target.closest("[data-pin]")) {
-      options.onPin(note.filename);
+      options.onPin(note.filename, activeGeneration);
     } else if (target.closest("[data-delete]")) {
-      options.onDelete(note.filename);
+      options.onDelete(note.filename, activeGeneration);
     } else {
-      options.onOpen(note.filename);
+      options.onOpen(note.filename, activeGeneration);
       close();
     }
   });
 
 
-  return { open, close, toggle, render, renderDeleted, openDeleted, isOpen, setBenchPaintEnabled };
+  return { open, close, toggle, render, append, renderDeleted, openDeleted, isOpen, setBenchPaintEnabled };
 }

@@ -921,5 +921,103 @@ func runVaultServiceTests() {
             Check.equal(top(.modified, AppState()), nil, "empty vault returns nil")
             }
         }
+
+        Check.test("queryNotes skips disk refresh on keystrokes, drops superseded generations, and pages frozen results (225)") {
+            MainActor.assumeIsolated {
+            let vault = makeTempDir("pane-vs-d6")
+            let deleted = makeTempDir("pane-vs-d6-del")
+            for i in 0..<12 {
+                _ = try? VaultIO.write(
+                    text: "# Note \(i)\n\nsharedterm item \(i)\n",
+                    to: vault.appendingPathComponent(String(format: "2026-12-06-%04d-n%02d.md", i, i)),
+                    expectedHash: nil
+                )
+            }
+
+            let probes = OSAllocatedUnfairLock(initialState: 0)
+            let gateEnabled = OSAllocatedUnfairLock(initialState: false)
+            let scanEntered = DispatchSemaphore(value: 0)
+            let releaseScan = DispatchSemaphore(value: 0)
+
+            let service = VaultService(
+                vault: vault,
+                deletedStore: deleted,
+                availabilityOf: { url in
+                    probes.withLock { $0 += 1 }
+                    if gateEnabled.withLock({ $0 }), url.lastPathComponent.hasSuffix("n00.md") {
+                        gateEnabled.withLock { $0 = false }
+                        scanEntered.signal()
+                        _ = releaseScan.wait(timeout: .now() + 5)
+                    }
+                    return VaultIO.availability(of: url)
+                }
+            )
+
+            // 1. Opening ⌘P refreshes once and returns the first page (pageSize = 5 for test).
+            var openPage: NoteIndex.Page?
+            service.queryNotes(query: "", generation: 1, state: AppState(), current: nil, refresh: true, pageSize: 5) {
+                openPage = $0
+            }
+            Check.expect(waitOnMain(timeout: 2.0) { openPage != nil })
+            Check.equal(openPage?.rows.count, 5)
+            Check.equal(openPage?.totalNotes, 12)
+            Check.equal(openPage?.hasMore, true)
+            let probesAfterOpen = probes.withLock { $0 }
+            Check.equal(probesAfterOpen, 12)
+
+            // 2. Paging slices page 2 without touching disk, and stale generation page requests are dropped.
+            var page2: NoteIndex.Page?
+            var stalePageFired = false
+            service.nextNotesPage(generation: 99, offset: 5, pageSize: 5) { _ in stalePageFired = true }
+            service.nextNotesPage(generation: 1, offset: 5, pageSize: 5) { page2 = $0 }
+            Check.expect(waitOnMain(timeout: 2.0) { page2 != nil })
+            Check.equal(page2?.rows.count, 5)
+            Check.equal(page2?.offset, 5)
+            Check.equal(page2?.hasMore, true)
+            Check.equal(stalePageFired, false)
+            Check.equal(probes.withLock { $0 }, probesAfterOpen, "paging does not stat disk")
+
+            // 3. Keystroke query (`refresh: false`) does ZERO disk stats.
+            var searchPage: NoteIndex.Page?
+            service.queryNotes(query: "sharedterm", generation: 2, state: AppState(), current: nil, refresh: false, pageSize: 5) {
+                searchPage = $0
+            }
+            Check.expect(waitOnMain(timeout: 2.0) { searchPage != nil })
+            Check.equal(searchPage?.rows.count, 5, "capped at pageSize")
+            Check.equal(searchPage?.totalMatches, 12, "carries exact totalMatches")
+            Check.equal(searchPage?.hasMore, false)
+            Check.equal(probes.withLock { $0 }, probesAfterOpen, "keystroke query never refreshes disk")
+
+            // 4. Superseded generation is dropped while older refresh is blocked on indexQueue.
+            gateEnabled.withLock { $0 = true }
+            var gen3Fired = false
+            var gen4Page: NoteIndex.Page?
+            service.queryNotes(query: "sharedterm", generation: 3, state: AppState(), current: nil, refresh: true, pageSize: 5) { _ in
+                gen3Fired = true
+            }
+            Check.expect(scanEntered.wait(timeout: .now() + 2) == .success, "gen 3 blocked on indexQueue")
+            service.queryNotes(query: "item 11", generation: 4, state: AppState(), current: nil, refresh: false, pageSize: 5) {
+                gen4Page = $0
+            }
+            releaseScan.signal()
+            Check.expect(waitOnMain(timeout: 2.0) { gen4Page != nil }, "latest generation 4 delivered")
+            pumpMain(for: 0.05)
+            Check.equal(gen3Fired, false, "superseded generation 3 dropped")
+            Check.equal(gen4Page?.generation, 4)
+            Check.equal(gen4Page?.totalMatches, 1)
+
+            // 5. invalidateQueries drops an in-flight query (switcher closed).
+            gateEnabled.withLock { $0 = true }
+            var gen5Fired = false
+            service.queryNotes(query: "", generation: 5, state: AppState(), current: nil, refresh: true, pageSize: 5) { _ in
+                gen5Fired = true
+            }
+            Check.expect(scanEntered.wait(timeout: .now() + 2) == .success, "gen 5 started")
+            service.invalidateQueries()
+            releaseScan.signal()
+            pumpMain(for: 0.1)
+            Check.equal(gen5Fired, false, "invalidated query reply dropped")
+            }
+        }
     }
 }

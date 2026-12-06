@@ -48,6 +48,8 @@ public final class VaultService: @unchecked Sendable {
     private let index = NoteIndex()
     /// Session whose entries `index` currently holds; touched only on `indexQueue`.
     private var indexSessionID: UUID
+    /// Whether `index.refresh` has completed at least once for `indexSessionID`; touched only on `indexQueue`.
+    private var indexHasRefreshed = false
 
     /// Resolved once at init so both `writeQueue` and `indexQueue` read an immutable value.
     private let deletedStore: URL?
@@ -55,6 +57,16 @@ public final class VaultService: @unchecked Sendable {
     private let materialize: @Sendable (URL) throws -> Void
 
     private let sessionLock: OSAllocatedUnfairLock<VaultSession>
+
+    private struct QueryFence: Sendable {
+        var sessionID: UUID
+        var generation: Int = 0
+        var epoch: UInt64 = 0
+    }
+
+    /// Tracks the latest active ⌘P query generation/epoch so `indexQueue` drops superseded searches
+    /// before starting or mid-scan (225, PLAN-0.8.0 D6).
+    private let queryFence: OSAllocatedUnfairLock<QueryFence>
 
     private struct PendingWriteReply {
         let id: UInt64
@@ -82,6 +94,7 @@ public final class VaultService: @unchecked Sendable {
     ) {
         let initial = VaultSession(url: vault)
         self.sessionLock = OSAllocatedUnfairLock(initialState: initial)
+        self.queryFence = OSAllocatedUnfairLock(initialState: QueryFence(sessionID: initial.id))
         self.indexSessionID = initial.id
         self.deletedStore = deletedStore
         self.availabilityOf = availabilityOf
@@ -105,6 +118,11 @@ public final class VaultService: @unchecked Sendable {
     public func setVault(_ url: URL) -> VaultSession {
         let next = VaultSession(url: url)
         sessionLock.withLock { $0 = next }
+        queryFence.withLock { fence in
+            fence.sessionID = next.id
+            fence.generation = 0
+            fence.epoch &+= 1
+        }
         pendingWriteReplies.withLock { state in
             state.entries.removeAll { $0.session.id != next.id }
         }
@@ -123,7 +141,20 @@ public final class VaultService: @unchecked Sendable {
         if indexSessionID != session.id {
             index.reset()
             indexSessionID = session.id
+            indexHasRefreshed = false
         }
+    }
+
+    private func isQueryActive(session: VaultSession, generation: Int, epoch: UInt64) -> Bool {
+        guard isCurrent(session) else { return false }
+        return queryFence.withLock {
+            $0.sessionID == session.id && $0.generation == generation && $0.epoch == epoch
+        }
+    }
+
+    /// Cancels any in-flight ⌘P search on `indexQueue` (e.g., when the switcher closes) (225).
+    public func invalidateQueries() {
+        queryFence.withLock { $0.epoch &+= 1 }
     }
 
     private func enqueueIndexUpdate(session: VaultSession, filename: String, text: String, modified: Date) {
@@ -213,6 +244,89 @@ public final class VaultService: @unchecked Sendable {
         }
     }
 
+    /// Runs a latest-only, paginated ⌘P query on `indexQueue` (222, 225, PLAN-0.8.0 D6).
+    ///
+    /// - Only refreshes from disk when `refresh` is `true` (switcher open / external vault change)
+    ///   or the index has not been built yet for this session — never on a search keystroke.
+    /// - Drops superseded generations before running, mid-scan, and before delivering on `@MainActor`.
+    public func queryNotes(
+        query: String,
+        generation: Int,
+        state: AppState,
+        current: String?,
+        order: Settings.NoteOrder = .modified,
+        refresh: Bool = false,
+        pageSize: Int = NoteIndex.pageSize,
+        completion: @escaping @MainActor (NoteIndex.Page) -> Void
+    ) {
+        let session = currentSession
+        let epoch: UInt64? = queryFence.withLock { fence -> UInt64? in
+            if fence.sessionID != session.id {
+                fence.sessionID = session.id
+                fence.generation = generation
+            } else if generation < fence.generation {
+                return nil
+            } else {
+                fence.generation = generation
+            }
+            fence.epoch &+= 1
+            return fence.epoch
+        }
+        guard let epoch else { return }
+
+        indexQueue.async {
+            guard self.isQueryActive(session: session, generation: generation, epoch: epoch) else { return }
+            self.syncIndexSession(session)
+            if refresh || !self.indexHasRefreshed {
+                if (try? self.index.refresh(vault: session.url, availabilityOf: self.availabilityOf)) != nil {
+                    self.indexHasRefreshed = true
+                }
+            }
+            guard self.isQueryActive(session: session, generation: generation, epoch: epoch) else { return }
+            guard let page = self.index.beginQuery(
+                query: query,
+                generation: generation,
+                state: state,
+                current: current,
+                order: order,
+                pageSize: pageSize,
+                shouldCancel: { !self.isQueryActive(session: session, generation: generation, epoch: epoch) }
+            ) else { return }
+            guard self.isQueryActive(session: session, generation: generation, epoch: epoch) else { return }
+            self.deliverOnMain(session: session) {
+                guard self.isQueryActive(session: session, generation: generation, epoch: epoch) else { return }
+                completion(page)
+            }
+        }
+    }
+
+    /// Slices the next page from the frozen empty-query list for `generation` (225).
+    public func nextNotesPage(
+        generation: Int,
+        offset: Int,
+        pageSize: Int = NoteIndex.pageSize,
+        completion: @escaping @MainActor (NoteIndex.Page) -> Void
+    ) {
+        let session = currentSession
+        let activeEpoch: UInt64? = queryFence.withLock { fence -> UInt64? in
+            guard fence.sessionID == session.id, fence.generation == generation else { return nil }
+            return fence.epoch
+        }
+        guard let activeEpoch else { return }
+
+        indexQueue.async {
+            guard self.isQueryActive(session: session, generation: generation, epoch: activeEpoch) else { return }
+            self.syncIndexSession(session)
+            guard let page = self.index.nextPage(
+                generation: generation, offset: offset, pageSize: pageSize
+            ) else { return }
+            self.deliverOnMain(session: session) {
+                guard self.isQueryActive(session: session, generation: generation, epoch: activeEpoch) else { return }
+                completion(page)
+            }
+        }
+    }
+
     /// Refreshes the index and returns the switcher's rows for `query`, on `indexQueue` so a slow
     /// search never stalls a pending save (222).
     public func rows(
@@ -228,7 +342,9 @@ public final class VaultService: @unchecked Sendable {
             guard self.isCurrent(session) else { return }
             self.syncIndexSession(session)
             if refresh {
-                _ = try? self.index.refresh(vault: session.url, availabilityOf: self.availabilityOf)
+                if (try? self.index.refresh(vault: session.url, availabilityOf: self.availabilityOf)) != nil {
+                    self.indexHasRefreshed = true
+                }
             }
             guard self.isCurrent(session) else { return }
             let rows = self.index.rows(query: query, state: state, current: current, order: order)

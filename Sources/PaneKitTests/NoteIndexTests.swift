@@ -267,5 +267,57 @@ func runNoteIndexTests() {
             Check.expect(hit != nil, "text past 200-char title cap stays searchable via body")
             Check.equal(hit?.snippet?.hit, "hiddenTailToken")
         }
+
+        Check.test("paged queries freeze empty-query order, cap search at 100, and keep totalMatches exact (225)") {
+            let index = NoteIndex()
+            let base = Date(timeIntervalSince1970: 1_788_000_000)
+            var state = AppState()
+            for i in 0..<250 {
+                let name = String(format: "2026-08-%02d-%04d-note-%03d.md", (i % 28) + 1, i, i)
+                index.update(
+                    filename: name,
+                    text: "# Shared Heading \(i)\n\ncommonbody token \(i)\n",
+                    modified: base.addingTimeInterval(Double(i) * 60)
+                )
+                if i == 5 || i == 120 {
+                    state.notes[name] = NoteState(lastOpened: base.addingTimeInterval(Double(i) * 120), isPinned: true)
+                }
+            }
+
+            let now = base.addingTimeInterval(250 * 60 + 3600)
+            for order in Settings.NoteOrder.allCases {
+                let unpaginated = index.rows(query: "", state: state, current: nil, order: order, now: now)
+                let p0 = index.beginQuery(query: "", generation: 1, state: state, current: nil, order: order, pageSize: 100, now: now)
+                let p1 = index.nextPage(generation: 1, offset: 100, pageSize: 100)
+                let p2 = index.nextPage(generation: 1, offset: 200, pageSize: 100)
+                let p3 = index.nextPage(generation: 1, offset: 250, pageSize: 100)
+
+                Check.equal(p0?.rows.count, 100)
+                Check.equal(p0?.totalMatches, 250)
+                Check.equal(p0?.totalNotes, 250)
+                Check.equal(p0?.hasMore, true)
+                Check.equal(p1?.rows.count, 100)
+                Check.equal(p1?.hasMore, true)
+                Check.equal(p2?.rows.count, 50)
+                Check.equal(p2?.hasMore, false)
+                Check.equal(p3, nil, "past-the-end page returns nil")
+                Check.equal(index.nextPage(generation: 99, offset: 100), nil, "stale generation rejected")
+
+                let combined = (p0?.rows ?? []) + (p1?.rows ?? []) + (p2?.rows ?? [])
+                Check.equal(combined, unpaginated, "paged concatenation matches full order for \(order.rawValue)")
+            }
+
+            // Non-empty query caps at 100 rows while preserving exact totalMatches = 250.
+            let qPage = index.beginQuery(query: "commonbody", generation: 2, state: state, current: nil, pageSize: 100, now: now)
+            Check.equal(qPage?.rows.count, 100)
+            Check.equal(qPage?.totalMatches, 250)
+            Check.equal(qPage?.totalNotes, 250)
+            Check.equal(qPage?.hasMore, false)
+            Check.equal(index.nextPage(generation: 2, offset: 100), nil, "non-empty query does not page past cap")
+
+            // Cooperative cancellation aborts immediately.
+            let cancelled = index.beginQuery(query: "commonbody", generation: 3, state: state, current: nil, shouldCancel: { true })
+            Check.equal(cancelled, nil)
+        }
     }
 }

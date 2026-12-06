@@ -689,5 +689,131 @@ export function run(view, bar, doc) {
     press("Escape");
   }
 
+  // ---- (225) Paged ⌘P delivery, query generations, and selection following the note -------------
+  {
+    const sent = [];
+    const host = (window.webkit ??= {});
+    const handlers = (host.messageHandlers ??= {});
+    const real = handlers.pane;
+    handlers.pane = {
+      postMessage: (m) => {
+        sent.push(m);
+        real?.postMessage?.(m);
+      },
+    };
+
+    press("Escape");
+    sent.length = 0;
+    doc.getElementById("browse").click();
+    const openReq = sent.find((m) => m.type === "requestNotes");
+    check(
+      "(225) opening ⌘P requests a disk refresh with a positive generation",
+      "refresh=true, generation>0",
+      `refresh=${openReq?.refresh}, generation=${openReq?.generation}`,
+      openReq?.refresh === true && openReq?.generation > 0
+    );
+
+    const openGen = openReq.generation;
+    const page1 = notes(25);
+    const page2 = Array.from({ length: 10 }, (_, i) => ({
+      filename: `2026-07-${String(20 - i).padStart(2, "0")}-1200-extra-${i}.md`,
+      title: `Extra note ${i}`,
+      time: "Jul 20",
+      preview: `body ${i}`,
+      // First 3 continue the last band from page1 ("June"), remaining 7 start a new band ("May").
+      band: i < 3 ? page1[page1.length - 1].band : "May",
+    }));
+
+    window.paneHost.showNotes(page1, 35, "", openGen, 35, true);
+    check(
+      "(225) fade stays visible while more pages remain",
+      "shown",
+      fadeShown() ? "shown" : "hidden",
+      fadeShown()
+    );
+
+    // Stale generation reply is ignored.
+    window.paneHost.showNotes(notes(2), 2, "", openGen - 1, 2, false);
+    check(
+      "(225) stale showNotes generation is ignored",
+      "25 rows preserved",
+      `${list.querySelectorAll(".switcher__row").length} rows`,
+      list.querySelectorAll(".switcher__row").length === 25
+    );
+
+    // Keyboard near end requests the next page from the frozen query.
+    sent.length = 0;
+    for (let i = 0; i < 12; i++) press("ArrowDown");
+    const moreReq = sent.find((m) => m.type === "requestMoreNotes");
+    check(
+      "(225) arrowing near the loaded end requests the next page",
+      `generation=${openGen}, offset=25`,
+      moreReq ? `generation=${moreReq.generation}, offset=${moreReq.offset}` : "none",
+      moreReq?.generation === openGen && moreReq?.offset === 25
+    );
+
+    // Appending page 2 merges continuing band without duplicating its header and keeps fade last.
+    const groupsBefore = [...list.querySelectorAll(".switcher__group")].map((g) => g.textContent);
+    window.paneHost.appendNotes(page2, openGen, false);
+    const groupsAfter = [...list.querySelectorAll(".switcher__group")].map((g) => g.textContent);
+    check(
+      "(225) appendNotes adds rows seamlessly without duplicating the continuing band header",
+      "35 rows, only 'May' band added",
+      `${list.querySelectorAll(".switcher__row").length} rows, added [${groupsAfter.slice(groupsBefore.length).join(", ")}]`,
+      list.querySelectorAll(".switcher__row").length === 35 &&
+        groupsAfter.length === groupsBefore.length + 1 &&
+        groupsAfter[groupsAfter.length - 1] === "May" &&
+        list.lastElementChild?.classList.contains("switcher__fade")
+    );
+
+    // Selection follows the note when an in-place same-query update reorders it (e.g. pinning).
+    const selectedNote = page1[12];
+    const reordered = [{ ...selectedNote, pinned: true, band: "Pinned" }, ...page1.filter((n) => n.filename !== selectedNote.filename)];
+    window.paneHost.showNotes(reordered, 35, "", openGen, 35, true);
+    const selAfterPin = list.querySelector('[aria-selected="true"]');
+    check(
+      "(225) selection follows the selected note after an in-place reorder",
+      `row 0 (${selectedNote.title})`,
+      `row ${selAfterPin?.dataset.index} (${selAfterPin?.querySelector(".switcher__title")?.textContent})`,
+      Number(selAfterPin?.dataset.index) === 0 &&
+        selAfterPin?.querySelector(".switcher__title")?.textContent === selectedNote.title
+    );
+
+    // Typing a query sends refresh=false, bumps generation, and blocks actions until rows arrive.
+    sent.length = 0;
+    search.value = "alpha";
+    search.dispatchEvent(new Event("input", { bubbles: true }));
+    const queryReq = sent.find((m) => m.type === "requestNotes");
+    check(
+      "(225) search keystroke sends refresh=false and increments generation",
+      `refresh=false, generation=${openGen + 1}`,
+      `refresh=${queryReq?.refresh}, generation=${queryReq?.generation}`,
+      queryReq?.refresh === false && queryReq?.generation === openGen + 1
+    );
+
+    sent.length = 0;
+    press("Enter");
+    check(
+      "(225) Enter before new query rows arrive does not open a stale row",
+      "no openNote sent",
+      sent.map((m) => m.type).join(", ") || "none",
+      !sent.some((m) => m.type === "openNote")
+    );
+
+    // Capped search response shows exact totalMatches in footer.
+    window.paneHost.showNotes(notes(10), 1000, "alpha", queryReq.generation, 250, false);
+    const footerText = doc.getElementById("switcher-footer").textContent ?? "";
+    check(
+      "(225) capped search footer prints exact totalMatches of totalNotes",
+      "250 of 1000 notes match",
+      footerText,
+      footerText.includes("250 of 1000 notes match")
+    );
+
+    if (real) handlers.pane = real;
+    else delete handlers.pane;
+    press("Escape");
+  }
+
   return { checked, failures };
 }

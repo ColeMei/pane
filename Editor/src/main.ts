@@ -80,11 +80,12 @@ type OutboundMessage =
   | { type: "ready" }
   | { type: "edited"; text: string; caret: number }
   | { type: "caret"; caret: number; scrollLine: number }
-  | { type: "requestNotes"; query: string }
-  | { type: "openNote"; filename: string }
-  | { type: "createNote"; title: string }
-  | { type: "togglePin"; filename: string | null }
-  | { type: "deleteNote"; filename: string }
+  | { type: "requestNotes"; query: string; generation: number; refresh: boolean }
+  | { type: "requestMoreNotes"; generation: number; offset: number }
+  | { type: "openNote"; filename: string; generation?: number }
+  | { type: "createNote"; title: string; generation?: number }
+  | { type: "togglePin"; filename: string | null; generation?: number }
+  | { type: "deleteNote"; filename: string; generation?: number }
   | { type: "close" }
   | { type: "contentHeight"; height: number }
   | { type: "switcherOpen"; open: boolean; height: number }
@@ -965,11 +966,12 @@ const actions = mountActionPanel({
 const switcher = mountSwitcher({
   root: switcherEl,
   pane: paneEl,
-  onQuery: (query) => send({ type: "requestNotes", query }),
-  onOpen: (filename) => send({ type: "openNote", filename }),
-  onCreate: (title) => send({ type: "createNote", title }),
-  onPin: (filename) => send({ type: "togglePin", filename }),
-  onDelete: (filename) => send({ type: "deleteNote", filename }),
+  onQuery: (query, generation, refresh) => send({ type: "requestNotes", query, generation, refresh }),
+  onLoadMore: (generation, offset) => send({ type: "requestMoreNotes", generation, offset }),
+  onOpen: (filename, generation) => send({ type: "openNote", filename, generation }),
+  onCreate: (title, generation) => send({ type: "createNote", title, generation }),
+  onPin: (filename, generation) => send({ type: "togglePin", filename, generation }),
+  onDelete: (filename, generation) => send({ type: "deleteNote", filename, generation }),
   isDeleteKey: (event) => matchesBinding(event, liveShortcuts.deleteNote ?? DEFAULT_SHORTCUTS.deleteNote!),
   deleteKeyCaps: () => keyCaps(liveShortcuts.deleteNote ?? DEFAULT_SHORTCUTS.deleteNote!).join(""),
   onRequestDeleted: () => send({ type: "requestDeleted" }),
@@ -1196,8 +1198,19 @@ const host = {
     }
   },
 
-  showNotes(notes: NoteSummary[], total: number, query: string): void {
-    switcher.render(notes, total, query);
+  showNotes(
+    notes: NoteSummary[],
+    total: number,
+    query: string,
+    generation?: number,
+    totalMatches?: number,
+    hasMore?: boolean
+  ): void {
+    switcher.render(notes, total, query, generation, totalMatches, hasMore);
+  },
+
+  appendNotes(notes: NoteSummary[], generation: number, hasMore: boolean): void {
+    switcher.append(notes, generation, hasMore);
   },
 
   /** Scratch-only bench hook: arms in-page ⌘P paint timing (input → 2nd rAF). */

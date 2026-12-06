@@ -12,11 +12,12 @@ enum PaneMessage {
     case ready
     case edited(text: String, caret: Int)
     case caret(caret: Int, scrollLine: Int)
-    case requestNotes(query: String)
-    case openNote(filename: String)
-    case createNote(title: String)
-    case togglePin(filename: String?)
-    case deleteNote(filename: String)
+    case requestNotes(query: String, generation: Int, refresh: Bool)
+    case requestMoreNotes(generation: Int, offset: Int)
+    case openNote(filename: String, generation: Int?)
+    case createNote(title: String, generation: Int?)
+    case togglePin(filename: String?, generation: Int?)
+    case deleteNote(filename: String, generation: Int?)
     case close
     case contentHeight(CGFloat)
     /// ⌘P opened or closed. Carries the height the list wants — measured once per opening, not
@@ -78,6 +79,8 @@ enum PaneMessage {
         func string(_ key: String) -> String { dict[key] as? String ?? "" }
         func number(_ key: String) -> Double { (dict[key] as? NSNumber)?.doubleValue ?? 0 }
 
+        func optionalInt(_ key: String) -> Int? { (dict[key] as? NSNumber)?.intValue }
+
         switch type {
         case "ready":
             self = .ready
@@ -86,15 +89,24 @@ enum PaneMessage {
         case "caret":
             self = .caret(caret: Int(number("caret")), scrollLine: Int(number("scrollLine")))
         case "requestNotes":
-            self = .requestNotes(query: string("query"))
+            self = .requestNotes(
+                query: string("query"),
+                generation: Int(number("generation")),
+                refresh: dict["refresh"] as? Bool ?? false
+            )
+        case "requestMoreNotes":
+            self = .requestMoreNotes(
+                generation: Int(number("generation")),
+                offset: Int(number("offset"))
+            )
         case "openNote":
-            self = .openNote(filename: string("filename"))
+            self = .openNote(filename: string("filename"), generation: optionalInt("generation"))
         case "createNote":
-            self = .createNote(title: string("title"))
+            self = .createNote(title: string("title"), generation: optionalInt("generation"))
         case "togglePin":
-            self = .togglePin(filename: dict["filename"] as? String)
+            self = .togglePin(filename: dict["filename"] as? String, generation: optionalInt("generation"))
         case "deleteNote":
-            self = .deleteNote(filename: string("filename"))
+            self = .deleteNote(filename: string("filename"), generation: optionalInt("generation"))
         case "close":
             self = .close
         case "contentHeight":

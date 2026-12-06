@@ -251,10 +251,15 @@ private func runSized(vault: URL, maxTrials: Int) {
 
     // Validate auxiliary prefix controls on <= 2k vaults (fast), and validate every timed query's
     // exact expected match count on every vault including 10k and 50k.
+    var gen = 0
     if expectedNotes <= 2_000 {
         for q in ["zephyr", "quasarx", "東"] {
             if let want = expectedMap[q] {
-                let got = autoreleasepool { index.rows(query: q, state: state, current: nil).count }
+                gen += 1
+                let page = autoreleasepool {
+                    index.beginQuery(query: q, generation: gen, state: state, current: nil)
+                }
+                let got = page?.totalMatches ?? -1
                 guard got == want else {
                     fail("positive control failed in \(vault.lastPathComponent) for query '\(q)': got \(got), expected \(want)")
                 }
@@ -270,22 +275,21 @@ private func runSized(vault: URL, maxTrials: Int) {
         var deliveredRows = 0
         let budgetStart = nowMs()
         while samples.count < maxTrials {
+            gen += 1
             let qt0 = nowMs()
-            let rows = autoreleasepool {
-                index.rows(query: q, state: state, current: nil)
+            let page = autoreleasepool {
+                index.beginQuery(query: q, generation: gen, state: state, current: nil)
             }
             let elapsed = nowMs() - qt0
-            deliveredRows = rows.count
-            // v0.7.5 `NoteIndex.rows` is unpaginated, so every match is delivered. When D6 adds
-            // pagination (100-row cap + separate total), Step 2 will read `totalMatches` from the
-            // paginated snapshot and tighten `expectedDelivered` to `min(want, 100)`.
-            totalMatches = rows.count
+            deliveredRows = page?.rows.count ?? 0
+            totalMatches = page?.totalMatches ?? 0
             if samples.isEmpty, let want = expectedMap[q] {
+                let wantDelivered = min(want, NoteIndex.pageSize)
                 if totalMatches != want {
                     fail("positive control failed in \(vault.lastPathComponent) for query '\(q)': totalMatches=\(totalMatches), expected \(want)")
                 }
-                if deliveredRows != want {
-                    fail("delivered page size mismatch in \(vault.lastPathComponent) for query '\(q)': delivered=\(deliveredRows), expected \(want)")
+                if deliveredRows != wantDelivered {
+                    fail("delivered page size mismatch in \(vault.lastPathComponent) for query '\(q)': delivered=\(deliveredRows), expected \(wantDelivered)")
                 }
             }
             samples.append(elapsed)
@@ -318,8 +322,9 @@ private func runSized(vault: URL, maxTrials: Int) {
             fail("warm refresh failed: \(error)")
         }
         let rDone = nowMs()
-        let rows = autoreleasepool {
-            index.rows(query: "absentxyz", state: state, current: nil)
+        gen += 1
+        let page = autoreleasepool {
+            index.beginQuery(query: "absentxyz", generation: gen, state: state, current: nil)
         }
         let qDone = nowMs()
         let total = qDone - r0
@@ -327,7 +332,7 @@ private func runSized(vault: URL, maxTrials: Int) {
             refreshMs: rDone - r0,
             queryMs: qDone - rDone,
             totalMs: total,
-            matches: rows.count
+            matches: page?.totalMatches ?? 0
         ))
         if runIdx == 0 && total > 10_000.0 { break }
     }
