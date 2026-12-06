@@ -1,0 +1,383 @@
+// PaneKit optimized (-O) micro-benchmark, reusing work Mac's method from
+// docs/compare/v0.8-performance-evidence.zip (settled-index + unchanged-vault).
+//
+// Compiled directly with Sources/PaneKit/*.swift via `swiftc -O` by `Scripts/bench`.
+// Runs one vault per fresh process so `ri_phys_footprint` starts from an uncontaminated baseline.
+
+import Foundation
+import Darwin
+
+private func footprintMiB() -> Double {
+    var info = rusage_info_v4()
+    let r = withUnsafeMutablePointer(to: &info) { ptr in
+        ptr.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) {
+            proc_pid_rusage(getpid(), RUSAGE_INFO_V4, $0)
+        }
+    }
+    return r == 0 ? Double(info.ri_phys_footprint) / 1_048_576.0 : -1
+}
+
+private func nowMs() -> Double {
+    ProcessInfo.processInfo.systemUptime * 1000.0
+}
+
+private func percentile(_ sorted: [Double], _ p: Double) -> Double {
+    guard !sorted.isEmpty else { return 0 }
+    if sorted.count == 1 { return sorted[0] }
+    let idx = min(sorted.count - 1, max(0, Int(ceil(p * Double(sorted.count))) - 1))
+    return sorted[idx]
+}
+
+private func median(_ values: [Double]) -> Double {
+    let s = values.sorted()
+    guard !s.isEmpty else { return 0 }
+    let mid = s.count / 2
+    return s.count % 2 == 1 ? s[mid] : (s[mid - 1] + s[mid]) / 2.0
+}
+
+private func fail(_ message: String) -> Never {
+    FileHandle.standardError.write(Data("panekit-bench error: \(message)\n".utf8))
+    exit(1)
+}
+
+private func realUserHomePath() -> String {
+    if let pw = getpwuid(getuid()), let dir = pw.pointee.pw_dir {
+        return String(cString: dir)
+    }
+    return NSHomeDirectory()
+}
+
+private func isSymlink(_ path: String) -> Bool {
+    var st = stat()
+    return lstat(path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFLNK
+}
+
+private func assertNoSymlinksInVault(_ vault: URL) {
+    guard let dir = opendir(vault.path) else {
+        fail("cannot open vault directory: \(vault.path)")
+    }
+    defer { closedir(dir) }
+    while let entry = readdir(dir) {
+        let dtype = entry.pointee.d_type
+        if dtype == DT_LNK || dtype == DT_UNKNOWN {
+            let name = withUnsafePointer(to: entry.pointee.d_name) { ptr in
+                ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN)) { String(cString: $0) }
+            }
+            if name == "." || name == ".." { continue }
+            if dtype == DT_LNK || isSymlink(vault.appendingPathComponent(name).path) {
+                fail("refusing symlinked entry inside bench vault \(vault.path): \(name)")
+            }
+        }
+    }
+}
+
+private func assertSafeVault(_ url: URL) {
+    let allowedRaw = URL(fileURLWithPath: realUserHomePath())
+        .appendingPathComponent("Pane-scratch-bench")
+        .standardizedFileURL
+        .path
+    if isSymlink(allowedRaw) {
+        fail("refusing symlinked bench root: \(allowedRaw)")
+    }
+    var cur = url.standardizedFileURL
+    while true {
+        if isSymlink(cur.path) {
+            fail("refusing symlink component in vault path: \(cur.path)")
+        }
+        let parent = cur.deletingLastPathComponent()
+        if parent.path == cur.path || cur.path == allowedRaw { break }
+        cur = parent
+    }
+    let allowed = URL(fileURLWithPath: allowedRaw).resolvingSymlinksInPath().path
+    let resolved = url.standardizedFileURL.resolvingSymlinksInPath().path
+    guard resolved == allowed || resolved.hasPrefix(allowed + "/") else {
+        fail("refusing vault outside \(allowed): \(resolved)")
+    }
+    for bad in ["CloudDocs", "Mobile Documents", "Documents/Pane", "Application Support"] where resolved.contains(bad) {
+        fail("refusing forbidden vault path: \(resolved)")
+    }
+    assertNoSymlinksInVault(URL(fileURLWithPath: resolved))
+}
+
+private struct QueryStats: Codable {
+    var query: String
+    /// Total notes matching `query` across the vault (checked against `.bench-manifest.json`).
+    var totalMatches: Int
+    /// Rows actually materialized/returned in the first page (today equals `totalMatches`;
+    /// under D6 pagination this caps at 100 while `totalMatches` keeps the full match count).
+    var deliveredRows: Int
+    var trials: Int
+    var p50Ms: Double
+    var p95Ms: Double
+    var maxMs: Double
+}
+
+private struct WarmRefreshRun: Codable {
+    var refreshMs: Double
+    var queryMs: Double
+    var totalMs: Double
+    var matches: Int
+}
+
+private struct SizedResult: Codable {
+    var kind: String
+    var vault: String
+    var notes: Int
+    var baselineMiB: Double
+    var settledMiB: Double
+    var initialBuildMs: Double
+    var queries: [QueryStats]
+    var warmRefreshRuns: [WarmRefreshRun]
+    var warmRefreshMedianMs: Double
+    var warmQueryMedianMs: Double
+    var warmTotalMedianMs: Double
+}
+
+private struct OneMBResult: Codable {
+    var kind: String
+    var vault: String
+    var noteBytes: Int
+    var loadMedianMs: Double
+    var summaryMedianMs: Double
+    var matchHitMedianMs: Double
+    var matchMissMedianMs: Double
+}
+
+private func emitJSON<T: Encodable>(_ value: T) {
+    let enc = JSONEncoder()
+    enc.outputFormatting = [.sortedKeys]
+    guard let data = try? enc.encode(value), let text = String(data: data, encoding: .utf8) else {
+        fail("failed to encode JSON")
+    }
+    print(text)
+}
+
+private func runOneMB(vault: URL) {
+    let manifestURL = vault.appendingPathComponent(".bench-manifest.json")
+    guard let data = try? Data(contentsOf: manifestURL),
+          let manifest = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let bigName = manifest["big_note"] as? String else {
+        fail("missing .bench-manifest.json in \(vault.path)")
+    }
+    guard !bigName.isEmpty, !bigName.contains("/"), bigName != ".", bigName != ".." else {
+        fail("refusing non-basename big_note in manifest: \(bigName)")
+    }
+    let noteURL = vault.appendingPathComponent(bigName)
+    let resolvedVault = vault.standardizedFileURL.resolvingSymlinksInPath().path
+    let resolvedParent = noteURL.standardizedFileURL.deletingLastPathComponent().resolvingSymlinksInPath().path
+    guard !isSymlink(noteURL.path), resolvedParent == resolvedVault else {
+        fail("refusing big_note outside validated vault: \(noteURL.path)")
+    }
+
+    var loadTimes: [Double] = []
+    var loadedText = ""
+    for _ in 0..<5 {
+        let t0 = nowMs()
+        let (text, _) = (try? VaultIO.loadText(noteURL)) ?? ("", "")
+        loadTimes.append(nowMs() - t0)
+        loadedText = text
+    }
+    guard !loadedText.isEmpty else { fail("could not load 1 MiB note at \(noteURL.path)") }
+
+    var summaryTimes: [Double] = []
+    for _ in 0..<10 {
+        let t0 = nowMs()
+        _ = MarkdownDocument.summary(of: loadedText)
+        summaryTimes.append(nowMs() - t0)
+    }
+
+    let summary = MarkdownDocument.summary(of: loadedText)
+    let record = NoteRecord(
+        filename: bigName,
+        modified: Date(),
+        title: summary.title,
+        preview: summary.preview,
+        text: loadedText,
+        availability: .available
+    )
+
+    var hitTimes: [Double] = []
+    var missTimes: [Double] = []
+    for _ in 0..<5 {
+        let t0 = nowMs()
+        let hit = NoteSearch.match(record: record, query: "東京")
+        hitTimes.append(nowMs() - t0)
+        guard hit != nil else { fail("positive control failed: 東京 not found in 1 MiB note") }
+
+        let t1 = nowMs()
+        let miss = NoteSearch.match(record: record, query: "absentxyz")
+        missTimes.append(nowMs() - t1)
+        guard miss == nil else { fail("positive control failed: absentxyz matched in 1 MiB note") }
+    }
+
+    emitJSON(OneMBResult(
+        kind: "panekit_1mb",
+        vault: vault.lastPathComponent,
+        noteBytes: loadedText.utf8.count,
+        loadMedianMs: median(loadTimes),
+        summaryMedianMs: median(summaryTimes),
+        matchHitMedianMs: median(hitTimes),
+        matchMissMedianMs: median(missTimes)
+    ))
+}
+
+private func runSized(vault: URL, maxTrials: Int) {
+    let manifestURL = vault.appendingPathComponent(".bench-manifest.json")
+    guard let data = try? Data(contentsOf: manifestURL),
+          let manifest = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let expectedNotes = manifest["notes"] as? Int,
+          let expectedMap = manifest["expected"] as? [String: Int] else {
+        fail("missing or invalid .bench-manifest.json in \(vault.path)")
+    }
+
+    let index = NoteIndex()
+    let state = AppState()
+    let baseline = footprintMiB()
+
+    let t0 = nowMs()
+    do {
+        _ = try autoreleasepool {
+            try index.refresh(vault: vault)
+        }
+    } catch {
+        fail("index.refresh failed: \(error)")
+    }
+    let buildMs = nowMs() - t0
+    let settled = footprintMiB()
+
+    guard index.filenames.count == expectedNotes else {
+        fail("indexed count mismatch: got \(index.filenames.count), expected \(expectedNotes)")
+    }
+
+    // Validate auxiliary prefix controls on <= 2k vaults (fast), and validate every timed query's
+    // exact expected match count on every vault including 10k and 50k.
+    if expectedNotes <= 2_000 {
+        for q in ["zephyr", "quasarx", "東"] {
+            if let want = expectedMap[q] {
+                let got = autoreleasepool { index.rows(query: q, state: state, current: nil).count }
+                guard got == want else {
+                    fail("positive control failed in \(vault.lastPathComponent) for query '\(q)': got \(got), expected \(want)")
+                }
+            }
+        }
+    }
+
+    let benchQueries = ["", "zephyrk", "quasarxy", "雪", "東京", "absentxyz"]
+    var queryStats: [QueryStats] = []
+    for q in benchQueries {
+        var samples: [Double] = []
+        var totalMatches = 0
+        var deliveredRows = 0
+        let budgetStart = nowMs()
+        while samples.count < maxTrials {
+            let qt0 = nowMs()
+            let rows = autoreleasepool {
+                index.rows(query: q, state: state, current: nil)
+            }
+            let elapsed = nowMs() - qt0
+            deliveredRows = rows.count
+            // v0.7.5 `NoteIndex.rows` is unpaginated, so every match is delivered. When D6 adds
+            // pagination (100-row cap + separate total), Step 2 will read `totalMatches` from the
+            // paginated snapshot and tighten `expectedDelivered` to `min(want, 100)`.
+            totalMatches = rows.count
+            if samples.isEmpty, let want = expectedMap[q] {
+                if totalMatches != want {
+                    fail("positive control failed in \(vault.lastPathComponent) for query '\(q)': totalMatches=\(totalMatches), expected \(want)")
+                }
+                if deliveredRows != want {
+                    fail("delivered page size mismatch in \(vault.lastPathComponent) for query '\(q)': delivered=\(deliveredRows), expected \(want)")
+                }
+            }
+            samples.append(elapsed)
+            // Keep baseline slow stress vaults bounded while running 3..maxTrials when fast.
+            let minTrials = elapsed > 5000.0 ? 1 : 3
+            if samples.count >= minTrials && (nowMs() - budgetStart) > 5000.0 {
+                break
+            }
+        }
+        let sorted = samples.sorted()
+        queryStats.append(QueryStats(
+            query: q,
+            totalMatches: totalMatches,
+            deliveredRows: deliveredRows,
+            trials: samples.count,
+            p50Ms: median(samples),
+            p95Ms: percentile(sorted, 0.95),
+            maxMs: sorted.last ?? 0
+        ))
+    }
+
+    // Warm unchanged-vault refresh + miss query (work Mac warm-refresh.txt method: 3 runs when fast,
+    // 1 run when a single scan already exceeds 10 s on a slow stress baseline).
+    var warmRuns: [WarmRefreshRun] = []
+    for runIdx in 0..<3 {
+        let r0 = nowMs()
+        do {
+            _ = try autoreleasepool { try index.refresh(vault: vault) }
+        } catch {
+            fail("warm refresh failed: \(error)")
+        }
+        let rDone = nowMs()
+        let rows = autoreleasepool {
+            index.rows(query: "absentxyz", state: state, current: nil)
+        }
+        let qDone = nowMs()
+        let total = qDone - r0
+        warmRuns.append(WarmRefreshRun(
+            refreshMs: rDone - r0,
+            queryMs: qDone - rDone,
+            totalMs: total,
+            matches: rows.count
+        ))
+        if runIdx == 0 && total > 10_000.0 { break }
+    }
+
+    emitJSON(SizedResult(
+        kind: "panekit_sized",
+        vault: vault.lastPathComponent,
+        notes: expectedNotes,
+        baselineMiB: baseline,
+        settledMiB: settled,
+        initialBuildMs: buildMs,
+        queries: queryStats,
+        warmRefreshRuns: warmRuns,
+        warmRefreshMedianMs: median(warmRuns.map(\.refreshMs)),
+        warmQueryMedianMs: median(warmRuns.map(\.queryMs)),
+        warmTotalMedianMs: median(warmRuns.map(\.totalMs))
+    ))
+}
+
+@main
+struct PaneKitBenchMain {
+    static func main() {
+        let args = Array(CommandLine.arguments.dropFirst())
+        guard !args.isEmpty else {
+            fail("usage: panekit-bench [--one-mb] [--trials N] <vault-path>")
+        }
+        var oneMB = false
+        var maxTrials = 15
+        var vaultPath: String?
+        var i = 0
+        while i < args.count {
+            switch args[i] {
+            case "--one-mb":
+                oneMB = true
+            case "--trials":
+                i += 1
+                guard i < args.count, let n = Int(args[i]), n > 0 else { fail("bad --trials") }
+                maxTrials = n
+            default:
+                vaultPath = args[i]
+            }
+            i += 1
+        }
+        guard let vaultPath else { fail("missing vault path") }
+        let url = URL(fileURLWithPath: (vaultPath as NSString).expandingTildeInPath)
+        assertSafeVault(url)
+        if oneMB {
+            runOneMB(vault: url)
+        } else {
+            runSized(vault: url, maxTrials: maxTrials)
+        }
+    }
+}
