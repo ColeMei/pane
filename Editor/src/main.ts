@@ -187,11 +187,58 @@ const editorTheme = EditorView.theme({
   ".cm-scroller": { fontFamily: "var(--font-ui)", lineHeight: "var(--line-height)" },
 });
 
-function notifyEdited(view: EditorView): void {
+let derivedTimer = 0;
+let derivedIdle = 0;
+
+function cancelDerivedUI(): void {
+  if (derivedTimer) {
+    clearTimeout(derivedTimer);
+    derivedTimer = 0;
+  }
+  if (derivedIdle && typeof window.cancelIdleCallback === "function") {
+    window.cancelIdleCallback(derivedIdle);
+    derivedIdle = 0;
+  }
+}
+
+function flushDerivedUI(): void {
+  cancelDerivedUI();
   const text = view.state.doc.toString();
   renderCount(text);
   showTitle(view.state.doc.iterLines());
+}
+
+/**
+ * Defers word count and title bar updates off the keystroke path onto a coalesced timer + idle
+ * callback (226, PLAN-0.8.0 D9). Never `requestAnimationFrame`: rAF pauses when hidden, whereas a
+ * timer still settles reliably and keeps rapid typing in a 1 MiB note free of multi-pass regexes.
+ */
+function scheduleDerivedUI(): void {
+  cancelDerivedUI();
+  derivedTimer = window.setTimeout(() => {
+    derivedTimer = 0;
+    if (typeof window.requestIdleCallback === "function") {
+      derivedIdle = window.requestIdleCallback(
+        () => {
+          derivedIdle = 0;
+          const text = view.state.doc.toString();
+          renderCount(text);
+          showTitle(view.state.doc.iterLines());
+        },
+        { timeout: 250 }
+      );
+    } else {
+      const text = view.state.doc.toString();
+      renderCount(text);
+      showTitle(view.state.doc.iterLines());
+    }
+  }, 180);
+}
+
+function notifyEdited(view: EditorView): void {
+  const text = view.state.doc.toString();
   send({ type: "edited", text, caret: view.state.selection.main.head });
+  scheduleDerivedUI();
   scheduleContentHeight();
 }
 
@@ -856,7 +903,7 @@ function toggleFormatBar(): void {
 document.getElementById("word-count")!.addEventListener("mousedown", (event) => {
   event.preventDefault();
   footerCount = footerCount === "words" ? "characters" : "words";
-  renderCount(view.state.doc.toString());
+  flushDerivedUI();
   send({ type: "toggleFooterCount" });
 });
 
@@ -1117,6 +1164,7 @@ const host = {
 
     paneEl.toggleAttribute("data-pinned", pinned);
     document.getElementById("pin")!.setAttribute("aria-pressed", String(pinned));
+    cancelDerivedUI();
     showTitle(text.split("\n"));
     renderCount(text);
     scheduleContentHeight();
@@ -1184,7 +1232,7 @@ const host = {
 
     if (settings.footerCount === "words" || settings.footerCount === "characters") {
       footerCount = settings.footerCount;
-      renderCount(view.state.doc.toString());
+      flushDerivedUI();
     }
 
     if (settings.shortcuts) {

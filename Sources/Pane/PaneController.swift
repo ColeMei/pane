@@ -1914,7 +1914,6 @@ extension PaneController: EditorWebViewDelegate {
             lastReportedCaret = caret
             if let filename = currentFilename {
                 state.update { $0.recordCaret(filename, offset: caret) }
-                vault.noteBufferChanged(filename: filename, text: text)
             }
             scheduleWrite()
 

@@ -1029,55 +1029,67 @@ export function runListKinds(view, doc, bar) {
  * the count would redraw the note under the pointer and put the caret's line back to rendered. The
  * assertion is the caret, because that is what a person would notice.
  */
-export function runFooterCount(view, doc) {
+export async function runFooterCount(view, doc) {
   const failures = [];
   let checked = 0;
 
   const el = doc.getElementById("word-count");
+  const titleEl = doc.getElementById("pane-title");
   const check = (name, want, got) => {
     checked += 1;
     if (got !== want) failures.push({ case: `footer count \u00b7 ${name}`, want, got });
   };
-  const set = (text) =>
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 260));
+  const set = async (text) => {
     view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: text } });
+    await settle();
+  };
   const press = () =>
     el.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
 
-  set("one two\n");
+  // Decision 226 (D9): word count and title updates are deferred off the synchronous edit turn.
+  await set("alpha\n");
+  const before = el.textContent;
+  const titleBefore = titleEl.textContent;
+  view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: "one two\n" } });
+  check("deferred off synchronous edit turn (226)", before, el.textContent);
+  check("title deferred off synchronous edit turn (226)", titleBefore, titleEl.textContent);
+  await settle();
   check("words to start with", "2 words", el.textContent);
+  check("title updates after idle settle (226)", "one two", titleEl.textContent);
 
   press();
   check("a press swaps it for characters", "7 characters", el.textContent);
 
   // Markdown is not text somebody typed at the note. `**one**` is the same seven characters.
-  set("**one** two\n");
+  await set("**one** two\n");
   check("emphasis does not lengthen the note", "7 characters", el.textContent);
 
   // A line break is structure, not text: breaking a note into paragraphs does not make it longer.
-  set("one two\n\nthree\n");
+  await set("one two\n\nthree\n");
   check("nor does a paragraph break", "12 characters", el.textContent);
 
-  set("x\n");
+  await set("x\n");
   check("one is singular", "1 character", el.textContent);
 
   press();
   check("and a second press puts words back", "1 word", el.textContent);
   // 204: Chinese and Japanese are written without spaces, and each character is a word, as Word and
   // Pages count them. The sentence was 1 word.
-  set("今天我们去公园散步，天气很好。\n");
+  await set("今天我们去公园散步，天气很好。\n");
   check("each Chinese character is a word, punctuation none (204)", "13 words", el.textContent);
-  set("用 Pane 写笔记\n");
+  await set("用 Pane 写笔记\n");
   check("…and a Latin word among them is one (204)", "5 words", el.textContent);
-  set("Pane的笔记\n");
+  await set("Pane的笔记\n");
   check("…with no space between them too (204)", "4 words", el.textContent);
-  set("ひらがなとカタカナ\n");
+  await set("ひらがなとカタカナ\n");
   check("kana count the same way (204)", "9 words", el.textContent);
-  set("오늘 날씨\n");
+  await set("오늘 날씨\n");
   check("Korean is spaced, so it counts by spaces (204)", "2 words", el.textContent);
   check("and the count names nothing on hover", null, el.getAttribute("data-tip"));
 
   // The one that matters. `preventDefault` on mousedown is what keeps the caret where it was.
-  set("hello there\n");
+  await set("hello there\n");
   view.dispatch({ selection: { anchor: 5 } });
   view.focus();
   press();
@@ -1193,14 +1205,14 @@ export function runMarkerSelection(view, doc, bar) {
   return { checked, failures };
 }
 
-export function run(view, bar, doc) {
+export async function run(view, bar, doc) {
   const failures = [];
   let checked = 0;
 
   for (const suite of [runUndo, runRenumber, runLayout, runBackspace, runTooltips, runListKinds,
                        runFooterCount, runLinkOpening, runPasteLink, runMarkerSelection, runFindSurvives,
                        runCaretToggles]) {
-    const result = suite(view, doc, bar);
+    const result = await suite(view, doc, bar);
     checked += result.checked;
     failures.push(...result.failures);
   }

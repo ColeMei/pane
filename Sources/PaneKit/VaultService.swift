@@ -885,12 +885,7 @@ public final class VaultService: @unchecked Sendable {
         }
     }
 
-    // MARK: - Index upkeep (indexQueue)
-
-    public func noteBufferChanged(filename: String, text: String) {
-        let session = currentSession
-        enqueueIndexUpdate(session: session, filename: filename, text: text, modified: Date())
-    }
+    // MARK: - Menu titles (indexQueue)
 
     /// Returns titles ONLY for the requested `filenames` (the pinned notes shown in the menu bar),
     /// never copying or scanning the rest of the vault (222, 223).
