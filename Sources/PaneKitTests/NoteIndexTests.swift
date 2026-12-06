@@ -139,5 +139,133 @@ func runNoteIndexTests() {
             Check.equal(latinHit?.snippet?.pre, "…" + String(repeating: "a", count: 24))
             Check.equal(latinHit?.snippet?.post, String(repeating: "b", count: 48) + "…")
         }
+
+        Check.test("fast matcher matches the original reference algorithm across ASCII, CJK, and Unicode (224)") {
+            // Exact copy of pre-224 Character-array matcher as an independent differential oracle.
+            func refDisplayWidth(_ c: Character) -> Int {
+                guard let scalar = c.unicodeScalars.first else { return 1 }
+                let v = scalar.value
+                if (0x1100...0x115F).contains(v) || (0x2E80...0x303E).contains(v) ||
+                   (0x3041...0x33FF).contains(v) || (0x3400...0x4DBF).contains(v) ||
+                   (0x4E00...0x9FFF).contains(v) || (0xAC00...0xD7A3).contains(v) ||
+                   (0xF900...0xFAFF).contains(v) || (0xFE10...0xFE6F).contains(v) ||
+                   (0xFF01...0xFF60).contains(v) || (0xFFE0...0xFFE6).contains(v) ||
+                   (0x20000...0x2FFFD).contains(v) || (0x30000...0x3FFFD).contains(v) {
+                    return 2
+                }
+                return 1
+            }
+            func refCollapse(_ s: String) -> String {
+                var out = ""
+                var last = false
+                for c in s {
+                    if c.isWhitespace {
+                        if !last { out.append(" ") }
+                        last = true
+                    } else {
+                        out.append(c)
+                        last = false
+                    }
+                }
+                return out
+            }
+            func refBody(_ text: String, _ query: String) -> NoteSearch.Hit? {
+                let needle = query.lowercased()
+                guard !needle.isEmpty else { return nil }
+                let chars = Array(text)
+                let lower = Array(text.lowercased())
+                guard lower.count == chars.count else { return nil }
+                let pat = Array(needle)
+                guard pat.count <= chars.count else { return nil }
+                var start: Int?
+                for i in 0...(chars.count - pat.count) {
+                    if Array(lower[i..<(i + pat.count)]) == pat { start = i; break }
+                }
+                guard let start else { return nil }
+                let end = start + pat.count
+                var preStart = start; var lw = 0
+                while preStart > 0 {
+                    let w = refDisplayWidth(chars[preStart - 1])
+                    if lw + w > 24 { break }
+                    lw += w; preStart -= 1
+                }
+                var postEnd = end; var tw = 0
+                while postEnd < chars.count {
+                    let w = refDisplayWidth(chars[postEnd])
+                    if tw + w > 48 { break }
+                    tw += w; postEnd += 1
+                }
+                var pre = refCollapse(String(chars[preStart..<start]))
+                var post = refCollapse(String(chars[end..<postEnd]))
+                if preStart > 0 { pre = "…" + pre }
+                if postEnd < chars.count { post += "…" }
+                return NoteSearch.Hit(
+                    score: max(1, 200 - start / 20),
+                    snippet: SwitcherRow.Match(pre: pre, hit: String(chars[start..<end]), post: post)
+                )
+            }
+
+            let corpus: [(String, String, String)] = [
+                ("ascii exact", "Hello World\n\nSome QuasarXY token inside.\n", "quasarxy"),
+                ("ascii miss", "Hello World\n\nNothing to see here — em dash.\n", "absentxyz"),
+                ("ascii upper query", "Title\n\nMixedCaseNeedle here", "NEEDLE"),
+                ("crlf boundary", "Title\r\n\r\nline1\r\nline2", "line2"),
+                ("crlf split guard", "Title\r\nbody", "\nbody"),
+                ("cjk 1-char hit", "Note — 1\n\n冬天的雪很美。\n", "雪"),
+                ("cjk 2-char hit", "Note — 2\n\n明天去東京旅行。\n", "東京"),
+                ("cjk miss", "Note — 3\n\n普通中文内容。\n", "京都"),
+                ("compat ideograph", "Note\n\n漢字 豈 測試", "豈"),
+                ("accent precomposed vs decomposed", "Note\n\nVisit Cafe\u{0301} tomorrow", "café"),
+                ("accent decomposed query", "Note\n\nVisit Café tomorrow", "cafe\u{0301}"),
+                ("combining non-match", "Note\n\nOnly Cafe\u{0301} here, no plain", "cafe"),
+                ("combining then real match", "Note\n\nCafe\u{0301} and later plain Cafe!", "cafe"),
+                ("kana dakuten canonical", "Note\n\nか\u{3099}っこう", "がっこう"),
+                ("hangul", "Note\n\n서울 대한민국 테스트", "대한"),
+                ("kelvin sign", "Note\n\n300 \u{212A}elvin", "kelvin"),
+                ("german eszett no ss expand", "Note\n\nGroße Straße", "strasse"),
+                ("german eszett direct", "Note\n\nGroße Straße", "straße"),
+                ("emoji surrounding", "Note\n\n👨‍👩‍👧‍👦 family target 🚀 end", "target"),
+                ("past 4000 chars floor", "Note\n\n" + String(repeating: "z", count: 4500) + "deephit", "deephit"),
+                ("hit at byte 0", "needle right at start", "NEEDLE"),
+                ("hit at very end", "leading text ends with tail", "TAIL"),
+                ("query longer than body", "short", "muchlongerquery"),
+                ("punctuation", "Note\n\nfoo.bar/baz?x=1&y=2", "bar/baz?x=1"),
+            ]
+
+            for (label, text, query) in corpus {
+                let rec = NoteRecord(
+                    filename: "0000.md",
+                    modified: Date(),
+                    title: "QQQQ",
+                    preview: "",
+                    text: text
+                )
+                let got = NoteSearch.match(record: rec, query: query)
+                let want = refBody(text, query)
+                Check.equal(got, want, "differential mismatch on [\(label)] query='\(query)'")
+            }
+
+            // Fuzzy title/filename matching agrees across ASCII, em-dash, Kelvin, and CJK.
+            Check.expect(NoteSearch.fuzzyScore(candidate: "Weekly — Notes", query: "wknotes") != nil)
+            Check.expect(NoteSearch.fuzzyScore(candidate: "300 \u{212A}elvin", query: "kel") != nil)
+            Check.expect(NoteSearch.fuzzyScore(candidate: "冬天的雪", query: "雪") != nil)
+            Check.equal(NoteSearch.fuzzyScore(candidate: "冬天的雨", query: "雪"), nil)
+            Check.expect(NoteSearch.fuzzyScore(candidate: "漢字 豈 測試", query: "豈") != nil)
+
+            // Bounded title (200 chars) keeps text past char 200 searchable via body search.
+            let longFirstLine = String(repeating: "x", count: 240) + " hiddenTailToken\n"
+            let summary = MarkdownDocument.summary(of: longFirstLine)
+            Check.equal(summary.title.count, 200)
+            let rec = NoteRecord(
+                filename: "2026-12-06-1000-long.md",
+                modified: Date(),
+                title: summary.title,
+                preview: summary.preview,
+                text: longFirstLine
+            )
+            let hit = NoteSearch.match(record: rec, query: "hiddenTailToken")
+            Check.expect(hit != nil, "text past 200-char title cap stays searchable via body")
+            Check.equal(hit?.snippet?.hit, "hiddenTailToken")
+        }
     }
 }

@@ -803,7 +803,9 @@ public final class VaultService: @unchecked Sendable {
                 switch self.availabilityOf(url) {
                 case .available:
                     if let loaded = try? VaultIO.loadText(url) {
-                        map[name] = MarkdownDocument.title(of: loaded.text)
+                        map[name] = MarkdownDocument.title(
+                            of: loaded.text, maxLength: MarkdownDocument.summaryLimit
+                        )
                     }
                 case .evicted:
                     if let fallback = NoteFilename.title(from: name) {

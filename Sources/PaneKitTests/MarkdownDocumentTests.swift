@@ -118,5 +118,15 @@ func runMarkdownDocumentTests() {
             Check.equal(MarkdownDocument.title(of: a), MarkdownDocument.title(of: b))
             Check.notEqual(MarkdownDocument.bodyPreview(of: a), MarkdownDocument.bodyPreview(of: b))
         }
+
+        Check.test("summary caps title and preview to ~200 characters (224)") {
+            let longTitle = "# " + String(repeating: "a", count: 500)
+            let longBody = String(repeating: "b", count: 2000) + " tailword"
+            let s = MarkdownDocument.summary(of: "\(longTitle)\n\n\(longBody)\n")
+            Check.expect(s.title.count <= 200, "title bounded: got \(s.title.count)")
+            Check.expect(s.preview.count <= 200, "preview bounded: got \(s.preview.count)")
+            Check.equal(s.title, String(repeating: "a", count: 200))
+            Check.equal(s.preview, String(repeating: "b", count: 200))
+        }
     }
 }

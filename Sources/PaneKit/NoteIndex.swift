@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// One note, as the switcher needs to know it.
@@ -38,6 +39,12 @@ public struct SwitcherRow: Codable, Equatable, Sendable {
         public var pre: String
         public var hit: String
         public var post: String
+
+        public init(pre: String, hit: String, post: String) {
+            self.pre = pre
+            self.hit = hit
+            self.post = post
+        }
     }
 
     public var filename: String
@@ -86,6 +93,7 @@ public final class NoteIndex {
         var record: NoteRecord
         var size: Int
         var modified: Date
+        var textFlags: NoteSearch.TextFlags
     }
 
     private var entries: [String: Entry] = [:]
@@ -153,7 +161,7 @@ public final class NoteIndex {
 
             // A note we have never been able to read falls back to the phrase in its own filename.
             // Not a title anyone typed, but the row is a landmark rather than a blank.
-            let summary = text.map(MarkdownDocument.summary(of:))
+            let summary = text.map { MarkdownDocument.summary(of: $0) }
                 ?? (title: NoteFilename.title(from: filename) ?? "", preview: "")
             entries[filename] = Entry(
                 record: NoteRecord(
@@ -165,7 +173,8 @@ public final class NoteIndex {
                     availability: availability
                 ),
                 size: size,
-                modified: modified
+                modified: modified,
+                textFlags: text.map(NoteSearch.TextFlags.scan) ?? []
             )
         }
 
@@ -189,8 +198,9 @@ public final class NoteIndex {
                 text: text,
                 availability: .available
             ),
-            size: Data(text.utf8).count,
-            modified: modified
+            size: text.utf8.count,
+            modified: modified,
+            textFlags: NoteSearch.TextFlags.scan(text)
         )
     }
 
@@ -224,44 +234,58 @@ public final class NoteIndex {
     ) -> [SwitcherRow] {
         let trimmed = query.trimmingCharacters(in: .whitespaces)
 
-        let scored: [(record: NoteRecord, activity: Date, pinned: Bool, match: SwitcherRow.Match?, score: Int)]
+        struct Scored {
+            let record: NoteRecord
+            let activity: Date
+            let pinned: Bool
+            let bodyRange: Range<String.Index>?
+            let score: Int
+        }
+
+        var scored: [Scored] = []
         if trimmed.isEmpty {
-            scored = records.map { record in
+            scored.reserveCapacity(entries.count)
+            for entry in entries.values {
+                let record = entry.record
                 let noteState = state.note(record.filename)
-                return (
-                    record,
-                    NoteOrdering.activity(
+                scored.append(Scored(
+                    record: record,
+                    activity: NoteOrdering.activity(
                         order,
                         filename: record.filename,
                         modified: record.modified,
                         lastOpened: noteState.lastOpened
                     ),
-                    noteState.isPinned,
-                    nil,
-                    0
-                )
+                    pinned: noteState.isPinned,
+                    bodyRange: nil,
+                    score: 0
+                ))
             }
         } else {
-            scored = records.compactMap { record in
-                guard let hit = NoteSearch.match(record: record, query: trimmed) else { return nil }
+            let prepared = NoteSearch.PreparedQuery(trimmed)
+            for entry in entries.values {
+                let record = entry.record
+                guard let hit = NoteSearch.score(
+                    record: record, query: prepared, textFlags: entry.textFlags
+                ) else { continue }
                 let noteState = state.note(record.filename)
-                return (
-                    record,
-                    NoteOrdering.activity(
+                scored.append(Scored(
+                    record: record,
+                    activity: NoteOrdering.activity(
                         order,
                         filename: record.filename,
                         modified: record.modified,
                         lastOpened: noteState.lastOpened
                     ),
-                    noteState.isPinned,
-                    hit.snippet,
-                    hit.score
-                )
+                    pinned: noteState.isPinned,
+                    bodyRange: hit.bodyRange,
+                    score: hit.score
+                ))
             }
         }
 
         // With a query the order is relevance, then recency. Without one it is pins, then recency.
-        let sorted = scored.sorted { a, b in
+        scored.sort { a, b in
             if trimmed.isEmpty {
                 if a.pinned != b.pinned { return a.pinned }
             } else if a.score != b.score {
@@ -274,31 +298,26 @@ public final class NoteIndex {
         // Bands are landmarks for a recency-ordered scroll. A search result list is ordered by
         // relevance, so a "Today" header over it would be describing an order that isn't there —
         // bands are suppressed while searching, and the row's time column carries the date instead.
-        let banded = trimmed.isEmpty && sorted.count >= NoteOrdering.groupingThreshold
+        let banded = trimmed.isEmpty && scored.count >= NoteOrdering.groupingThreshold
+        let fmt = NoteOrdering.FormatContext(now: now, calendar: calendar, locale: locale)
 
-        return sorted.map { item in
+        return scored.map { item in
             let band: String? = banded
-                ? NoteOrdering.label(
-                    for: NoteOrdering.band(
-                        modified: item.activity,
-                        isPinned: item.pinned,
-                        now: now,
-                        calendar: calendar
-                    ),
-                    calendar: calendar,
-                    locale: locale
-                )
+                ? fmt.label(for: fmt.band(modified: item.activity, isPinned: item.pinned))
                 : nil
+            let match: SwitcherRow.Match? = item.bodyRange.flatMap { range in
+                item.record.text.map { NoteSearch.snippet(in: $0, range: range) }
+            }
 
             return SwitcherRow(
                 filename: item.record.filename,
                 title: item.record.title,
-                time: NoteOrdering.relativeTime(item.activity, now: now, calendar: calendar, locale: locale),
+                time: fmt.relativeTime(item.activity),
                 preview: item.record.preview,
                 band: band,
                 pinned: item.pinned ? true : nil,
                 current: item.record.filename == current ? true : nil,
-                match: item.match
+                match: match
             )
         }
     }
@@ -315,6 +334,131 @@ public enum NoteSearch {
     public struct Hit: Equatable, Sendable {
         public var score: Int
         public var snippet: SwitcherRow.Match?
+
+        public init(score: Int, snippet: SwitcherRow.Match?) {
+            self.score = score
+            self.snippet = snippet
+        }
+    }
+
+    /// Lightweight per-note UTF-8 properties scanned once at index time so fast ASCII / CJK byte
+    /// scans know when to fall back to general Unicode matching (224).
+    public struct TextFlags: OptionSet, Sendable {
+        public let rawValue: UInt8
+        public init(rawValue: UInt8) { self.rawValue = rawValue }
+
+        /// Contains Kelvin Sign `K` (U+212A, UTF-8 `E2 84 AA`), which lowercases to ASCII `'k'`.
+        public static let hasKelvin = TextFlags(rawValue: 1 << 0)
+        /// Contains a CJK Compatibility Ideograph (`EF A4..AB` or `F0 AF`), which canonically
+        /// equals a BMP CJK Unified Ideograph.
+        public static let hasCompatIdeograph = TextFlags(rawValue: 1 << 1)
+
+        public static func scan(_ text: String) -> TextFlags {
+            let scanned: TextFlags? = text.utf8.withContiguousStorageIfAvailable { buf in
+                var flags: TextFlags = []
+                let n = buf.count
+                var i = 0
+                while i < n {
+                    let b = buf[i]
+                    if b < 0x80 {
+                        i += 1
+                        continue
+                    }
+                    if b == 0xE2, i + 2 < n, buf[i + 1] == 0x84, buf[i + 2] == 0xAA {
+                        flags.insert(.hasKelvin)
+                    } else if b == 0xEF, i + 1 < n, buf[i + 1] >= 0xA4 && buf[i + 1] <= 0xAB {
+                        flags.insert(.hasCompatIdeograph)
+                    } else if b == 0xF0, i + 1 < n, buf[i + 1] == 0xAF {
+                        flags.insert(.hasCompatIdeograph)
+                    }
+                    i += 1
+                }
+                return flags
+            }
+            if let scanned { return scanned }
+            var flags: TextFlags = []
+            for scalar in text.unicodeScalars {
+                let v = scalar.value
+                if v == 0x212A { flags.insert(.hasKelvin) }
+                else if (0xF900...0xFAFF).contains(v) || (0x2F800...0x2FA1F).contains(v) {
+                    flags.insert(.hasCompatIdeograph)
+                }
+            }
+            return flags
+        }
+    }
+
+    /// Precomputed query representation shared across every note in one search (224).
+    public struct PreparedQuery: Sendable {
+        public let raw: String
+        let lower: String
+        let fuzzyNeedle: [Character]
+        let fuzzyNeedleASCII: [UInt8]?
+        let fuzzyContainsK: Bool
+        let bodyASCII: [UInt8]?
+        let bodyBMHSkip: [Int]
+        let bodyContainsK: Bool
+        /// Non-ASCII query composed strictly of case- and canonically-invariant CJK Unified
+        /// Ideographs (`U+3400..U+4DBF`, `U+4E00..U+9FFF`), eligible for exact `memmem` UTF-8 scan.
+        let bodyExactUTF8: [UInt8]?
+        /// UTF-8 bytes of the first CJK ideograph in `fuzzyNeedle`, used to fast-reject non-matching
+        /// titles/filenames for both 1-char (`雪`) and multi-char (`東京`) CJK queries without
+        /// allocating `Array(candidate.lowercased())` (224).
+        let fuzzyFirstCJKUTF8: [UInt8]?
+
+        public init(_ query: String) {
+            self.raw = query
+            let lowered = query.lowercased()
+            self.lower = lowered
+
+            let fuzzyChars = Array(lowered.filter { !$0.isWhitespace })
+            self.fuzzyNeedle = fuzzyChars
+            if !fuzzyChars.isEmpty && fuzzyChars.allSatisfy({ $0.isASCII && $0.utf8.count == 1 }) {
+                let bytes = fuzzyChars.map { $0.utf8.first! }
+                self.fuzzyNeedleASCII = bytes
+                self.fuzzyContainsK = bytes.contains(0x6B)
+            } else {
+                self.fuzzyNeedleASCII = nil
+                self.fuzzyContainsK = false
+            }
+
+            let lowerBytes = Array(lowered.utf8)
+            if !lowerBytes.isEmpty && lowerBytes.allSatisfy({ $0 < 0x80 }) {
+                self.bodyASCII = lowerBytes
+                self.bodyContainsK = lowerBytes.contains(0x6B)
+                var skip = [Int](repeating: lowerBytes.count, count: 256)
+                let last = lowerBytes.count - 1
+                for i in 0..<last {
+                    let b = Int(lowerBytes[i])
+                    skip[b] = last - i
+                    if b >= 0x61 && b <= 0x7A {
+                        skip[b - 32] = last - i
+                    }
+                }
+                self.bodyBMHSkip = skip
+                self.bodyExactUTF8 = nil
+                self.fuzzyFirstCJKUTF8 = nil
+            } else {
+                self.bodyASCII = nil
+                self.bodyBMHSkip = []
+                self.bodyContainsK = false
+                if !lowered.isEmpty && lowered.unicodeScalars.allSatisfy({
+                    let v = $0.value
+                    return (0x4E00...0x9FFF).contains(v) || (0x3400...0x4DBF).contains(v)
+                }) {
+                    self.bodyExactUTF8 = lowerBytes
+                    self.fuzzyFirstCJKUTF8 = fuzzyChars.first.map { Array($0.utf8) }
+                } else {
+                    self.bodyExactUTF8 = nil
+                    self.fuzzyFirstCJKUTF8 = nil
+                }
+            }
+        }
+    }
+
+    public struct ScoredMatch: Sendable {
+        public var score: Int
+        public var bodyRange: Range<String.Index>?
     }
 
     /// Visual-column budget either side of a body hit: narrow characters count as 1, East Asian
@@ -346,21 +490,39 @@ public enum NoteSearch {
     }
 
     public static func match(record: NoteRecord, query: String) -> Hit? {
+        let prepared = PreparedQuery(query)
+        let flags = record.text.map(TextFlags.scan) ?? []
+        guard let scored = score(record: record, query: prepared, textFlags: flags) else {
+            return nil
+        }
+        let match = scored.bodyRange.flatMap { range in
+            record.text.map { snippet(in: $0, range: range) }
+        }
+        return Hit(score: scored.score, snippet: match)
+    }
+
+    /// Scores one note against a precomputed query without building the snippet string (224).
+    public static func score(
+        record: NoteRecord,
+        query: PreparedQuery,
+        textFlags: TextFlags
+    ) -> ScoredMatch? {
         // A title hit always beats a body hit, and keeps the first-line preview: the row already
         // shows why it matched.
-        if let titleScore = fuzzyScore(candidate: record.title, query: query) {
-            return Hit(score: 1_000 + titleScore, snippet: nil)
+        if let titleScore = fuzzyScore(candidate: record.title, prepared: query) {
+            return ScoredMatch(score: 1_000 + titleScore, bodyRange: nil)
         }
 
         // Then the filename, so the date-stamped name is searchable ("2026-08" finds August).
-        if let nameScore = fuzzyScore(candidate: record.filename, query: query) {
-            return Hit(score: 500 + nameScore, snippet: nil)
+        if let nameScore = fuzzyScore(candidate: record.filename, prepared: query) {
+            return ScoredMatch(score: 500 + nameScore, bodyRange: nil)
         }
 
-        guard let text = record.text, let snippet = bodySnippet(text: text, query: query) else {
+        guard let text = record.text,
+              let body = bodyMatch(in: text, query: query, flags: textFlags) else {
             return nil
         }
-        return Hit(score: snippet.score, snippet: snippet.match)
+        return ScoredMatch(score: body.score, bodyRange: body.range)
     }
 
     // MARK: - Fuzzy title matching
@@ -371,9 +533,62 @@ public enum NoteSearch {
     /// that land consecutively, and characters that land at the start of a word. "wknotes" should
     /// find "Weekly notes" ahead of a note that merely contains those letters scattered through it.
     public static func fuzzyScore(candidate: String, query: String) -> Int? {
-        let haystack = Array(candidate.lowercased())
-        let needle = Array(query.lowercased().filter { !$0.isWhitespace })
+        fuzzyScore(candidate: candidate, prepared: PreparedQuery(query))
+    }
+
+    static func fuzzyScore(candidate: String, prepared: PreparedQuery) -> Int? {
+        let needle = prepared.fuzzyNeedle
         guard !needle.isEmpty else { return 0 }
+        guard !candidate.isEmpty else { return nil }
+
+        // Fast zero-allocation UTF-8 rejection before touching `Character` or `lowercased()`.
+        if let needleASCII = prepared.fuzzyNeedleASCII {
+            let possible: Bool? = candidate.utf8.withContiguousStorageIfAvailable { buf in
+                guard let base = buf.baseAddress else { return false }
+                let n = buf.count
+                let m = needleASCII.count
+                return needleASCII.withUnsafeBufferPointer { pat in
+                    guard let pBase = pat.baseAddress else { return false }
+                    var ni = 0
+                    var want = pBase[0]
+                    var i = 0
+                    while i < n {
+                        let b = base[i]
+                        if b < 0x80 {
+                            let low = (b >= 0x41 && b <= 0x5A) ? (b | 0x20) : b
+                            if low == want {
+                                ni += 1
+                                if ni == m { return true }
+                                want = pBase[ni]
+                            }
+                        } else if prepared.fuzzyContainsK, b == 0xE2, i + 2 < n,
+                                  base[i + 1] == 0x84, base[i + 2] == 0xAA {
+                            // Kelvin sign `K` lowercases to `'k'`: fall through to exact Character score.
+                            return true
+                        }
+                        i += 1
+                    }
+                    return false
+                }
+            }
+            if possible == false { return nil }
+        } else if let firstCJK = prepared.fuzzyFirstCJKUTF8 {
+            // Any CJK subsequence match must contain its first ideograph; quick byte probe rejects
+            // non-matching titles/filenames for both 1-char (`雪`) and multi-char (`東京`) queries.
+            let possible: Bool? = candidate.utf8.withContiguousStorageIfAvailable { buf in
+                guard let base = buf.baseAddress else { return false }
+                if memchr(base, 0xEF, buf.count) != nil || memchr(base, 0xF0, buf.count) != nil {
+                    return true
+                }
+                return firstCJK.withUnsafeBufferPointer { pat in
+                    guard let pBase = pat.baseAddress else { return false }
+                    return memmem(base, buf.count, pBase, pat.count) != nil
+                }
+            }
+            if possible == false { return nil }
+        }
+
+        let haystack = Array(candidate.lowercased())
         guard !haystack.isEmpty else { return nil }
 
         var score = 0
@@ -410,73 +625,183 @@ public enum NoteSearch {
         var match: SwitcherRow.Match
     }
 
-    /// Literal, case-insensitive, and returned as the three pieces the row highlights.
-    ///
-    /// Works in `Character`s rather than UTF-16 so an emoji or a combining accent before the hit
-    /// cannot split the snippet mid-grapheme and hand the web layer a broken string.
-    static func bodySnippet(text: String, query: String) -> BodyHit? {
-        let needle = query.lowercased()
-        guard !needle.isEmpty else { return nil }
-
-        let chars = Array(text)
-        let lower = Array(text.lowercased())
-        // Lowercasing can change length (ß → ss, İ → i̇), which would misalign every index below.
-        guard lower.count == chars.count else { return caseInsensitiveFallback(text: text, query: query) }
-
-        let pattern = Array(needle)
-        guard pattern.count <= chars.count else { return nil }
-
-        var start: Int?
-        for i in 0...(chars.count - pattern.count) {
-            if Array(lower[i..<(i + pattern.count)]) == pattern {
-                start = i
-                break
-            }
-        }
-        guard let start else { return nil }
-
-        let end = start + pattern.count
-        var preStart = start
-        var leadWidth = 0
-        while preStart > 0 {
-            let w = displayWidth(of: chars[preStart - 1])
-            if leadWidth + w > snippetLead { break }
-            leadWidth += w
-            preStart -= 1
-        }
-        var postEnd = end
-        var trailWidth = 0
-        while postEnd < chars.count {
-            let w = displayWidth(of: chars[postEnd])
-            if trailWidth + w > snippetTrail { break }
-            trailWidth += w
-            postEnd += 1
-        }
-
-        var pre = String(chars[preStart..<start])
-        var post = String(chars[end..<postEnd])
-
-        // Collapse the newlines a snippet spanning a paragraph break would otherwise carry into a
-        // single-line row.
-        pre = collapseWhitespace(pre)
-        post = collapseWhitespace(post)
-
-        if preStart > 0 { pre = "…" + pre }
-        if postEnd < chars.count { post += "…" }
-
-        // Earlier hits score higher: the phrase you remember is usually near the top of the note.
-        return BodyHit(
-            score: max(1, 200 - start / 20),
-            match: SwitcherRow.Match(pre: pre, hit: String(chars[start..<end]), post: post)
-        )
+    @inline(__always)
+    private static func asciiLower(_ b: UInt8) -> UInt8 {
+        (b >= 0x41 && b <= 0x5A) ? (b | 0x20) : b
     }
 
-    /// For the rare strings whose lowercasing changes their length, fall back to Foundation's own
-    /// search and rebuild the snippet from ranges rather than from indices.
-    private static func caseInsensitiveFallback(text: String, query: String) -> BodyHit? {
-        guard let range = text.range(of: query, options: [.caseInsensitive, .diacriticInsensitive]) else {
+    /// Validates that UTF-8 offsets `[bStart ..< bEnd]` land on exact `Character` boundaries so a
+    /// match never splits a CRLF pair or a combining sequence (`e` inside `e\u{0301}`).
+    private static func characterRange(
+        in text: String,
+        utf8 buf: UnsafeBufferPointer<UInt8>,
+        start bStart: Int,
+        end bEnd: Int
+    ) -> Range<String.Index>? {
+        let n = buf.count
+        let startFastOK = bStart == 0
+            || (buf[bStart - 1] < 0x80 && buf[bStart] < 0x80
+                && !(buf[bStart - 1] == 0x0D && buf[bStart] == 0x0A))
+        let endFastOK = bEnd == n
+            || (buf[bEnd - 1] < 0x80 && buf[bEnd] < 0x80
+                && !(buf[bEnd - 1] == 0x0D && buf[bEnd] == 0x0A))
+
+        let sUTF8 = text.utf8.index(text.utf8.startIndex, offsetBy: bStart)
+        let eUTF8 = text.utf8.index(sUTF8, offsetBy: bEnd - bStart)
+        if startFastOK && endFastOK {
+            return sUTF8..<eUTF8
+        }
+        guard let lower = String.Index(sUTF8, within: text),
+              let upper = String.Index(eUTF8, within: text) else {
             return nil
         }
+        return lower..<upper
+    }
+
+    /// Counts `Character`s before `index`, capped at `limit` (3980, where `200 - start / 20 == 1`).
+    private static func characterOffset(of index: String.Index, in text: String, cap limit: Int = 3980) -> Int {
+        let byteDist = text.utf8.distance(from: text.utf8.startIndex, to: index)
+        if byteDist == 0 { return 0 }
+        // Fast pure-ASCII prefix without CRLF: byte offset == Character offset in O(1) per byte.
+        let asciiCount: Int = text.utf8.withContiguousStorageIfAvailable { buf -> Int in
+            let scanEnd = min(byteDist, buf.count)
+            var i = 0
+            while i < scanEnd {
+                let b = buf[i]
+                if b >= 0x80 || b == 0x0D { return -1 }
+                i += 1
+                if i >= limit { return limit }
+            }
+            return scanEnd
+        } ?? -1
+        if asciiCount >= 0 { return asciiCount }
+        var cur = text.startIndex
+        var count = 0
+        while cur < index && count < limit {
+            cur = text.index(after: cur)
+            count += 1
+        }
+        return count
+    }
+
+    /// Literal, case-insensitive body search without building `[Character]` arrays or per-position
+    /// slices (224, PLAN-0.8.0 D7).
+    private static func bodyMatch(
+        in text: String,
+        query: PreparedQuery,
+        flags: TextFlags
+    ) -> (range: Range<String.Index>, score: Int)? {
+        guard !query.lower.isEmpty else { return nil }
+
+        // Path 1: pure ASCII query via Boyer-Moore-Horspool directly over contiguous UTF-8 bytes.
+        if let pat = query.bodyASCII,
+           !(query.bodyContainsK && flags.contains(.hasKelvin)) {
+            var found: Range<String.Index>?
+            let ranFast: Bool = text.utf8.withContiguousStorageIfAvailable { buf in
+                let n = buf.count
+                let m = pat.count
+                guard m <= n, let base = buf.baseAddress else { return true }
+                let last = m - 1
+                return pat.withUnsafeBufferPointer { patBuf in
+                    query.bodyBMHSkip.withUnsafeBufferPointer { skipBuf in
+                        guard let pBase = patBuf.baseAddress, let sBase = skipBuf.baseAddress else { return true }
+                        let lastPat = pBase[last]
+                        let limit = n - m
+                        var pos = 0
+                        while pos <= limit {
+                            let bLast = base[pos + last]
+                            if asciiLower(bLast) == lastPat {
+                                var j = last - 1
+                                while j >= 0 && asciiLower(base[pos + j]) == pBase[j] {
+                                    j -= 1
+                                }
+                                if j < 0 {
+                                    if let range = characterRange(in: text, utf8: buf, start: pos, end: pos + m) {
+                                        found = range
+                                        return true
+                                    }
+                                    pos += 1
+                                    continue
+                                }
+                            }
+                            pos += sBase[Int(bLast)]
+                        }
+                        return true
+                    }
+                }
+            } ?? false
+            if ranFast {
+                guard let range = found else { return nil }
+                let startChars = characterOffset(of: range.lowerBound, in: text)
+                return (range, max(1, 200 - startChars / 20))
+            }
+        }
+
+        // Path 2: case- and canonically-invariant CJK ideograph query via SIMD `memmem`.
+        if let pat = query.bodyExactUTF8, !flags.contains(.hasCompatIdeograph) {
+            var found: Range<String.Index>?
+            let ranFast: Bool = text.utf8.withContiguousStorageIfAvailable { buf in
+                let n = buf.count
+                let m = pat.count
+                guard m <= n, let base = buf.baseAddress else { return true }
+                return pat.withUnsafeBufferPointer { patBuf in
+                    guard let pBase = patBuf.baseAddress else { return true }
+                    var pos = 0
+                    while pos <= n - m {
+                        guard let hitPtr = memmem(base + pos, n - pos, pBase, m) else {
+                            return true
+                        }
+                        let hitOffset = UnsafeRawPointer(hitPtr) - UnsafeRawPointer(base)
+                        if let range = characterRange(in: text, utf8: buf, start: hitOffset, end: hitOffset + m) {
+                            found = range
+                            return true
+                        }
+                        pos = hitOffset + 1
+                    }
+                    return true
+                }
+            } ?? false
+            if ranFast {
+                guard let range = found else { return nil }
+                let startChars = characterOffset(of: range.lowerBound, in: text)
+                return (range, max(1, 200 - startChars / 20))
+            }
+        }
+
+        // Path 3: general Unicode (accented Latin, decomposed NFD, Hangul, Kana dakuten, Kelvin,
+        // compatibility ideographs) using Foundation range search + grapheme-boundary verification.
+        return generalUnicodeBodyMatch(in: text, query: query)
+    }
+
+    private static func generalUnicodeBodyMatch(
+        in text: String,
+        query: PreparedQuery
+    ) -> (range: Range<String.Index>, score: Int)? {
+        var searchStart = text.startIndex
+        while searchStart < text.endIndex {
+            guard let range = text.range(
+                of: query.raw,
+                options: [.caseInsensitive],
+                range: searchStart..<text.endIndex
+            ) else {
+                return nil
+            }
+            if let lower = String.Index(range.lowerBound, within: text),
+               let upper = String.Index(range.upperBound, within: text),
+               text[lower..<upper].lowercased() == query.lower {
+                let startChars = characterOffset(of: lower, in: text)
+                return (lower..<upper, max(1, 200 - startChars / 20))
+            }
+            let next = text.unicodeScalars.index(after: range.lowerBound)
+            if next <= searchStart { break }
+            searchStart = next
+        }
+        return nil
+    }
+
+    /// Cuts the highlighted snippet around `range` using `String.Index` without allocating
+    /// `[Character]`, respecting 213's CJK display-width budget (224).
+    public static func snippet(in text: String, range: Range<String.Index>) -> SwitcherRow.Match {
         var preStart = range.lowerBound
         var leadWidth = 0
         while preStart > text.startIndex {
@@ -486,6 +811,7 @@ public enum NoteSearch {
             leadWidth += w
             preStart = prev
         }
+
         var postEnd = range.upperBound
         var trailWidth = 0
         while postEnd < text.endIndex {
@@ -495,20 +821,24 @@ public enum NoteSearch {
             postEnd = text.index(after: postEnd)
         }
 
-        var pre = collapseWhitespace(String(text[preStart..<range.lowerBound]))
-        var post = collapseWhitespace(String(text[range.upperBound..<postEnd]))
+        var pre = collapseWhitespace(text[preStart..<range.lowerBound])
+        var post = collapseWhitespace(text[range.upperBound..<postEnd])
         if preStart != text.startIndex { pre = "…" + pre }
         if postEnd != text.endIndex { post += "…" }
 
-        return BodyHit(
-            score: 100,
-            match: SwitcherRow.Match(pre: pre, hit: String(text[range]), post: post)
-        )
+        return SwitcherRow.Match(pre: pre, hit: String(text[range]), post: post)
     }
 
-    static func collapseWhitespace(_ s: String) -> String {
+    static func bodySnippet(text: String, query: String) -> BodyHit? {
+        let prepared = PreparedQuery(query)
+        let flags = TextFlags.scan(text)
+        guard let found = bodyMatch(in: text, query: prepared, flags: flags) else { return nil }
+        return BodyHit(score: found.score, match: snippet(in: text, range: found.range))
+    }
+
+    static func collapseWhitespace<S: StringProtocol>(_ s: S) -> String {
         var out = ""
-        out.reserveCapacity(s.count)
+        out.reserveCapacity(s.utf8.count)
         var lastWasSpace = false
         for c in s {
             if c.isWhitespace {

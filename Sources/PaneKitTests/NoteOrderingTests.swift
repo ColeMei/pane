@@ -189,5 +189,41 @@ func runNoteOrderingTests() {
         Check.test("the default is modified, because it is the only one sync preserves") {
             Check.equal(Settings().noteOrder, .modified)
         }
+
+        Check.test("cached FormatContext agrees with static NoteOrdering across bands, locales, and years (224)") {
+            let locales = [Locale(identifier: "en_US"), Locale(identifier: "ja_JP"), Locale(identifier: "de_DE")]
+            let dates = [
+                at("2026-08-14T17:52:45Z"),
+                at("2026-08-14T17:11:00Z"),
+                at("2026-08-14T15:53:00Z"),
+                at("2026-08-13T09:00:00Z"),
+                at("2026-08-10T09:00:00Z"),
+                at("2026-07-30T09:00:00Z"),
+                at("2025-05-12T09:00:00Z"),
+            ]
+            for loc in locales {
+                var cal = Calendar(identifier: .gregorian)
+                cal.timeZone = utc
+                cal.locale = loc
+                let ctx = NoteOrdering.FormatContext(now: now, calendar: cal, locale: loc)
+                for d in dates {
+                    for pinned in [false, true] {
+                        let b1 = NoteOrdering.band(modified: d, isPinned: pinned, now: now, calendar: cal)
+                        let b2 = ctx.band(modified: d, isPinned: pinned)
+                        Check.equal(b2, b1, "\(loc.identifier) band for \(d)")
+                        Check.equal(
+                            ctx.label(for: b2),
+                            NoteOrdering.label(for: b1, calendar: cal, locale: loc),
+                            "\(loc.identifier) label for \(d)"
+                        )
+                    }
+                    Check.equal(
+                        ctx.relativeTime(d),
+                        NoteOrdering.relativeTime(d, now: now, calendar: cal, locale: loc),
+                        "\(loc.identifier) relativeTime for \(d)"
+                    )
+                }
+            }
+        }
     }
 }

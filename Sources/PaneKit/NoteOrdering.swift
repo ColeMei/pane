@@ -119,6 +119,142 @@ public enum NoteOrdering {
         return names[month - 1]
     }
 
+    /// Precomputed calendar boundaries and localised symbols for formatting a batch of switcher
+    /// rows without re-deriving `startOfDay`, `weekAgo`, or symbol tables per row (224).
+    public struct FormatContext: Sendable {
+        public let now: Date
+        public let calendar: Calendar
+        public let locale: Locale
+        let startOfToday: Date
+        let startOfTomorrow: Date
+        let startOfYesterday: Date?
+        let weekAgo: Date?
+        let nowYear: Int
+        let monthSymbols: [String]
+        let shortWeekdaySymbols: [String]
+
+        public init(now: Date = Date(), calendar: Calendar = .current, locale: Locale = .current) {
+            self.now = now
+            self.calendar = calendar
+            self.locale = locale
+            let todayStart = calendar.startOfDay(for: now)
+            self.startOfToday = todayStart
+            self.startOfTomorrow = calendar.date(byAdding: .day, value: 1, to: todayStart) ?? todayStart.addingTimeInterval(86_400)
+            self.startOfYesterday = calendar.date(byAdding: .day, value: -1, to: todayStart)
+            self.weekAgo = calendar.date(byAdding: .day, value: -7, to: todayStart)
+            self.nowYear = calendar.component(.year, from: now)
+            var locCal = calendar
+            locCal.locale = locale
+            self.monthSymbols = locCal.monthSymbols
+            self.shortWeekdaySymbols = locCal.shortWeekdaySymbols
+        }
+
+        public func band(modified: Date, isPinned: Bool) -> Band {
+            if isPinned { return .pinned }
+            if modified >= startOfToday && modified < startOfTomorrow { return .today }
+            if let yesterday = startOfYesterday, modified >= yesterday && modified < startOfToday {
+                return .yesterday
+            }
+            if let weekAgo, modified >= weekAgo && modified < startOfToday {
+                return .thisWeek
+            }
+            // Fallback for future dates outside today/tomorrow (clock skew).
+            if modified >= startOfTomorrow {
+                if calendar.isDate(modified, inSameDayAs: now) { return .today }
+                if let weekAgo, modified >= weekAgo { return .thisWeek }
+            }
+            let c = calendar.dateComponents([.year, .month], from: modified)
+            let y = c.year ?? nowYear
+            let m = c.month ?? 1
+            return y == nowYear ? .month(year: y, month: m) : .olderMonth(year: y, month: m)
+        }
+
+        public func label(for band: Band) -> String {
+            switch band {
+            case .pinned: return "Pinned"
+            case .today: return "Today"
+            case .yesterday: return "Yesterday"
+            case .thisWeek: return "This week"
+            case .month(_, let m):
+                return (m >= 1 && m <= monthSymbols.count) ? monthSymbols[m - 1] : ""
+            case .olderMonth(let y, let m):
+                let name = (m >= 1 && m <= monthSymbols.count) ? monthSymbols[m - 1] : ""
+                return "\(name) \(y)"
+            }
+        }
+
+        public func relativeTime(_ date: Date) -> String {
+            let seconds = now.timeIntervalSince(date)
+            if seconds < 60 { return "now" }
+
+            if date >= startOfToday && date < startOfTomorrow {
+                let minutes = Int(seconds / 60)
+                if minutes < 60 { return "\(minutes)m" }
+                return "\(minutes / 60)h"
+            }
+
+            if let weekAgo, date >= weekAgo {
+                let weekday = calendar.component(.weekday, from: date)
+                if weekday >= 1, weekday <= shortWeekdaySymbols.count {
+                    return shortWeekdaySymbols[weekday - 1]
+                }
+            }
+
+            let sameYear = calendar.component(.year, from: date) == nowYear
+            return NoteOrdering.formatCachedDate(
+                date, sameYear: sameYear, calendar: calendar, locale: locale
+            )
+        }
+    }
+
+    private struct FormatterKey: Hashable, Sendable {
+        let localeID: String
+        let calendarID: Calendar.Identifier
+        let timeZoneID: String
+        let sameYear: Bool
+    }
+
+    /// Reuses configured `DateFormatter` instances across rows instead of constructing and setting
+    /// a localized template per row (2.07 s across 10k rows in Step 0 baseline) (224).
+    private final class FormatterCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cache: [FormatterKey: DateFormatter] = [:]
+
+        func format(
+            _ date: Date, sameYear: Bool, calendar: Calendar, locale: Locale
+        ) -> String {
+            let key = FormatterKey(
+                localeID: locale.identifier,
+                calendarID: calendar.identifier,
+                timeZoneID: calendar.timeZone.identifier,
+                sameYear: sameYear
+            )
+            lock.lock()
+            defer { lock.unlock() }
+            if let existing = cache[key] {
+                return existing.string(from: date)
+            }
+            if cache.count >= 32 {
+                cache.removeAll(keepingCapacity: true)
+            }
+            let f = DateFormatter()
+            f.locale = locale
+            f.calendar = calendar
+            f.timeZone = calendar.timeZone
+            f.setLocalizedDateFormatFromTemplate(sameYear ? "MMM d" : "MMM d y")
+            cache[key] = f
+            return f.string(from: date)
+        }
+    }
+
+    private static let formatterCache = FormatterCache()
+
+    fileprivate static func formatCachedDate(
+        _ date: Date, sameYear: Bool, calendar: Calendar, locale: Locale
+    ) -> String {
+        formatterCache.format(date, sameYear: sameYear, calendar: calendar, locale: locale)
+    }
+
     // MARK: - Relative time
 
     /// The compact timestamp on a switcher row: `now`, `42m`, `2h`, `Wed`, `Jul 30`, `May 12, 2025`.
@@ -152,11 +288,7 @@ public enum NoteOrdering {
             if weekday >= 1, weekday <= symbols.count { return symbols[weekday - 1] }
         }
 
-        let f = DateFormatter()
-        f.locale = locale
-        f.calendar = calendar
         let sameYear = calendar.component(.year, from: date) == calendar.component(.year, from: now)
-        f.setLocalizedDateFormatFromTemplate(sameYear ? "MMM d" : "MMM d y")
-        return f.string(from: date)
+        return formatCachedDate(date, sameYear: sameYear, calendar: calendar, locale: locale)
     }
 }
