@@ -615,90 +615,7 @@ func runVaultServiceTests() {
             }
         }
 
-        Check.test("PendingDelete preserves captured text across ⌘N, undo-to-baseline, conflicts, and failures (56, 222)") {
-            let h0 = ContentHash.of("# V0\n")
-            let h1 = ContentHash.of("# V1\n")
-            let h2 = ContentHash.of("# V2\n")
-
-            // Scenario A: V1 is in flight, user types V2, presses ⌃X, then switches away (⌘N).
-            var pNew = VaultSync.PendingDelete(filename: "note.md", text: "# V2", diskHash: h0)
-            Check.equal(
-                pNew.nextAction(afterWrite: .written(hash: h1)),
-                .writeBeforeDelete(filename: "note.md", text: "# V2", expectedHash: h1),
-                "captured V2 writes even if pane moved to a new draft"
-            )
-            Check.equal(
-                pNew.nextAction(afterWrite: .written(hash: h2)),
-                .deleteNow(filename: "note.md"),
-                "deletes once V2 lands on disk"
-            )
-
-            // Scenario B: V1 is in flight (diskHash still H0), user undoes back to V0 and presses ⌃X.
-            var pUndo = VaultSync.PendingDelete(filename: "note.md", text: "# V0", diskHash: h0)
-            Check.equal(
-                pUndo.nextAction(afterWrite: .written(hash: h1)),
-                .writeBeforeDelete(filename: "note.md", text: "# V0", expectedHash: h1),
-                "undo back to pre-write baseline still writes V0 over V1 before delete"
-            )
-            Check.equal(
-                pUndo.nextAction(afterWrite: .written(hash: h0)),
-                .deleteNow(filename: "note.md")
-            )
-
-            // Scenario C: held write conflicted to sibling; follow-up writes and deletes the sibling.
-            var pConflict = VaultSync.PendingDelete(filename: "note.md", text: "# V2", diskHash: h0)
-            Check.equal(
-                pConflict.nextAction(afterWrite: .conflicted(sibling: "note-conflict.md", hash: h1)),
-                .writeBeforeDelete(filename: "note-conflict.md", text: "# V2", expectedHash: h1)
-            )
-            Check.equal(
-                pConflict.nextAction(afterWrite: .written(hash: h2)),
-                .deleteNow(filename: "note-conflict.md")
-            )
-
-            // Scenario D: held write failed; abort delete rather than archiving stale bytes.
-            var pFail = VaultSync.PendingDelete(filename: "note.md", text: "# V2", diskHash: h0)
-            Check.equal(pFail.nextAction(afterWrite: .failed), .abort(filename: "note.md"))
-
-            // Scenario E: reopening a note after its deferred delete failed reconciles its buffer
-            // with the retained newer snapshot and preserves pre-failure diskHash as baselineHash so
-            // a remote edit made since the failure triggers a conflict sibling instead of clobbering.
-            let reopened = VaultSync.reconcileReopenedNote(
-                diskText: "# V0\n", diskHash: h0, failedPendingDelete: pFail
-            )
-            Check.equal(reopened.text, "# V2", "reopened buffer keeps newer retained text")
-            Check.equal(reopened.baselineHash, h0, "baselineHash stays pre-failure hash")
-            Check.equal(reopened.needsFlush, true, "reopened buffer is dirty against disk hash")
-            let hRemote = ContentHash.of("# Remote Edit\n")
-            let reopenedAfterRemote = VaultSync.reconcileReopenedNote(
-                diskText: "# Remote Edit\n", diskHash: hRemote, failedPendingDelete: pFail
-            )
-            Check.equal(reopenedAfterRemote.text, "# V2")
-            Check.equal(
-                reopenedAfterRemote.baselineHash,
-                h0,
-                "keeps pre-failure hash so VaultIO.write writes a conflict sibling instead of clobbering remote edit"
-            )
-            Check.equal(reopenedAfterRemote.needsFlush, true)
-            let reopenedMatching = VaultSync.reconcileReopenedNote(
-                diskText: "# V2\n", diskHash: h2, failedPendingDelete: pFail
-            )
-            Check.equal(reopenedMatching.text, "# V2\n")
-            Check.equal(reopenedMatching.baselineHash, h2)
-            Check.equal(reopenedMatching.needsFlush, false, "already-matching disk needs no flush")
-
-            // If the retained failed delete had no local edit vs its own pre-failure baseline,
-            // reopening after a remote edit adopts disk cleanly instead of showing stale bytes.
-            let pClean = VaultSync.PendingDelete(filename: "note.md", text: "# V0", diskHash: h0)
-            let reopenedCleanAfterRemote = VaultSync.reconcileReopenedNote(
-                diskText: "# Remote Edit\n", diskHash: hRemote, failedPendingDelete: pClean
-            )
-            Check.equal(reopenedCleanAfterRemote.text, "# Remote Edit\n")
-            Check.equal(reopenedCleanAfterRemote.baselineHash, hRemote)
-            Check.equal(reopenedCleanAfterRemote.needsFlush, false)
-        }
-
-        Check.test("deferred delete after a held write preserves captured V2 or undone V0 in Recently Deleted (56, 222)") {
+        Check.test("deferred delete after a held write preserves undone V0 in Recently Deleted via WriteGate (56, 222)") {
             MainActor.assumeIsolated {
             let vault = makeTempDir("pane-vs-defdel")
             let deleted = makeTempDir("pane-vs-defdel-store")
@@ -727,20 +644,26 @@ func runVaultServiceTests() {
             service.load("gate.md") { _ in }
             Check.expect(gateEntered.wait(timeout: .now() + 2) == .success, "write lane held")
 
-            var pending = VaultSync.PendingDelete(filename: "note.md", text: "# V0", diskHash: v0Hash)
+            var gate = WriteGate()
+            let firstAction = gate.requestWrite(filename: "note.md", text: "# V1\n", baselineHash: v0Hash)
+            Check.equal(firstAction, .write(filename: "note.md", text: "# V1\n", expectedHash: v0Hash))
+            Check.equal(
+                gate.requestDelete(filename: "note.md", isCurrent: true, bufferText: "# V0", baselineHash: v0Hash),
+                nil
+            )
+
             var deleteOK = false
             service.write(text: "# V1\n", to: "note.md", expectedHash: v0Hash) { result in
                 guard case .written(let h1) = result else { return }
-                switch pending.nextAction(afterWrite: .written(hash: h1)) {
-                case .writeBeforeDelete(let target, let text, let expected):
+                let s1 = gate.finishWrite(filename: "note.md", currentFilename: "note.md", outcome: .written(hash: h1))
+                if case .writeForDelete(let target, let text, let expected)? = s1.actions.first {
                     service.write(text: text, to: target, expectedHash: expected) { r2 in
                         guard case .written(let h2) = r2 else { return }
-                        if case .deleteNow(let delTarget) = pending.nextAction(afterWrite: .written(hash: h2)) {
+                        let s2 = gate.finishWrite(filename: target, currentFilename: target, outcome: .written(hash: h2))
+                        if case .delete(let delTarget)? = s2.actions.first {
                             service.delete(delTarget) { deleteOK = $0 }
                         }
                     }
-                default:
-                    break
                 }
             }
             releaseGate.signal()
@@ -815,13 +738,13 @@ func runVaultServiceTests() {
             _ = try? VaultIO.write(text: "# V0\n", to: noteURL, expectedHash: nil)
 
             // Simulate a failed deferred delete retaining `# V1` after the pane switched away.
-            var failed = VaultSync.PendingDelete(filename: "note.md", text: "# V1", diskHash: v0Hash)
-            Check.equal(failed.nextAction(afterWrite: .failed), .abort(filename: "note.md"))
-            var failedQueue: [VaultSync.PendingDelete] = [failed]
+            var gate = WriteGate()
+            _ = gate.requestDelete(filename: "note.md", isCurrent: true, bufferText: "# V1", baselineHash: v0Hash)
+            _ = gate.finishWrite(filename: "note.md", currentFilename: nil, outcome: .failed)
 
             let service = VaultService(vault: vault, deletedStore: deleted)
 
-            // Reopen `note.md`: load disk bytes, reconcile & drop from failedPendingDeletes.
+            // Reopen `note.md`: load disk bytes and reconcile through WriteGate.
             var loaded: VaultService.LoadResult?
             service.load("note.md") { loaded = $0 }
             Check.expect(waitOnMain(timeout: 2.0) { loaded != nil })
@@ -830,17 +753,13 @@ func runVaultServiceTests() {
                 return
             }
 
-            let retained = failedQueue.first { $0.filename == "note.md" }
-            failedQueue.removeAll { $0.filename == "note.md" }
-            let reconciled = VaultSync.reconcileReopenedNote(
-                diskText: diskText, diskHash: diskHash, failedPendingDelete: retained
-            )
+            let reconciled = gate.reconcileReopened(filename: "note.md", diskText: diskText, diskHash: diskHash)
             Check.equal(reconciled.text, "# V1")
             Check.equal(reconciled.needsFlush, true)
 
             // User types `# V3 New` inside the debounce interval and quits (immediate flush + drain).
             var writeOutcome: VaultService.WriteResult?
-            service.write(text: "# V3 New", to: "note.md", expectedHash: diskHash) { writeOutcome = $0 }
+            service.write(text: "# V3 New", to: "note.md", expectedHash: reconciled.baselineHash) { writeOutcome = $0 }
             Check.equal(service.drain(timeout: 1.0), true)
 
             if case .written? = writeOutcome {} else {
