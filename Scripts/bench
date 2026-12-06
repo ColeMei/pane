@@ -448,8 +448,8 @@ def print_summary(results: dict) -> None:
                 extra = ""
                 if "axP95Ms" in q:
                     extra = (
-                        f"  [render={fmt_ms(q.get('renderP50Ms'))} "
-                        f"raf1={fmt_ms(q.get('raf1P50Ms'))} "
+                        f"  [render={fmt_ms(q.get('renderP50Ms'))}/{fmt_ms(q.get('renderP95Ms'))} "
+                        f"raf1={fmt_ms(q.get('raf1P50Ms'))}/{fmt_ms(q.get('raf1P95Ms'))} "
                         f"ax={fmt_ms(q['axP50Ms'])}/{fmt_ms(q['axP95Ms'])}]"
                     )
                 print(
