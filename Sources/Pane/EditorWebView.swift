@@ -191,9 +191,14 @@ final class EditorWebView: NSView {
     private var closeButtonTopLeft: CGRect = .zero
     private let bridge = MessageBridge()
 
+    private struct PendingCall {
+        let script: String
+        let completion: (@MainActor () -> Void)?
+    }
+
     /// Calls queued before the web layer said `ready`. The bundle loads in a few milliseconds, but
     /// "a few" is not "zero", and the first `loadNote` routinely wins that race on a warm launch.
-    private var pendingCalls: [String] = []
+    private var pendingCalls: [PendingCall] = []
     private var isReady = false
 
     override init(frame frameRect: NSRect) {
@@ -307,7 +312,7 @@ final class EditorWebView: NSView {
         isReady = true
         let queued = pendingCalls
         pendingCalls.removeAll()
-        for call in queued { webView.evaluateJavaScript(call, completionHandler: nil) }
+        for call in queued { evaluate(call.script, completion: call.completion) }
     }
 
     /// Calls `window.paneHost.<method>(...)`.
@@ -315,30 +320,75 @@ final class EditorWebView: NSView {
     /// Arguments are JSON-encoded rather than interpolated: a note containing a backtick, a newline
     /// or `</script>` is completely ordinary, and string-concatenating one into a JS expression would
     /// break the editor on exactly the content people write.
-    func call(_ method: String, _ arguments: [Any] = []) {
+    func call(
+        _ method: String,
+        _ arguments: [Any] = [],
+        completion: (@MainActor () -> Void)? = nil
+    ) {
         // A closure, not `map(Self.json)`: Swift 6.0, the floor Package.swift names, rejects the
         // bare reference to a main-actor static here. Newer compilers accept both (reported in #6).
         let encoded = arguments.map { Self.json($0) }.joined(separator: ", ")
-        let script = "window.paneHost && window.paneHost.\(method)(\(encoded));"
-
-        guard isReady else {
-            pendingCalls.append(script)
-            return
-        }
-        webView.evaluateJavaScript(script, completionHandler: nil)
+        let script = "window.paneHost && window.paneHost.\(method)(\(encoded)); true"
+        enqueueOrEvaluate(script, completion: completion)
     }
 
     /// Calls `window.paneHost.<method>(...)` with arguments that are already JSON.
     ///
     /// The switcher's rows go through here: they are `Codable` structs encoded once, rather than
     /// being converted to `[String: Any]` first so that `call` can convert them straight back.
-    func callJSON(_ method: String, _ jsonArguments: [String]) {
-        let script = "window.paneHost && window.paneHost.\(method)(\(jsonArguments.joined(separator: ", ")));"
+    func callJSON(
+        _ method: String,
+        _ jsonArguments: [String],
+        completion: (@MainActor () -> Void)? = nil
+    ) {
+        let script = "window.paneHost && window.paneHost.\(method)(\(jsonArguments.joined(separator: ", "))); true"
+        enqueueOrEvaluate(script, completion: completion)
+    }
+
+    private func enqueueOrEvaluate(_ script: String, completion: (@MainActor () -> Void)?) {
         guard isReady else {
-            pendingCalls.append(script)
+            pendingCalls.append(PendingCall(script: script, completion: completion))
             return
         }
-        webView.evaluateJavaScript(script, completionHandler: nil)
+        evaluate(script, completion: completion)
+    }
+
+    private func evaluate(_ script: String, completion: (@MainActor () -> Void)?) {
+        guard let completion else {
+            webView.evaluateJavaScript(script, completionHandler: nil)
+            return
+        }
+        // Scripts end with `; true` so WKWebView does not return `javaScriptResultTypeIsUnsupported`
+        // for void functions; the reply arrives strictly after any prior WebContent `postMessage` (222).
+        webView.evaluateJavaScript(script) { _, error in
+            guard error == nil else { return }
+            completion()
+        }
+    }
+
+    /// Waits for a no-op JS round-trip so any `postMessage` (such as a final `.edited` keystroke)
+    /// already emitted by WebContent is delivered on `@MainActor` before draining a vault switch.
+    /// Passes `false` on timeout or JS error so the caller keeps the old vault and focus intact (222).
+    func flushPendingMessages(
+        timeout: TimeInterval = 0.25,
+        completion: @escaping @MainActor (Bool) -> Void
+    ) {
+        guard isReady else {
+            completion(true)
+            return
+        }
+        var finished = false
+        let finish: @MainActor (Bool) -> Void = { acknowledged in
+            guard !finished else { return }
+            finished = true
+            completion(acknowledged)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeout) {
+            MainActor.assumeIsolated { finish(false) }
+        }
+        webView.evaluateJavaScript("true") { _, error in
+            finish(error == nil)
+        }
     }
 
     static func encode<T: Encodable>(_ value: T) -> String {

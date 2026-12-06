@@ -198,6 +198,11 @@ public final class NoteIndex {
         entries.removeValue(forKey: filename)
     }
 
+    /// Drops every cached note record, used when `VaultService` switches vault sessions (222).
+    public func reset() {
+        entries.removeAll()
+    }
+
     // MARK: - Rows
 
     /// The rows the switcher shows, ordered, banded and formatted.

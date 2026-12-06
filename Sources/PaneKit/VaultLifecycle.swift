@@ -61,6 +61,53 @@ public enum VaultLifecycle {
         try VaultIO.write(text: text, to: vault.appendingPathComponent(filename), expectedHash: nil)
         return filename
     }
+
+    public enum DrainOutcome: Equatable, Sendable {
+        /// Every pending write landed on disk before the deadline.
+        case drained
+        /// The write lane did not finish within the timeout (222).
+        case timedOut
+        /// The write lane finished, but an unsaved edit or draft failed to persist (222).
+        case failed
+    }
+
+    public enum MoveError: Error, Equatable, Sendable {
+        /// Pending writes did not finish within the drain timeout, so no files were moved (222).
+        case pendingWritesTimedOut
+        /// A pending write failed to persist, so no files were moved (222).
+        case pendingWriteFailed
+    }
+
+    /// Moves every `.md` file from `source` to `destination` after draining pending writes (140, 222).
+    ///
+    /// Stops before creating `destination` or moving any note if `drainBeforeMove()` does not
+    /// return `.drained`, and stops at the first file-move failure rather than scattering notes
+    /// across two folders.
+    public static func moveNotes(
+        from source: URL,
+        to destination: URL,
+        fileManager: FileManager = .default,
+        drainBeforeMove: () -> DrainOutcome
+    ) throws {
+        switch drainBeforeMove() {
+        case .drained:
+            break
+        case .timedOut:
+            throw MoveError.pendingWritesTimedOut
+        case .failed:
+            throw MoveError.pendingWriteFailed
+        }
+        try fileManager.createDirectory(at: destination, withIntermediateDirectories: true)
+        for note in try VaultIO.listNotes(in: source) {
+            let target = destination.appendingPathComponent(note.lastPathComponent)
+            guard !fileManager.fileExists(atPath: target.path) else {
+                // Same filename on both sides. Frozen filenames (decision 2) make this a genuine
+                // collision rather than a coincidence, so leave both alone and let the user look.
+                continue
+            }
+            try fileManager.moveItem(at: note, to: target)
+        }
+    }
 }
 
 /// The first thing Pane ever renders, and the only documentation most people will read.

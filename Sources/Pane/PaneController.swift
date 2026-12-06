@@ -93,9 +93,31 @@ final class PaneController: NSObject {
         ContentHash.of(MarkdownDocument.normalizeTrailingNewline(bufferText))
     }
 
+    private struct QueuedWrite {
+        var filename: String
+        var text: String
+        var hash: String
+        var diskHash: String?
+    }
+
     private var writeTimer: DispatchWorkItem?
-    private var isWriting = false
-    private var writeRequestedWhileWriting = false
+    /// The write currently executing on `writeQueue`, kept until its completion arrives so a
+    /// concurrent `open` / `adopt` or non-current `delete` can reconcile against it (222).
+    private var inFlightWrite: QueuedWrite?
+    /// True while a rename holds the write gate via `holdingTheWriteGate`.
+    private var isHoldingWriteGate = false
+    private var isWriting: Bool { inFlightWrite != nil || isHoldingWriteGate }
+    /// Writes requested while another write or rename holds `isWriting`. Captures filename, text,
+    /// hash, and expected disk hash so typing V2 during V1 and pressing ⌘N still writes V2 to the
+    /// departing note using V1's returned hash (222).
+    private var queuedWrites: [QueuedWrite] = []
+    /// Manual rename (⌘K → Rename File…) deferred until pending writes for that note land so a
+    /// queued V2 never runs behind the rename and recreates the old filename (103, 222).
+    private var pendingManualRename: (filename: String, newName: String, text: String)?
+
+    /// Tracks the source note across the modal Rename File dialog so an automatic or external
+    /// rename during `runModal()` updates the target and a delete/conflict/vault switch cancels it (222).
+    private var activeRenameDialogFilename: String?
 
     /// A note that has been asked for but not yet written — no file, no name, no state entry.
     ///
@@ -111,8 +133,78 @@ final class PaneController: NSObject {
     /// asked for and did not write in leaves nothing at all, which is what it should have done.
     private var isDraft = false
 
-    /// One create in flight at a time, for `flush`'s reason: two would make two files.
-    private var isMaterialising = false
+    /// Pending draft creations keyed by `draftGeneration`, storing the latest text typed into
+    /// each draft before creation finishes or the user departs via ⌘N (222).
+    private var materialisingDrafts: [Int: String] = [:]
+
+    /// Follow-up writes for drafts whose user moved on while `vault.create` was in flight, so
+    /// `flushAndDrain` waits for their tail edits and recovery keeps their text if needed (222).
+    private var detachedWrites: [UUID: String] = [:]
+
+    /// Incremented whenever the pane enters a new draft or adopts a note, so each draft tracks
+    /// its own creation independently and never drops or blocks another draft's save (222).
+    private var draftGeneration = 0
+
+    /// Set when `enqueueDelete` clears the current note into a blank draft during `flushAndDrain`,
+    /// so a rejected drain only reopens a note for that delete-created draft (never over ⌘N) (222).
+    private var deleteCreatedDraftGeneration: Int?
+
+    /// True while `flushAndDrain` is synchronously draining writes (quit / vault switch / Move
+    /// Notes) so callbacks never pop modal alerts or enqueue loads mid-move (222).
+    private var isDraining = false
+
+    /// Set when any write or draft creation fails during `flushAndDrain`, so even a detached
+    /// pending-delete save failure reports `.failed` rather than `.drained` (222).
+    private var writeFailedDuringDrain = false
+
+    /// Filenames with `vault.delete` in flight, so a concurrent `flushAndDrain` cannot enqueue a
+    /// write behind the delete and recreate the file (56, 222).
+    private var deletingFilenames: Set<String> = []
+
+    /// Notes awaiting deletion once an in-flight write or rename finishes saving the exact bytes
+    /// captured when ⌃X ran (56, 222).
+    private var pendingDeletes: [VaultSync.PendingDelete] = []
+
+    /// Deferred-delete snapshots whose save failed after the pane already moved to another note
+    /// or draft; retained until retried or recovered into a chosen vault so their text is never
+    /// dropped (222).
+    private var failedPendingDeletes: [VaultSync.PendingDelete] = []
+
+    /// Unsaved-recovery snapshots whose exclusive create failed during recovery; retained for
+    /// retry or another recovery pass (222).
+    private var failedRecoveries: [UnsavedRecovery] = []
+
+    /// Edits typed into the editor while a delete of that note is still in flight; cleared if the
+    /// delete succeeds, or saved/reconciled if the delete or pre-delete write fails (222).
+    private var postDeleteEdits: [String: (text: String, expectedHash: String?)] = [:]
+
+    /// Recovery snapshots currently being created on `writeQueue` (`sourceFilename == nil`), kept
+    /// until completion so a timed-out drain followed by missing-vault recovery never loses them (222).
+    private var inFlightRecoveries: [UUID: UnsavedRecovery] = [:]
+
+    /// True while an automatic post-switch `openLastUsedNote()` is loading; cancelled if the user
+    /// begins typing into the blank draft first so their text is never overwritten (222).
+    private var pendingVaultSwitchOpen = false
+
+    /// Token of the currently displayed `.downloading` banner raised by an automatic reopen, so
+    /// cancelling or completing an older download never hides a newer download's or error's banner (222).
+    private var automaticDownloadBannerToken: UUID?
+
+    /// Non-zero while `prepareForVaultSwitch` / `adoptAutomaticReopen` has paused keyboard routing
+    /// to WebContent, preventing earlier `loadNote` completions from restoring focus mid-pause (222).
+    private var inputPauseCount = 0
+
+    /// Vault session whose rows WebContent has finished rendering in the switcher; nil across a
+    /// vault switch until `sendRows`'s `showNotes` JS evaluation completes (222).
+    private var switcherSessionID: UUID?
+
+    /// Vault session whose Recently Deleted rows WebContent has finished rendering; nil across a
+    /// vault switch until `showDeleted`'s JS evaluation completes (222).
+    private var deletedListSessionID: UUID?
+
+    /// Vault session whose document WebContent has finished loading in the editor; nil across a
+    /// vault switch until `resetForVaultSwitch`'s clearing `loadNote` completes (222).
+    private var editorSessionID: UUID?
 
     /// One mid-session download at a time (decision 105a). FSEvents bursts arrive in twos.
     private var isDownloadingCurrent = false
@@ -147,6 +239,7 @@ final class PaneController: NSObject {
     private var isHovered = false
     private var isCloseHovered = false
     private var switcherIsOpen = false
+    private var switcherShowsDeleted = false
     private var actionsIsOpen = false
     private var actionsPaneHeight: CGFloat = 0
 
@@ -164,6 +257,7 @@ final class PaneController: NSObject {
         self.vault = vault
         self.state = state
         self.settings = settings
+        self.editorSessionID = vault.currentSession.id
 
         // Reuse the pane the last session left behind, so its remembered frames come back with it.
         if let existing = state.value.panes.first {
@@ -291,7 +385,7 @@ final class PaneController: NSObject {
         // Above another app's floating window at the same level, which ordering alone does not do
         // for a non-activating panel.
         panel.orderFrontRegardless()
-        editor.focusEditor()
+        restoreFocusIfVisible()
     }
 
     func summon() {
@@ -334,7 +428,7 @@ final class PaneController: NSObject {
         // `resetHistory`. Without it ⌘Z reaches back across the dismissal and can empty a note that
         // was written in one burst.
         editor.call("resetHistory")
-        editor.focusEditor()
+        restoreFocusIfVisible()
 
         // Re-assert key status once the current event has finished.
         //
@@ -344,9 +438,9 @@ final class PaneController: NSObject {
         // a single keystroke, which looked like the hotkey working and the menu item being broken.
         // Idempotent on the hotkey path, which never had the problem.
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.panel.isSummoned else { return }
+            guard let self, self.panel.isSummoned, self.inputPauseCount == 0 else { return }
             self.panel.makeKeyAndOrderFront(nil)
-            self.editor.focusEditor()
+            self.restoreFocusIfVisible()
         }
 
         onSummoned?()
@@ -424,45 +518,136 @@ final class PaneController: NSObject {
 
     // MARK: - Notes
 
-    func openLastUsedNote() {
+    private static func hasNonWhitespace(_ text: String) -> Bool {
+        text.unicodeScalars.contains { !CharacterSet.whitespacesAndNewlines.contains($0) }
+    }
+
+    private func canCompleteAutomaticOpen(originGeneration: Int) -> Bool {
+        pendingVaultSwitchOpen
+            && isDraft
+            && draftGeneration == originGeneration
+            && !Self.hasNonWhitespace(bufferText)
+    }
+
+    func openLastUsedNote(fromVaultSwitch: Bool = false) {
+        if fromVaultSwitch { pendingVaultSwitchOpen = true }
+        let originGeneration = draftGeneration
         if let last = state.value.lastUsedFilename {
-            open(last)
+            open(last, automaticVaultSwitch: fromVaultSwitch)
             return
         }
         // Nothing remembered: take whatever the vault has, most recent first.
         vault.rows(query: "", state: state.value, current: nil, order: settings.value.noteOrder) {
             [weak self] snapshot in
             guard let self else { return }
+            if fromVaultSwitch {
+                guard self.canCompleteAutomaticOpen(originGeneration: originGeneration) else { return }
+            }
             if let first = snapshot.rows.first {
-                self.open(first.filename)
+                self.open(first.filename, automaticVaultSwitch: fromVaultSwitch)
             } else {
-                self.createNote(title: "")
+                self.pendingVaultSwitchOpen = false
+                if !fromVaultSwitch || !self.isDraft {
+                    self.createNote(title: "")
+                }
             }
         }
     }
 
+    private func adoptAutomaticReopen(
+        filename: String,
+        text: String,
+        hash: String,
+        recordingHistory: Bool,
+        originGeneration: Int,
+        session: VaultSession
+    ) {
+        // Pause key routing and flush any already-posted `.edited` messages from the blank draft
+        // before adopting so an in-transit keystroke cannot land on the reopened note (222).
+        prepareForVaultSwitch { [weak self] acknowledged in
+            guard let self, self.vault.isCurrent(session) else { return }
+            guard acknowledged, self.canCompleteAutomaticOpen(originGeneration: originGeneration) else {
+                self.restoreFocusIfVisible()
+                return
+            }
+            self.pendingVaultSwitchOpen = false
+            self.adopt(filename: filename, text: text, hash: hash, recordingHistory: recordingHistory)
+        }
+    }
+
+    private func clearAutomaticDownloadBannerIfShowing(matching token: UUID? = nil) {
+        if let token {
+            guard automaticDownloadBannerToken == token else { return }
+        } else {
+            guard automaticDownloadBannerToken != nil else { return }
+        }
+        automaticDownloadBannerToken = nil
+        hideBanner()
+    }
+
     /// `recordingHistory` is false only when ⌘[ / ⌘] are the ones doing the opening — walking the
     /// history must not itself write history, or Back would just alternate between two notes forever.
-    func open(_ filename: String, recordingHistory: Bool = true) {
+    func open(_ filename: String, recordingHistory: Bool = true, automaticVaultSwitch: Bool = false) {
+        if !automaticVaultSwitch { pendingVaultSwitchOpen = false }
+        let originGeneration = draftGeneration
+        let session = vault.currentSession
         guard filename != currentFilename else {
-            editor.focusEditor()
+            restoreFocusIfVisible()
             return
         }
         flush(trigger: .noteSwitched)
 
         vault.load(filename) { [weak self] result in
             guard let self else { return }
+            if automaticVaultSwitch {
+                guard self.canCompleteAutomaticOpen(originGeneration: originGeneration) else { return }
+            }
             switch result {
             case .loaded(let text, let hash):
-                self.adopt(
-                    filename: filename, text: text, hash: hash, recordingHistory: recordingHistory)
+                if automaticVaultSwitch {
+                    self.adoptAutomaticReopen(
+                        filename: filename,
+                        text: text,
+                        hash: hash,
+                        recordingHistory: recordingHistory,
+                        originGeneration: originGeneration,
+                        session: session
+                    )
+                } else {
+                    self.pendingVaultSwitchOpen = false
+                    self.adopt(
+                        filename: filename, text: text, hash: hash, recordingHistory: recordingHistory)
+                }
 
             case .downloading:
                 // Decision 13: never read an evicted note on the main thread, and never pretend a
                 // download is instant — it is 5–20 s even for a tiny file.
+                let bannerToken = automaticVaultSwitch ? UUID() : nil
                 self.showBanner(.downloading)
+                self.automaticDownloadBannerToken = bannerToken
                 self.vault.download(filename) { [weak self] downloaded in
                     guard let self else { return }
+                    if automaticVaultSwitch {
+                        if let bannerToken {
+                            self.clearAutomaticDownloadBannerIfShowing(matching: bannerToken)
+                        }
+                        guard self.canCompleteAutomaticOpen(originGeneration: originGeneration) else { return }
+                        if case .loaded(let text, let hash) = downloaded {
+                            self.adoptAutomaticReopen(
+                                filename: filename,
+                                text: text,
+                                hash: hash,
+                                recordingHistory: recordingHistory,
+                                originGeneration: originGeneration,
+                                session: session
+                            )
+                        } else {
+                            self.pendingVaultSwitchOpen = false
+                            self.showBanner(.problem("Could not download \(filename) from iCloud."))
+                        }
+                        return
+                    }
+                    self.pendingVaultSwitchOpen = false
                     if case .loaded(let text, let hash) = downloaded {
                         self.adopt(
                             filename: filename, text: text, hash: hash,
@@ -485,9 +670,12 @@ final class PaneController: NSObject {
                 // This terminates: the line above drops the missing note from `notes`, so the next
                 // pass picks a different one, and an empty vault ends at a draft rather than
                 // another lookup.
-                if self.currentFilename == nil, !self.isDraft { self.openLastUsedNote() }
+                if self.currentFilename == nil, (!self.isDraft || self.pendingVaultSwitchOpen) {
+                    self.openLastUsedNote(fromVaultSwitch: automaticVaultSwitch)
+                }
 
             case .failed(let message):
+                self.pendingVaultSwitchOpen = false
                 self.showBanner(.problem("Could not open \(filename): \(message)"))
             }
         }
@@ -518,10 +706,35 @@ final class PaneController: NSObject {
         if recordingHistory { recordVisit(filename) }
         // Opening a real note ends any draft. The draft's own text, if it had any, was written by
         // the `flush(trigger: .noteSwitched)` every caller of `open` runs first.
+        draftGeneration &+= 1
+        deleteCreatedDraftGeneration = nil
         isDraft = false
         currentFilename = filename
-        bufferText = text
-        baselineHash = hash
+
+        let failedDelete = failedPendingDeletes.first { $0.filename == filename }
+        failedPendingDeletes.removeAll { $0.filename == filename }
+        let failedRecovery = failedRecoveries.first { $0.sourceFilename == filename }
+        failedRecoveries.removeAll { $0.sourceFilename == filename }
+        let pendingQueued = queuedWrites.first { $0.filename == filename }
+            ?? (inFlightWrite?.filename == filename ? inFlightWrite : nil)
+        let reconciled: (text: String, baselineHash: String, needsFlush: Bool)
+        if let pendingQueued, pendingQueued.hash != hash {
+            reconciled = (
+                text: pendingQueued.text,
+                baselineHash: pendingQueued.diskHash ?? hash,
+                needsFlush: false
+            )
+        } else {
+            let retainedSnapshot = failedDelete
+                ?? failedRecovery.map {
+                    VaultSync.PendingDelete(filename: filename, text: $0.text, diskHash: $0.expectedHash)
+                }
+            reconciled = VaultSync.reconcileReopenedNote(
+                diskText: text, diskHash: hash, failedPendingDelete: retainedSnapshot
+            )
+        }
+        bufferText = reconciled.text
+        baselineHash = reconciled.baselineHash
         // Arriving at a note settles its name unless this pane just made it. "The note has not been
         // left" is the rule, and a note switch is leaving it (decision 103).
         unsettledName = (filename == pendingCreatedName) ? filename : nil
@@ -533,14 +746,19 @@ final class PaneController: NSObject {
         paneState = pane
 
         let noteState = state.value.note(filename)
-        editor.call("loadNote", [filename, text, noteState.caretOffset, noteState.isPinned])
+        editor.call(
+            "loadNote",
+            [filename, reconciled.text, min(noteState.caretOffset, reconciled.text.utf16.count), noteState.isPinned]
+        )
         hideBanner()
-        if isVisible { editor.focusEditor() }
+        restoreFocusIfVisible()
+        if reconciled.needsFlush { scheduleWrite() }
 
         // Decision 105b, on load as well as on a vault change: a losing version can have been filed
         // days ago, while this note was not open, and nothing would ever have surfaced it. After
         // `hideBanner`, because finding one raises the banner.
         harvestConflicts(of: filename)
+        refreshSwitcherIfOpen()
     }
 
     /// ⌘N, and the switcher's "no results — ⏎ makes one titled with what you typed".
@@ -559,6 +777,9 @@ final class PaneController: NSObject {
 
     /// An empty pane pointing at nothing, ready to be typed into.
     private func beginDraft() {
+        draftGeneration &+= 1
+        deleteCreatedDraftGeneration = nil
+        pendingVaultSwitchOpen = false
         currentFilename = nil
         bufferText = ""
         baselineHash = nil
@@ -572,7 +793,8 @@ final class PaneController: NSObject {
         // the pin decline rather than acting on a file that does not exist.
         editor.call("loadNote", ["", "", 0, false])
         hideBanner()
-        if isVisible { editor.focusEditor() }
+        restoreFocusIfVisible()
+        refreshSwitcherIfOpen()
     }
 
     /// Creates a note that already has its text — a duplicate, or a switcher query.
@@ -581,12 +803,17 @@ final class PaneController: NSObject {
             guard let self else { return }
             switch result {
             case .success(let created):
+                if self.isDraining {
+                    self.state.update { $0.recordOpen(created.filename, at: Date()) }
+                    return
+                }
                 self.currentFilename = nil        // force `open` past its no-op guard
                 // A note made from a switcher query is named from the query, and the user carries on
                 // typing the first line — so its name is as unsettled as a draft's (decision 103).
                 self.pendingCreatedName = created.filename
                 self.open(created.filename)
             case .failure(let error):
+                if self.isDraining { self.writeFailedDuringDrain = true }
                 self.showBanner(.problem("Could not create a note: \(error.localizedDescription)"))
                 self.checkVaultStillThere()
             }
@@ -600,21 +827,54 @@ final class PaneController: NSObject {
     /// counts as empty for the same reason — a stray Return is not a note.
     private func materialiseDraft() {
         let text = bufferText
-        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        guard !isMaterialising else { return }
-        isMaterialising = true
+        let generation = draftGeneration
+        // If this draft's create is already in flight, always record the latest buffer — even if
+        // cleared — so departing via ⌘N never leaves erased text behind or recovers stale bytes (222).
+        if materialisingDrafts[generation] != nil {
+            materialisingDrafts[generation] = text
+            return
+        }
+        guard Self.hasNonWhitespace(text) else { return }
+        materialisingDrafts[generation] = text
 
         vault.create(text: text) { [weak self] result in
             guard let self else { return }
-            self.isMaterialising = false
+            let latestText = self.materialisingDrafts.removeValue(forKey: generation) ?? text
             switch result {
             case .success(let created):
-                // A note may have been opened while the create was in flight, which makes this
-                // draft somebody else's problem — it is already on disk and no longer on screen.
-                guard self.isDraft else { return }
-                self.isDraft = false
-                self.adoptDraft(filename: created.filename, hash: created.hash)
+                if self.isDraft, self.draftGeneration == generation {
+                    self.isDraft = false
+                    self.adoptDraft(filename: created.filename, hash: created.hash)
+                    return
+                }
+                // User already departed this draft (e.g. ⌘N or note switch). If newer text arrived
+                // before departure, flush those tail edits to the newly created file too (222).
+                let latestHash = ContentHash.of(MarkdownDocument.normalizeTrailingNewline(latestText))
+                if latestHash != created.hash {
+                    let writeID = UUID()
+                    self.detachedWrites[writeID] = latestText
+                    self.vault.write(
+                        text: latestText, to: created.filename, expectedHash: created.hash
+                    ) { [weak self] writeResult in
+                        guard let self else { return }
+                        self.detachedWrites.removeValue(forKey: writeID)
+                        if case .failed(let message) = writeResult {
+                            self.retainFailedRecovery(
+                                filename: created.filename, expectedHash: created.hash, text: latestText
+                            )
+                            if self.isDraining { self.writeFailedDuringDrain = true }
+                            self.showBanner(.problem("Could not save: \(message)"))
+                            self.checkVaultStillThere()
+                        }
+                    }
+                }
             case .failure(let error):
+                if self.isDraining { self.writeFailedDuringDrain = true }
+                // If the user switched to another note or ⌘N draft while this create was pending,
+                // keep the latest non-empty text in `failedRecoveries` so nothing is lost (222).
+                if self.draftGeneration != generation {
+                    self.retainFailedRecovery(filename: nil, expectedHash: nil, text: latestText)
+                }
                 self.showBanner(.problem("Could not create a note: \(error.localizedDescription)"))
                 self.checkVaultStillThere()
             }
@@ -667,6 +927,10 @@ final class PaneController: NSObject {
             guard let self else { return }
             switch result {
             case .success(let created):
+                if self.isDraining {
+                    self.state.update { $0.recordOpen(created.filename, at: Date()) }
+                    return
+                }
                 self.currentFilename = nil        // force `open` past its no-op guard
                 // A copy is named after the note it came from, and retitling the copy is most of
                 // why anyone makes one — so its name follows too, until the copy is left
@@ -700,41 +964,118 @@ final class PaneController: NSObject {
     }
 
     private func delete(_ filename: String) {
-        // Write what is on screen before moving the file — decision 10's immediate-flush list had
-        // dismiss, blur and quit on it and not this, which made ⌃X the one action that could lose
-        // typing. Measured: type a sentence, press ⌃X inside the 500 ms debounce, and the copy that
-        // lands in Recently Deleted is the *previous* text — for a note created moments ago, a
-        // zero-length file. Decision 35 made deleting recoverable and this made it recover the wrong
-        // thing, which is worse than not being recoverable at all.
-        //
-        // Ordering is what makes this safe rather than a race: all vault I/O is one serial queue, so
-        // the write enqueued here runs to completion before the move enqueued below starts. The
-        // retry flag is cleared for the same reason — a write that lands *after* the move would put
-        // the note back in the vault, which is the same bug wearing the opposite mask.
+        guard !deletingFilenames.contains(filename) else { return }
+        if pendingManualRename?.filename == filename { pendingManualRename = nil }
+        if activeRenameDialogFilename == filename { activeRenameDialogFilename = nil }
+
         if filename == currentFilename {
-            flush(trigger: .noteSwitched)
-            writeRequestedWhileWriting = false
+            // Flush latest edits before moving the file to Recently Deleted (56).
+            // Capture the exact buffer bytes and known disk hash now so neither ⌘N nor an undo
+            // back to the pre-write baseline during a held write can archive stale text (222).
+            writeTimer?.cancel()
+            writeTimer = nil
+            deletingFilenames.insert(filename)
+            queuedWrites.removeAll { $0.filename == filename }
+            failedPendingDeletes.removeAll { $0.filename == filename }
+            failedRecoveries.removeAll { $0.sourceFilename == filename }
+            if isWriting {
+                pendingDeletes.append(
+                    VaultSync.PendingDelete(filename: filename, text: bufferText, diskHash: baselineHash)
+                )
+                return
+            }
+            if bufferHash != baselineHash {
+                let pending = VaultSync.PendingDelete(
+                    filename: filename, text: bufferText, diskHash: baselineHash
+                )
+                pendingDeletes.append(pending)
+                writeForPendingDelete(pending)
+                return
+            }
+        } else {
+            deletingFilenames.insert(filename)
+            // If this non-current note still has an in-flight or queued write (e.g. typed V2,
+            // pressed ⌘N, then deleted it from ⌘P), route its latest snapshot through the same
+            // save-before-delete gate so Recently Deleted receives V2 instead of V1 (56, 222).
+            let queuedSnapshot: QueuedWrite? = {
+                if let index = queuedWrites.firstIndex(where: { $0.filename == filename }) {
+                    return queuedWrites.remove(at: index)
+                }
+                if let inFlight = inFlightWrite, inFlight.filename == filename {
+                    return inFlight
+                }
+                return nil
+            }()
+            let failedSnapshot: VaultSync.PendingDelete? = {
+                if let index = failedPendingDeletes.firstIndex(where: { $0.filename == filename }) {
+                    return failedPendingDeletes.remove(at: index)
+                }
+                if let index = failedRecoveries.firstIndex(where: { $0.sourceFilename == filename }) {
+                    let recovery = failedRecoveries.remove(at: index)
+                    return VaultSync.PendingDelete(
+                        filename: filename, text: recovery.text, diskHash: recovery.expectedHash
+                    )
+                }
+                return nil
+            }()
+            failedRecoveries.removeAll { $0.sourceFilename == filename }
+
+            if let snapshot = queuedSnapshot {
+                let pending = VaultSync.PendingDelete(
+                    filename: filename, text: snapshot.text, diskHash: snapshot.diskHash
+                )
+                pendingDeletes.append(pending)
+                if !isWriting { writeForPendingDelete(pending) }
+                return
+            }
+            if let pending = failedSnapshot {
+                pendingDeletes.append(pending)
+                if !isWriting { writeForPendingDelete(pending) }
+                return
+            }
         }
 
+        enqueueDelete(filename)
+    }
+
+    private func enqueueDelete(_ filename: String) {
         vault.delete(filename) { [weak self] ok in
-            guard let self, ok else { return }
+            guard let self else { return }
+            self.deletingFilenames.remove(filename)
+            let postEdit = self.postDeleteEdits.removeValue(forKey: filename)
+            guard ok else {
+                // Delete failed: preserve any edits typed while the delete was pending, whether
+                // the note is still open or the user already moved on via ⌘N (222).
+                if filename == self.currentFilename {
+                    if self.bufferHash != self.baselineHash { self.scheduleWrite() }
+                } else if let postEdit {
+                    self.retainFailedRecovery(
+                        filename: filename, expectedHash: postEdit.expectedHash, text: postEdit.text
+                    )
+                }
+                return
+            }
             self.state.update { $0.notes.removeValue(forKey: filename) }
             self.onPinsChanged?()
 
-            // Deleting was silent, which reads as "nothing happened" for the one action where you
-            // most want to know that it did — and where the next thought is "can I get it back?".
-            // So the message names the place rather than just confirming: ⌃X is one keystroke away
-            // from ⌘X, and the answer to hitting it by accident should be on screen, not in the
-            // documentation. Floating, so it costs no height (see `.pane__toast`).
             self.editor.call("showToast", ["Moved to Recently Deleted"])
 
             if filename == self.currentFilename {
                 self.currentFilename = nil
                 self.baselineHash = nil
                 self.bufferText = ""
-                self.openLastUsedNote()
+                // Always bind a real blank draft before reopening so typing during an async load
+                // (or after a rejected drain) is preserved and cancels the automatic open (222).
+                self.draftGeneration &+= 1
+                self.isDraft = true
+                self.editor.call("loadNote", ["", "", 0, false])
+                if self.isDraining {
+                    self.deleteCreatedDraftGeneration = self.draftGeneration
+                } else {
+                    self.openLastUsedNote(fromVaultSwitch: true)
+                }
             }
-            self.refreshSwitcherIfOpen()
+            if !self.isDraining { self.refreshSwitcherIfOpen() }
         }
     }
 
@@ -766,73 +1107,616 @@ final class PaneController: NSObject {
             return
         }
 
-        guard let filename = currentFilename else { return }
-        guard bufferHash != baselineHash else { return }
+        guard let filename = currentFilename, !deletingFilenames.contains(filename) else { return }
 
-        // One write in flight at a time. A second request while the first is coordinating would race
-        // the baseline update and could produce a conflict sibling out of our own two writes.
+        // One write in flight at a time. Check `isWriting` *before* comparing against `baselineHash`:
+        // while a write is in flight, `baselineHash` still holds the pre-write hash, so an undo
+        // back to that baseline (⌘Z) matches `baselineHash` now and diverges as soon as the write
+        // returns; capturing filename + text + hash also preserves V2 if the user departs via ⌘N (222).
         guard !isWriting else {
-            writeRequestedWhileWriting = true
+            let queued = QueuedWrite(
+                filename: filename, text: bufferText, hash: bufferHash, diskHash: baselineHash
+            )
+            if let existing = queuedWrites.firstIndex(where: { $0.filename == filename }) {
+                queuedWrites[existing] = queued
+            } else {
+                queuedWrites.append(queued)
+            }
             return
         }
-        isWriting = true
+        guard bufferHash != baselineHash else { return }
+        startWrite(filename: filename, text: bufferText, expectedHash: baselineHash, trigger: trigger)
+    }
 
-        let text = bufferText
-        vault.write(text: text, to: filename, expectedHash: baselineHash) { [weak self] result in
+    private func startWrite(
+        filename: String,
+        text: String,
+        expectedHash: String?,
+        trigger: WritePolicy.Trigger
+    ) {
+        let normalizedHash = ContentHash.of(MarkdownDocument.normalizeTrailingNewline(text))
+        inFlightWrite = QueuedWrite(
+            filename: filename, text: text, hash: normalizedHash, diskHash: expectedHash
+        )
+        vault.write(text: text, to: filename, expectedHash: expectedHash) { [weak self] result in
             guard let self else { return }
-            self.isWriting = false
+            self.inFlightWrite = nil
             var didWrite = false
+            let outcome: VaultSync.PendingDelete.WriteOutcome
 
             switch result {
             case .written(let hash):
                 if filename == self.currentFilename { self.baselineHash = hash }
+                if let post = self.postDeleteEdits[filename] {
+                    self.postDeleteEdits[filename] = (text: post.text, expectedHash: hash)
+                }
                 didWrite = true
+                outcome = .written(hash: hash)
 
             case .conflicted(let sibling, let hash):
-                // Decision 8. The original keeps the other machine's version; our text is now in the
-                // sibling, so the pane follows its own words there rather than sitting on a file it
-                // is no longer allowed to write. Nothing is lost and nothing goes read-only.
+                if self.pendingManualRename?.filename == filename { self.pendingManualRename = nil }
                 if filename == self.currentFilename {
-                    self.currentFilename = sibling
-                    self.baselineHash = hash
-                    self.state.update { s in
-                        var moved = s.note(filename)
-                        moved.lastOpened = Date()
-                        s.notes[sibling] = moved
-                    }
-                    var pane = self.paneState
-                    pane.noteFilename = sibling
-                    self.paneState = pane
-
-                    // And tell the web layer, which otherwise goes on holding the *original*
-                    // filename — `loadNote` is the only thing that sets it and this path
-                    // deliberately does not reload (the buffer is already correct and reloading
-                    // would move the caret). The two layers then disagree about which file is open,
-                    // and every message that names a file is wrong: ⌃X would delete the original,
-                    // the one now holding the other machine's version, and ⇧⌘P would pin it.
-                    self.editor.call("setNoteFilename", [sibling])
-                    self.showBanner(.conflict)
+                    self.adoptConflictSibling(from: filename, to: sibling, hash: hash)
                 }
+                if self.deletingFilenames.contains(filename) {
+                    self.deletingFilenames.remove(filename)
+                    self.deletingFilenames.insert(sibling)
+                }
+                if let post = self.postDeleteEdits.removeValue(forKey: filename) {
+                    self.postDeleteEdits[sibling] = (text: post.text, expectedHash: hash)
+                }
+                outcome = .conflicted(sibling: sibling, hash: hash)
 
             case .failed(let message):
+                if self.pendingManualRename?.filename == filename { self.pendingManualRename = nil }
+                if self.isDraining { self.writeFailedDuringDrain = true }
+                // Only retain this failed snapshot if neither `queuedWrites` nor `pendingDeletes`
+                // already holds a newer snapshot (including an intentional clear) for this note (222).
+                let hasNewerQueued = self.queuedWrites.contains { $0.filename == filename }
+                let hasPendingDelete = self.pendingDeletes.contains { $0.filename == filename }
+                if filename != self.currentFilename, !hasNewerQueued, !hasPendingDelete {
+                    self.retainFailedRecovery(filename: filename, expectedHash: expectedHash, text: text)
+                }
                 self.showBanner(.problem("Could not save: \(message)"))
                 self.checkVaultStillThere()
+                outcome = .failed
             }
 
-            if self.writeRequestedWhileWriting {
-                self.writeRequestedWhileWriting = false
-                self.flush(trigger: trigger)
-            } else if didWrite {
+            let hadPendingDelete = self.pendingDeletes.contains { $0.filename == filename }
+            self.drainDeferredWorkAfterWriteGate(for: filename, outcome: outcome, trigger: trigger)
+            if !self.isWriting, didWrite, !hadPendingDelete {
                 // Decision 103, and deliberately here rather than in the `.written` case above: the
                 // bytes have to be on disk under the old name before anything moves, **and** no
                 // further write may be pending. A write requested during this one is enqueued for
-                // the *old* filename, and the vault queue is serial — so renaming first would put
+                // the *old* filename, and the write lane is serial — so renaming first would put
                 // that write behind the move, where `VaultIO.write`'s `case .missing: break`
                 // recreates the old name. That is the very duplicate this decision came to fix,
                 // arriving by a different door.
                 self.considerRename()
             }
         }
+    }
+
+    private func adoptConflictSibling(from filename: String, to sibling: String, hash: String) {
+        if activeRenameDialogFilename == filename { activeRenameDialogFilename = nil }
+        // Decision 8. The original keeps the other machine's version; our text is now in the
+        // sibling, so the pane follows its own words there rather than sitting on a file it
+        // is no longer allowed to write. Nothing is lost and nothing goes read-only.
+        currentFilename = sibling
+        baselineHash = hash
+        state.update { s in
+            var moved = s.note(filename)
+            moved.lastOpened = Date()
+            s.notes[sibling] = moved
+        }
+        var pane = paneState
+        pane.noteFilename = sibling
+        paneState = pane
+
+        // Tell the web layer so ⌃X / ⇧⌘P target the sibling instead of the original.
+        editor.call("setNoteFilename", [sibling])
+        showBanner(.conflict)
+    }
+
+    private func writeForPendingDelete(_ pending: VaultSync.PendingDelete) {
+        let filename = pending.filename
+        inFlightWrite = QueuedWrite(
+            filename: filename, text: pending.text, hash: pending.hash, diskHash: pending.diskHash
+        )
+        vault.write(text: pending.text, to: filename, expectedHash: pending.diskHash) { [weak self] result in
+            guard let self else { return }
+            self.inFlightWrite = nil
+
+            let outcome: VaultSync.PendingDelete.WriteOutcome
+            switch result {
+            case .written(let hash):
+                if filename == self.currentFilename { self.baselineHash = hash }
+                if let post = self.postDeleteEdits[filename] {
+                    self.postDeleteEdits[filename] = (text: post.text, expectedHash: hash)
+                }
+                outcome = .written(hash: hash)
+
+            case .conflicted(let sibling, let hash):
+                self.deletingFilenames.remove(filename)
+                self.deletingFilenames.insert(sibling)
+                if let post = self.postDeleteEdits.removeValue(forKey: filename) {
+                    self.postDeleteEdits[sibling] = (text: post.text, expectedHash: hash)
+                }
+                if filename == self.currentFilename {
+                    self.adoptConflictSibling(from: filename, to: sibling, hash: hash)
+                }
+                outcome = .conflicted(sibling: sibling, hash: hash)
+
+            case .failed(let message):
+                if self.isDraining { self.writeFailedDuringDrain = true }
+                self.showBanner(.problem("Could not save: \(message)"))
+                self.checkVaultStillThere()
+                outcome = .failed
+            }
+
+            self.drainDeferredWorkAfterWriteGate(for: filename, outcome: outcome, trigger: .noteSwitched)
+        }
+    }
+
+    private func drainDeferredWorkAfterWriteGate(
+        for finishedFilename: String?,
+        outcome: VaultSync.PendingDelete.WriteOutcome?,
+        trigger: WritePolicy.Trigger
+    ) {
+        if let finishedFilename,
+           let qIndex = queuedWrites.firstIndex(where: { $0.filename == finishedFilename }) {
+            switch outcome {
+            case .written(let hash):
+                queuedWrites[qIndex].diskHash = hash
+                if queuedWrites[qIndex].hash == hash {
+                    queuedWrites.remove(at: qIndex)
+                }
+            case .conflicted(let sibling, let hash):
+                queuedWrites[qIndex].filename = sibling
+                queuedWrites[qIndex].diskHash = hash
+                if queuedWrites[qIndex].hash == hash {
+                    queuedWrites.remove(at: qIndex)
+                }
+            case .failed:
+                let dropped = queuedWrites.remove(at: qIndex)
+                if dropped.filename != currentFilename {
+                    // Replaces any older snapshot for this note; an intentional clear drops it.
+                    retainFailedRecovery(
+                        filename: dropped.filename, expectedHash: dropped.diskHash, text: dropped.text
+                    )
+                }
+            case nil:
+                break
+            }
+        }
+
+        if let finishedFilename,
+           let index = pendingDeletes.firstIndex(where: { $0.filename == finishedFilename }) {
+            let action = pendingDeletes[index].nextAction(afterWrite: outcome)
+            switch action {
+            case .deleteNow(let target):
+                pendingDeletes.remove(at: index)
+                enqueueDelete(target)
+            case .writeBeforeDelete(let target, let text, let expectedHash):
+                let next = VaultSync.PendingDelete(filename: target, text: text, diskHash: expectedHash)
+                pendingDeletes[index] = next
+                writeForPendingDelete(next)
+                return
+            case .abort(let target):
+                let failed = pendingDeletes.remove(at: index)
+                deletingFilenames.remove(target)
+                let postEdit = postDeleteEdits.removeValue(forKey: target)
+                if target == currentFilename {
+                    if bufferHash != baselineHash { scheduleWrite() }
+                } else if let postEdit {
+                    retainFailedPendingDeleteIfDetached(
+                        VaultSync.PendingDelete(
+                            filename: target, text: postEdit.text, diskHash: failed.diskHash
+                        )
+                    )
+                } else {
+                    retainFailedPendingDeleteIfDetached(failed)
+                }
+            }
+        }
+
+        while !isWriting, !pendingDeletes.isEmpty {
+            let action = pendingDeletes[0].nextAction(afterWrite: nil)
+            switch action {
+            case .deleteNow(let target):
+                pendingDeletes.removeFirst()
+                enqueueDelete(target)
+            case .writeBeforeDelete(let target, let text, let expectedHash):
+                let next = VaultSync.PendingDelete(filename: target, text: text, diskHash: expectedHash)
+                pendingDeletes[0] = next
+                writeForPendingDelete(next)
+                return
+            case .abort(let target):
+                let failed = pendingDeletes.removeFirst()
+                deletingFilenames.remove(target)
+                let postEdit = postDeleteEdits.removeValue(forKey: target)
+                if target == currentFilename {
+                    if bufferHash != baselineHash { scheduleWrite() }
+                } else if let postEdit {
+                    retainFailedPendingDeleteIfDetached(
+                        VaultSync.PendingDelete(
+                            filename: target, text: postEdit.text, diskHash: failed.diskHash
+                        )
+                    )
+                } else {
+                    retainFailedPendingDeleteIfDetached(failed)
+                }
+            }
+        }
+
+        while !isWriting, !queuedWrites.isEmpty {
+            let next = queuedWrites.removeFirst()
+            guard !deletingFilenames.contains(next.filename) else { continue }
+            guard next.hash != next.diskHash else { continue }
+            startWrite(
+                filename: next.filename,
+                text: next.text,
+                expectedHash: next.diskHash,
+                trigger: trigger
+            )
+            return
+        }
+
+        if !isWriting, let manual = pendingManualRename {
+            pendingManualRename = nil
+            performManualRename(filename: manual.filename, to: manual.newName, text: manual.text)
+        }
+    }
+
+    private func retainFailedRecovery(filename: String?, expectedHash: String?, text: String) {
+        if let filename {
+            failedRecoveries.removeAll { $0.sourceFilename == filename }
+            // Keep empty/whitespace writes for existing files so clearing a note and departing
+            // still retries on drain instead of leaving stale text on disk (222).
+            failedRecoveries.append(
+                UnsavedRecovery(sourceFilename: filename, expectedHash: expectedHash, text: text, caret: 0)
+            )
+            return
+        }
+        guard Self.hasNonWhitespace(text) else { return }
+        failedRecoveries.append(
+            UnsavedRecovery(sourceFilename: nil, expectedHash: nil, text: text, caret: 0)
+        )
+    }
+
+    private func retainFailedPendingDeleteIfDetached(_ failed: VaultSync.PendingDelete) {
+        // When the note is still open, `bufferText` already holds its latest bytes. When the pane
+        // has moved on (e.g. ⌘N), keep the snapshot so neither a later drain nor missing-vault
+        // recovery loses it (222).
+        guard failed.filename != currentFilename else { return }
+        failedPendingDeletes.removeAll { $0.filename == failed.filename }
+        failedPendingDeletes.append(failed)
+    }
+
+    private var hasUnsavedChanges: Bool {
+        if !pendingDeletes.isEmpty || !failedPendingDeletes.isEmpty || !failedRecoveries.isEmpty
+            || !inFlightRecoveries.isEmpty || !materialisingDrafts.isEmpty
+            || !detachedWrites.isEmpty || !queuedWrites.isEmpty {
+            return true
+        }
+        if isDraft {
+            return Self.hasNonWhitespace(bufferText)
+        }
+        guard let filename = currentFilename, !deletingFilenames.contains(filename) else {
+            return false
+        }
+        return bufferHash != baselineHash
+    }
+
+    struct UnsavedRecovery {
+        let sourceFilename: String?
+        let expectedHash: String?
+        let text: String
+        let caret: Int
+
+        init(sourceFilename: String? = nil, expectedHash: String? = nil, text: String, caret: Int) {
+            self.sourceFilename = sourceFilename
+            self.expectedHash = expectedHash
+            self.text = text
+            self.caret = caret
+        }
+    }
+
+    /// Captures all unsaved snapshots (any failed or detached deferred deletes, failed recovery
+    /// notes, and the current unsaved buffer) before a missing-vault recovery switch (222).
+    func unsavedRecoverySnapshot() -> [UnsavedRecovery] {
+        var snapshots: [UnsavedRecovery] = []
+        for item in failedRecoveries
+            where !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            // Strip any old-vault filename/hash so cross-vault recovery always uses exclusive create (222).
+            snapshots.append(UnsavedRecovery(text: item.text, caret: item.caret))
+        }
+        for item in inFlightRecoveries.values
+            where !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            snapshots.append(UnsavedRecovery(text: item.text, caret: item.caret))
+        }
+        for item in failedPendingDeletes
+            where !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            snapshots.append(UnsavedRecovery(text: item.text, caret: 0))
+        }
+        var coveredPostDeleteFilenames: Set<String> = []
+        for item in pendingDeletes where item.filename != currentFilename {
+            let latestText = postDeleteEdits[item.filename]?.text ?? item.text
+            coveredPostDeleteFilenames.insert(item.filename)
+            if !latestText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                snapshots.append(UnsavedRecovery(text: latestText, caret: 0))
+            }
+        }
+        for (filename, post) in postDeleteEdits
+            where filename != currentFilename && !coveredPostDeleteFilenames.contains(filename)
+            && !post.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            snapshots.append(UnsavedRecovery(text: post.text, caret: 0))
+        }
+        for (generation, text) in materialisingDrafts where generation != draftGeneration
+            && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            snapshots.append(UnsavedRecovery(text: text, caret: 0))
+        }
+        for text in detachedWrites.values
+            where !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            snapshots.append(UnsavedRecovery(text: text, caret: 0))
+        }
+        if let inFlight = inFlightWrite,
+           inFlight.filename != currentFilename,
+           !queuedWrites.contains(where: { $0.filename == inFlight.filename }),
+           !pendingDeletes.contains(where: { $0.filename == inFlight.filename }),
+           !inFlight.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            snapshots.append(UnsavedRecovery(text: inFlight.text, caret: 0))
+        }
+        for item in queuedWrites where item.filename != currentFilename
+            && !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            snapshots.append(UnsavedRecovery(text: item.text, caret: 0))
+        }
+        let currentBufferUnsaved: Bool = {
+            if isDraft { return true }
+            guard let filename = currentFilename else { return false }
+            if pendingDeletes.contains(where: { $0.filename == filename })
+                || postDeleteEdits[filename] != nil {
+                return true
+            }
+            return !deletingFilenames.contains(filename) && bufferHash != baselineHash
+        }()
+        if currentBufferUnsaved,
+           !bufferText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            snapshots.append(UnsavedRecovery(text: bufferText, caret: lastReportedCaret))
+        }
+        return snapshots
+    }
+
+    /// Restores unsaved snapshots captured before a missing-vault recovery switch into the chosen
+    /// folder as unique new notes without overwriting any existing file there (222).
+    func restoreUnsavedRecovery(_ recoveries: [UnsavedRecovery]) {
+        guard let primary = recoveries.last else { return }
+        for extra in recoveries.dropLast() {
+            let detached = UnsavedRecovery(text: extra.text, caret: extra.caret)
+            let recoveryID = UUID()
+            inFlightRecoveries[recoveryID] = detached
+            vault.create(text: detached.text) { [weak self] result in
+                guard let self else { return }
+                self.inFlightRecoveries.removeValue(forKey: recoveryID)
+                if case .failure(let error) = result {
+                    self.failedRecoveries.append(detached)
+                    if self.isDraining { self.writeFailedDuringDrain = true }
+                    self.showBanner(.problem("Could not recover a note: \(error.localizedDescription)"))
+                }
+            }
+        }
+        draftGeneration &+= 1
+        deleteCreatedDraftGeneration = nil
+        pendingVaultSwitchOpen = false
+        isDraft = true
+        currentFilename = nil
+        baselineHash = nil
+        bufferText = primary.text
+        lastReportedCaret = min(max(0, primary.caret), primary.text.utf16.count)
+        editor.call("loadNote", ["", primary.text, lastReportedCaret, false])
+        restoreFocusIfVisible()
+        flush(trigger: .noteSwitched)
+        refreshSwitcherIfOpen()
+    }
+
+    /// Stops routing new keystrokes into WebContent and waits for any already-posted `.edited`
+    /// messages to reach Swift before a vault switch drains the old session (222).
+    func prepareForVaultSwitch(completion: @escaping @MainActor (Bool) -> Void) {
+        inputPauseCount += 1
+        if panel.firstResponder != nil {
+            panel.makeFirstResponder(nil)
+        }
+        editor.flushPendingMessages { [weak self] acknowledged in
+            if let self {
+                self.inputPauseCount = max(0, self.inputPauseCount - 1)
+            }
+            completion(acknowledged)
+        }
+    }
+
+    /// Restores keyboard focus when the pane is on screen, keeping focus on an open overlay
+    /// (⌘P, Recently Deleted, or ⌘K) instead of moving it into the editor underneath (222).
+    func restoreFocusIfVisible() {
+        guard isVisible, inputPauseCount == 0 else { return }
+        if switcherIsOpen || actionsIsOpen {
+            panel.makeFirstResponder(editor.webView)
+        } else {
+            editor.focusEditor()
+        }
+    }
+
+    /// Flushes any pending edit or draft and waits for `VaultService`'s write lane to land it on
+    /// disk, never waiting behind searches or index scans (62, 140, 222).
+    ///
+    /// Loops under one shared deadline if a write, rename, deferred delete, or draft creation was
+    /// already in flight and newer typing queued behind it. Reports `.timedOut` if the write lane
+    /// misses the deadline or `.failed` if unsaved edits remain after the write lane clears.
+    @discardableResult
+    func flushAndDrain(
+        trigger: WritePolicy.Trigger, timeout: TimeInterval = 2
+    ) -> VaultLifecycle.DrainOutcome {
+        isDraining = true
+        writeFailedDuringDrain = false
+        deleteCreatedDraftGeneration = nil
+        defer { isDraining = false }
+
+        let deadline = Date().addingTimeInterval(timeout)
+        // Decision 103: quitting, switching, or moving the vault freezes the note's name so
+        // `considerRename` does not start an extra rename off the back of this flush.
+        unsettledName = nil
+
+        // Retry any previously failed detached deferred deletes or recovery notes once on drain.
+        // Never retry a stale failed delete for the currently open note; `flush` owns its buffer.
+        if let current = currentFilename {
+            failedPendingDeletes.removeAll { $0.filename == current }
+            failedRecoveries.removeAll { $0.sourceFilename == current }
+        }
+        if !failedPendingDeletes.isEmpty {
+            let retries = failedPendingDeletes
+            failedPendingDeletes.removeAll()
+            for item in retries {
+                deletingFilenames.insert(item.filename)
+                pendingDeletes.append(item)
+            }
+            if !isWriting {
+                drainDeferredWorkAfterWriteGate(for: nil, outcome: nil, trigger: trigger)
+            }
+        }
+        if !failedRecoveries.isEmpty {
+            let retries = failedRecoveries
+            failedRecoveries.removeAll()
+            for extra in retries {
+                if let source = extra.sourceFilename {
+                    // Route existing-note retries through the unified write gate so a concurrent
+                    // non-current delete from ⌘P waits for the retry and follows any conflict sibling (222).
+                    let hash = ContentHash.of(MarkdownDocument.normalizeTrailingNewline(extra.text))
+                    let queued = QueuedWrite(
+                        filename: source, text: extra.text, hash: hash, diskHash: extra.expectedHash
+                    )
+                    if let existing = queuedWrites.firstIndex(where: { $0.filename == source }) {
+                        queuedWrites[existing] = queued
+                    } else {
+                        queuedWrites.append(queued)
+                    }
+                } else {
+                    let recoveryID = UUID()
+                    inFlightRecoveries[recoveryID] = extra
+                    vault.create(text: extra.text) { [weak self] result in
+                        guard let self else { return }
+                        self.inFlightRecoveries.removeValue(forKey: recoveryID)
+                        if case .failure = result {
+                            self.failedRecoveries.append(extra)
+                            self.writeFailedDuringDrain = true
+                        }
+                    }
+                }
+            }
+            if !isWriting, !queuedWrites.isEmpty {
+                drainDeferredWorkAfterWriteGate(for: nil, outcome: nil, trigger: trigger)
+            }
+        }
+
+        flush(trigger: trigger)
+        var outcome: VaultLifecycle.DrainOutcome = .drained
+        while true {
+            let hadPendingDelete = !pendingDeletes.isEmpty
+            let remaining = max(0, deadline.timeIntervalSinceNow)
+            guard vault.drain(timeout: remaining) else {
+                outcome = .timedOut
+                break
+            }
+
+            // `adoptDraft` re-arms `unsettledName` when a draft materialises during drain; keep it
+            // cleared so no follow-up write can trigger an extra rename.
+            unsettledName = nil
+
+            // `drain` delivered any completed write/create/rename/delete replies on the main actor.
+            // If a draft just materialised while typing continued, flush those tail edits too.
+            if !isWriting, materialisingDrafts.isEmpty, writeTimer != nil {
+                flush(trigger: trigger)
+            }
+            // If a deferred delete just enqueued onto `writeQueue`, take one more drain pass so
+            // the move into Recently Deleted completes before quit or vault move returns.
+            let deleteJustEnqueued = hadPendingDelete && pendingDeletes.isEmpty && !deletingFilenames.isEmpty
+            if isWriting || !materialisingDrafts.isEmpty || !detachedWrites.isEmpty
+                || !inFlightRecoveries.isEmpty || !queuedWrites.isEmpty || !pendingDeletes.isEmpty
+                || pendingManualRename != nil || deleteJustEnqueued {
+                if deadline.timeIntervalSinceNow <= 0 {
+                    outcome = .timedOut
+                    break
+                }
+                continue
+            }
+            outcome = (hasUnsavedChanges || writeFailedDuringDrain) ? .failed : .drained
+            break
+        }
+
+        // If the current note finished deleting during a non-quit drain that was then rejected,
+        // reopen a note only for that delete-created draft (never overwriting a deliberate ⌘N) (222).
+        let deletedDraftGen = deleteCreatedDraftGeneration
+        deleteCreatedDraftGeneration = nil
+        if outcome != .drained, trigger != .quitting,
+           let deletedDraftGen, draftGeneration == deletedDraftGen,
+           currentFilename == nil, isDraft, bufferText.isEmpty {
+            openLastUsedNote(fromVaultSwitch: true)
+        }
+        return outcome
+    }
+
+    /// Clears the pane's and web layer's binding to the previous vault after a vault switch (222).
+    ///
+    /// Leaves the blank editor as a real draft (`isDraft = true`) so typing before the new vault's
+    /// first note loads is preserved rather than dropped (62, 69), and clears any open ⌘P list so
+    /// stale rows from the previous vault cannot be acted on against the new folder.
+    func resetForVaultSwitch() {
+        draftGeneration &+= 1
+        deleteCreatedDraftGeneration = nil
+        writeTimer?.cancel()
+        writeTimer = nil
+        currentFilename = nil
+        bufferText = ""
+        baselineHash = nil
+        inFlightWrite = nil
+        isHoldingWriteGate = false
+        queuedWrites.removeAll()
+        pendingManualRename = nil
+        activeRenameDialogFilename = nil
+        isDraft = true
+        materialisingDrafts.removeAll()
+        detachedWrites.removeAll()
+        deletingFilenames.removeAll()
+        pendingDeletes.removeAll()
+        failedPendingDeletes.removeAll()
+        failedRecoveries.removeAll()
+        inFlightRecoveries.removeAll()
+        postDeleteEdits.removeAll()
+        pendingVaultSwitchOpen = false
+        automaticDownloadBannerToken = nil
+        switcherSessionID = nil
+        deletedListSessionID = nil
+        editorSessionID = nil
+        isDownloadingCurrent = false
+        unsettledName = nil
+        pendingCreatedName = nil
+        pendingNews = nil
+        lastReportedCaret = 0
+        history.removeAll()
+        historyIndex = -1
+        let session = vault.currentSession
+        editor.call("loadNote", ["", "", 0, false]) { [weak self] in
+            guard let self, self.vault.isCurrent(session) else { return }
+            self.editorSessionID = session.id
+            self.restoreFocusIfVisible()
+        }
+        if switcherIsOpen {
+            if switcherShowsDeleted {
+                editor.callJSON("showDeleted", ["[]"])
+                sendDeletedRows()
+            } else {
+                editor.callJSON("showNotes", ["[]", "0", "\"\""])
+            }
+        }
+        hideBanner()
     }
 
     // MARK: - The filename follows the title (decision 103)
@@ -852,11 +1736,12 @@ final class PaneController: NSObject {
             ) { [weak self] result in
                 defer { done() }
                 guard let self, case .renamed(let newName) = result else { return }
+                self.repointPendingDelete(from: filename, to: newName)
                 // The pane may have moved on while the move was on the queue.
                 guard self.currentFilename == filename else { return }
                 self.repoint(from: filename, to: newName)
-                // Still unsettled: the title can go on changing, and so can the name.
-                self.unsettledName = newName
+                // Carry `unsettledName` forward only if dismiss/quit/move has not already frozen it.
+                if self.unsettledName == filename { self.unsettledName = newName }
             }
         }
     }
@@ -869,14 +1754,44 @@ final class PaneController: NSObject {
     /// queue, and `VaultIO.write` recreates a note it finds missing. Anything deferred this way is
     /// flushed once the name has settled, so nothing is dropped — only delayed by one hop.
     private func holdingTheWriteGate(_ body: (@escaping @MainActor () -> Void) -> Void) {
-        isWriting = true
+        isHoldingWriteGate = true
         body { [weak self] in
             guard let self else { return }
-            self.isWriting = false
-            if self.writeRequestedWhileWriting {
-                self.writeRequestedWhileWriting = false
-                self.flush(trigger: .typingStopped)
-            }
+            self.isHoldingWriteGate = false
+            self.drainDeferredWorkAfterWriteGate(for: nil, outcome: nil, trigger: .typingStopped)
+        }
+    }
+
+    private func repointPendingDelete(from old: String, to new: String) {
+        var moved = false
+        for index in pendingDeletes.indices where pendingDeletes[index].filename == old {
+            pendingDeletes[index].filename = new
+            moved = true
+        }
+        for index in queuedWrites.indices where queuedWrites[index].filename == old {
+            queuedWrites[index].filename = new
+        }
+        if pendingManualRename?.filename == old {
+            pendingManualRename?.filename = new
+        }
+        if activeRenameDialogFilename == old {
+            activeRenameDialogFilename = new
+        }
+        for index in failedPendingDeletes.indices where failedPendingDeletes[index].filename == old {
+            failedPendingDeletes[index].filename = new
+        }
+        for index in failedRecoveries.indices where failedRecoveries[index].sourceFilename == old {
+            let item = failedRecoveries[index]
+            failedRecoveries[index] = UnsavedRecovery(
+                sourceFilename: new, expectedHash: item.expectedHash, text: item.text, caret: item.caret
+            )
+        }
+        if let post = postDeleteEdits.removeValue(forKey: old) {
+            postDeleteEdits[new] = post
+        }
+        if moved {
+            deletingFilenames.remove(old)
+            deletingFilenames.insert(new)
         }
     }
 
@@ -905,6 +1820,7 @@ final class PaneController: NSObject {
         // Back and Forward hold filenames, so an un-rewritten entry is a ⌘[ onto a file that no
         // longer exists — which `open` would then treat as a missing note and drop from state.
         for index in history.indices where history[index] == old { history[index] = new }
+        repointPendingDelete(from: old, to: new)
 
         // The web layer is told for the same reason the conflict path tells it: `loadNote` is the
         // only other thing that sets this, and this path must not reload (it would move the caret).
@@ -918,11 +1834,12 @@ final class PaneController: NSObject {
     /// Only the slug is editable. The timestamp is the creation time and decision 2's real content,
     /// so it is shown and not offered; a rename that could rewrite it would be a different feature.
     private func renameFileByHand() {
-        guard let filename = currentFilename else { return }
+        guard let initialFilename = currentFilename else { return }
+        let session = vault.currentSession
 
-        let stem = (filename as NSString).deletingPathExtension
+        let stem = (initialFilename as NSString).deletingPathExtension
         let chars = Array(stem)
-        let hasTimestamp = NoteFilename.creationDate(from: filename) != nil
+        let hasTimestamp = NoteFilename.creationDate(from: initialFilename) != nil
         let prefix = hasTimestamp ? String(chars.prefix(NoteFilename.timestampWidth + 1)) : ""
         let editable = String(stem.dropFirst(prefix.count))
 
@@ -936,7 +1853,7 @@ final class PaneController: NSObject {
         // The frozen half, shown so it is clear what is not on offer.
         alert.informativeText = hasTimestamp
             ? "\(prefix)…\u{2009}.\(NoteFilename.fileExtension)"
-            : filename
+            : initialFilename
         alert.addButton(withTitle: "Rename")
         alert.addButton(withTitle: "Cancel")
 
@@ -945,7 +1862,17 @@ final class PaneController: NSObject {
         alert.accessoryView = field
         alert.window.initialFirstResponder = field
 
+        activeRenameDialogFilename = initialFilename
+        defer { activeRenameDialogFilename = nil }
         guard PanePanel.steppingAside({ alert.runModal() }) == .alertFirstButtonReturn else { return }
+
+        // Resolve the note after `runModal()`: an automatic or external rename updates
+        // `activeRenameDialogFilename`, while a vault switch, delete, or conflict cancels it (222).
+        guard vault.isCurrent(session),
+              let filename = activeRenameDialogFilename,
+              currentFilename == filename,
+              !deletingFilenames.contains(filename)
+        else { return }
 
         let typed = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         // An empty field is a slip, not a request for a note called `untitled` — and unlike the
@@ -953,24 +1880,39 @@ final class PaneController: NSObject {
         guard !typed.isEmpty else { return }
         // Through `slug` rather than taken literally: what the user types is a title, and the same
         // rules that make a filename out of a first line make one out of this.
+        let resolvedStem = (filename as NSString).deletingPathExtension
+        let resolvedHasTimestamp = NoteFilename.creationDate(from: filename) != nil
+        let resolvedPrefix = resolvedHasTimestamp
+            ? String(Array(resolvedStem).prefix(NoteFilename.timestampWidth + 1))
+            : ""
         let slug = NoteFilename.slug(from: typed)
         let newName = NoteFilename.unique(
-            stem: prefix + slug,
+            stem: resolvedPrefix + slug,
             existing: [] // uniquing against the vault happens in `VaultService.rename`, which refuses
                          // an existing destination — asking twice would race the answer anyway.
         )
         guard newName != filename else { return }
 
-        // Decision 56: flush before the file moves. The same rule ⌃X and every vault re-point follow,
-        // and the one this path can actually break — there may be up to 500 ms of typing outstanding.
+        // Decision 56: flush before the file moves. If a write is already in flight (possibly with
+        // newer typing queued behind it), defer the rename until pending writes finish so a queued
+        // edit never lands against the old filename after the rename (103, 222).
         flush(trigger: .noteSwitched)
         let text = bufferText
+        if isWriting {
+            pendingManualRename = (filename: filename, newName: newName, text: text)
+            return
+        }
+        performManualRename(filename: filename, to: newName, text: text)
+    }
+
+    private func performManualRename(filename: String, to newName: String, text: String) {
         holdingTheWriteGate { done in
             vault.rename(filename, to: newName, text: text) { [weak self] result in
                 defer { done() }
                 guard let self else { return }
                 switch result {
                 case .renamed(let moved):
+                    self.repointPendingDelete(from: filename, to: moved)
                     guard self.currentFilename == filename else { return }
                     self.repoint(from: filename, to: moved)
                     // The user has chosen a name. Nothing may move it again.
@@ -1147,15 +2089,21 @@ final class PaneController: NSObject {
             return
         }
 
-        vault.findRenamed(of: filename, among: burst, matching: hash) { [weak self] moved in
-            guard let self, self.currentFilename == filename else { return }
-            guard let moved else {
+        vault.findRenamed(of: filename, among: burst, matching: hash) { [weak self] result in
+            guard let self,
+                  self.currentFilename == filename,
+                  self.baselineHash == hash
+            else { return }
+            switch result {
+            case .renamed(let moved):
+                self.repoint(from: filename, to: moved)
+                // The user has chosen a name (decision 103's freeze list).
+                self.unsettledName = nil
+            case .missing:
                 otherwise()
-                return
+            case .originalPresent:
+                break
             }
-            self.repoint(from: filename, to: moved)
-            // The user has chosen a name (decision 103's freeze list).
-            self.unsettledName = nil
         }
     }
 
@@ -1163,12 +2111,15 @@ final class PaneController: NSObject {
     /// The three call sites that only want the side effect: a failed read or write is often the
     /// vault having moved, and decision 13 says ask rather than recreate.
     private func checkVaultStillThere() {
+        // Never pop a modal vault chooser synchronously inside `flushAndDrain` (during quit or
+        // Move Notes), which would block teardown or re-enter mid-move (222).
+        guard !isDraining else { return }
         if vaultIsMissing() { onVaultMissing?() }
     }
 
     private func vaultIsMissing() -> Bool {
         var isDirectory: ObjCBool = false
-        let vaultURL = settings.value.vaultURL
+        let vaultURL = vault.currentSession.url
         let exists = FileManager.default.fileExists(atPath: vaultURL.path, isDirectory: &isDirectory)
         return !exists || !isDirectory.boolValue
     }
@@ -1197,7 +2148,8 @@ final class PaneController: NSObject {
         // fix wearing its original face.
         writeTimer?.cancel()
         writeTimer = nil
-        writeRequestedWhileWriting = false
+        queuedWrites.removeAll { $0.filename == filename }
+        if activeRenameDialogFilename == filename { activeRenameDialogFilename = nil }
 
         let unsavedEdits = baselineHash != nil && bufferHash != baselineHash
         let text = bufferText
@@ -1231,21 +2183,35 @@ final class PaneController: NSObject {
     // MARK: - Switcher
 
     private func refreshSwitcherIfOpen() {
-        guard switcherIsOpen else { return }
+        guard switcherIsOpen, !switcherShowsDeleted else { return }
         sendRows(query: lastQuery)
+    }
+
+    private func sendDeletedRows() {
+        let session = vault.currentSession
+        vault.deletedRows { [weak self] rows in
+            guard let self, self.vault.isCurrent(session) else { return }
+            self.editor.callJSON("showDeleted", [EditorWebView.encode(rows)]) { [weak self] in
+                guard let self, self.vault.isCurrent(session) else { return }
+                self.deletedListSessionID = session.id
+            }
+        }
     }
 
     private var lastQuery = ""
 
     private func sendRows(query: String) {
         lastQuery = query
+        let session = vault.currentSession
         vault.rows(
             query: query,
             state: state.value,
             current: currentFilename,
             order: settings.value.noteOrder
         ) { [weak self] snapshot in
-            guard let self else { return }
+            guard let self, self.vault.isCurrent(session) else { return }
+            // Arm `switcherSessionID` only after WebContent has finished rendering these rows so
+            // any `postMessage` already in transit from the previous vault is still dropped (222).
             self.editor.callJSON(
                 "showNotes",
                 [
@@ -1253,7 +2219,10 @@ final class PaneController: NSObject {
                     String(snapshot.total),
                     EditorWebView.encode(snapshot.query),
                 ]
-            )
+            ) { [weak self] in
+                guard let self, self.vault.isCurrent(session) else { return }
+                self.switcherSessionID = session.id
+            }
         }
     }
 
@@ -1310,13 +2279,20 @@ final class PaneController: NSObject {
 
     // MARK: - Banner
 
+    /// Shows a concise problem banner (decision 76) from an app-level vault-switch guard (222).
+    func showProblemBanner(_ message: String) {
+        showBanner(.problem(message))
+    }
+
     private func showBanner(_ banner: Banner) {
+        automaticDownloadBannerToken = nil
         editor.call("showBanner", [banner.kind, banner.text])
     }
 
     /// A banner belongs to the note it was raised for, so loading a note clears it — with no
     /// exception, since news about a note that has left the pane is a toast (decision 176).
     private func hideBanner() {
+        automaticDownloadBannerToken = nil
         editor.call("hideBanner")
     }
 
@@ -1510,6 +2486,21 @@ extension PaneController: EditorWebViewDelegate {
             if currentFilename == nil, !isDraft { openLastUsedNote() }
 
         case .edited(let text, let caret):
+            guard editorSessionID == vault.currentSession.id else { return }
+            if let filename = currentFilename, deletingFilenames.contains(filename) {
+                // Keep Swift's buffer and a per-filename snapshot aligned with the editor without
+                // scheduling a write behind the in-flight delete; if the delete or pre-delete save
+                // fails (even after ⌘N), the abort/failure handler saves these bytes (222).
+                bufferText = text
+                lastReportedCaret = caret
+                postDeleteEdits[filename] = (text: text, expectedHash: baselineHash)
+                return
+            }
+            if (pendingVaultSwitchOpen || automaticDownloadBannerToken != nil),
+               Self.hasNonWhitespace(text) {
+                pendingVaultSwitchOpen = false
+                clearAutomaticDownloadBannerIfShowing()
+            }
             bufferText = text
             lastReportedCaret = caret
             if let filename = currentFilename {
@@ -1519,23 +2510,42 @@ extension PaneController: EditorWebViewDelegate {
             scheduleWrite()
 
         case .caret(let caret, let scrollLine):
+            guard editorSessionID == vault.currentSession.id else { return }
             lastReportedCaret = caret
             guard let filename = currentFilename else { return }
             state.update { $0.recordCaret(filename, offset: caret, scrollLine: scrollLine) }
 
         case .requestNotes(let query):
+            switcherShowsDeleted = false
             sendRows(query: query)
 
         case .openNote(let filename):
+            guard switcherSessionID == vault.currentSession.id else { return }
             open(filename)
 
         case .createNote(let title):
+            if title.isEmpty {
+                guard editorSessionID == vault.currentSession.id else { return }
+            } else {
+                guard switcherSessionID == vault.currentSession.id else { return }
+            }
             createNote(title: title)
 
         case .togglePin(let filename):
+            if switcherIsOpen {
+                guard switcherSessionID == vault.currentSession.id else { return }
+            } else {
+                guard editorSessionID == vault.currentSession.id else { return }
+                if let filename, filename != currentFilename { return }
+            }
             togglePin(filename)
 
         case .deleteNote(let filename):
+            if switcherIsOpen {
+                guard switcherSessionID == vault.currentSession.id else { return }
+            } else {
+                guard editorSessionID == vault.currentSession.id, filename == currentFilename else { return }
+            }
             delete(filename)
 
         case .close:
@@ -1552,6 +2562,7 @@ extension PaneController: EditorWebViewDelegate {
 
         case .switcherOpen(let open, let height):
             switcherIsOpen = open
+            if !open { switcherShowsDeleted = false }
             // Zero on open, because the rows are a round trip away and there is nothing to measure
             // yet; the first render sends the real one. Holding the previous value until then keeps
             // a re-opened switcher from collapsing the pane for a frame.
@@ -1571,12 +2582,13 @@ extension PaneController: EditorWebViewDelegate {
             applyContentHeight(heightWanted)
 
         case .renameFile:
+            guard editorSessionID == vault.currentSession.id else { return }
             renameFileByHand()
 
         case .revealInFinder:
-            guard let filename = currentFilename else { return }
+            guard editorSessionID == vault.currentSession.id, let filename = currentFilename else { return }
             NSWorkspace.shared.activateFileViewerSelecting(
-                [settings.value.vaultURL.appendingPathComponent(filename)]
+                [vault.currentSession.url.appendingPathComponent(filename)]
             )
 
         case .openLink(let target):
@@ -1624,14 +2636,15 @@ extension PaneController: EditorWebViewDelegate {
             settings.update { $0.footerCount = next }
 
         case .duplicateNote(let text):
+            guard editorSessionID == vault.currentSession.id else { return }
             duplicate(text: text)
 
         case .requestDeleted:
-            vault.deletedRows { [weak self] rows in
-                self?.editor.callJSON("showDeleted", [EditorWebView.encode(rows)])
-            }
+            switcherShowsDeleted = true
+            sendDeletedRows()
 
         case .restoreDeleted(let storedName):
+            guard deletedListSessionID == vault.currentSession.id else { return }
             vault.restoreDeleted(storedName) { [weak self] restored in
                 guard let self, let restored else { return }
                 // Opening it is the point. A restore that puts the note back but leaves you looking
@@ -1655,14 +2668,14 @@ extension PaneController: EditorWebViewDelegate {
             }
 
         case .forgetDeleted(let storedName):
+            guard deletedListSessionID == vault.currentSession.id else { return }
+            let session = vault.currentSession
             vault.forgetDeleted(storedName) { [weak self] ok in
-                guard let self, ok else { return }
+                guard let self, ok, self.vault.isCurrent(session) else { return }
                 // The list stays open — purging is a tidying pass, and closing the panel after each
                 // one would make clearing several a chore. Re-fetch rather than removing the row in
                 // the web layer, so what is on screen is the folder rather than our idea of it.
-                self.vault.deletedRows { [weak self] rows in
-                    self?.editor.callJSON("showDeleted", [EditorWebView.encode(rows)])
-                }
+                self.sendDeletedRows()
             }
 
         case .dragRegions(let titleBar, let exclusions, let close):
@@ -1683,7 +2696,27 @@ extension PaneController: EditorWebViewDelegate {
     /// window, which is why the DOM version had to open upward over the note. And it has to go away
     /// on its own: an outside click, Escape, the app deactivating, the pane being dismissed. AppKit
     /// owns all of that; hand-rolling it in the page means remembering every one of those cases.
+    private final class HeadingMenuOrigin {
+        let sessionID: UUID
+        let draftGeneration: Int
+        let filename: String?
+
+        init(sessionID: UUID, draftGeneration: Int, filename: String?) {
+            self.sessionID = sessionID
+            self.draftGeneration = draftGeneration
+            self.filename = filename
+        }
+    }
+
     private func showHeadingMenu(below button: CGRect, current: Int?) {
+        guard inputPauseCount == 0, !switcherIsOpen, !actionsIsOpen,
+              editorSessionID == vault.currentSession.id
+        else { return }
+        let origin = HeadingMenuOrigin(
+            sessionID: vault.currentSession.id,
+            draftGeneration: draftGeneration,
+            filename: currentFilename
+        )
         let menu = NSMenu()
         menu.autoenablesItems = false
 
@@ -1696,6 +2729,7 @@ extension PaneController: EditorWebViewDelegate {
             item.keyEquivalentModifierMask = [.option, .command]
             item.target = self
             item.tag = level
+            item.representedObject = origin
             // A tick on the level the caret is already in, so the menu reports state as well as
             // offering actions.
             item.state = current == level ? .on : .off
@@ -1711,8 +2745,15 @@ extension PaneController: EditorWebViewDelegate {
     }
 
     @objc private func chooseHeading(_ sender: NSMenuItem) {
+        guard inputPauseCount == 0, !switcherIsOpen, !actionsIsOpen,
+              let origin = sender.representedObject as? HeadingMenuOrigin,
+              origin.sessionID == vault.currentSession.id,
+              editorSessionID == origin.sessionID,
+              draftGeneration == origin.draftGeneration,
+              currentFilename == origin.filename
+        else { return }
         editor.call("setHeadingLevel", [sender.tag])
-        editor.focusEditor()
+        restoreFocusIfVisible()
     }
 }
 

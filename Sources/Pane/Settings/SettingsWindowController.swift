@@ -26,10 +26,11 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
     init(
         settings: SettingsStore,
-        onWillMoveNotes: @escaping () -> Void,
+        activeVaultURL: @escaping () -> URL,
+        onWillMoveNotes: @escaping () -> VaultLifecycle.DrainOutcome,
         onUpdateStatus: @escaping (ReleaseCheck.Status) -> Void,
         onInstallUpdate: @escaping (String) -> Void,
-        onVaultChanged: @escaping (URL) -> Void
+        onVaultChanged: @escaping (URL) -> Bool
     ) {
         self.settings = settings
         general = GeneralSettingsViewController(settings: settings)
@@ -37,6 +38,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         appearance = AppearanceSettingsViewController(settings: settings)
         shortcuts = ShortcutsSettingsViewController(settings: settings)
         about = AboutSettingsViewController()
+        storage.activeVaultURL = activeVaultURL
         storage.onWillMoveNotes = onWillMoveNotes
         storage.onVaultChanged = onVaultChanged
         about.onStatus = onUpdateStatus

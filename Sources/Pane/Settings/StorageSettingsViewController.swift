@@ -18,11 +18,18 @@ final class StorageSettingsViewController: NSViewController {
     private let settings: SettingsStore
 
     /// Called when the vault location changed, so the app can re-point the watcher and the index.
-    var onVaultChanged: ((URL) -> Void)?
+    /// Returns `false` if the switch was rejected (e.g. a save failed to drain).
+    var onVaultChanged: ((URL) -> Bool)?
 
-    /// Called immediately before *Move Notes* touches a file, so the buffer can be written while it
-    /// still knows where it lives. See `adopt`.
-    var onWillMoveNotes: (() -> Void)?
+    /// Called immediately before *Move Notes* touches a file, so pending writes finish in the old
+    /// folder first. Any outcome other than `.drained` stops the move (140, 222).
+    var onWillMoveNotes: (() -> VaultLifecycle.DrainOutcome)?
+
+    /// Reads the active `VaultSession.url` rather than `settings.value.vaultURL`, so a rejected
+    /// hand-edit in `settings.json` can never redirect *Move Notes* from the wrong source (222).
+    var activeVaultURL: (() -> URL)?
+
+    private var currentVaultURL: URL { activeVaultURL?() ?? settings.value.vaultURL }
 
     private var pathField: NSTextField!
     private var offRadio: NSButton!
@@ -116,8 +123,9 @@ final class StorageSettingsViewController: NSViewController {
     }
 
     private func refresh(_ current: Settings) {
-        pathField?.stringValue = current.vaultPath
-        let iCloud = Self.isInICloudDrive(current.vaultURL)
+        let url = currentVaultURL
+        pathField?.stringValue = Self.tildified(url)
+        let iCloud = Self.isInICloudDrive(url)
         offRadio?.state = iCloud ? .off : .on
         iCloudRadio?.state = iCloud ? .on : .off
         syncNote?.stringValue = iCloud
@@ -141,7 +149,7 @@ final class StorageSettingsViewController: NSViewController {
         panel.allowsMultipleSelection = false
         panel.prompt = "Use This Folder"
         panel.message = "Choose the folder your notes live in."
-        panel.directoryURL = settings.value.vaultURL
+        panel.directoryURL = currentVaultURL
 
         guard PanePanel.steppingAside({ panel.runModal() }) == .OK, let chosen = panel.url else { return }
         // Picking a folder by hand is a statement about where the notes already are, so nothing
@@ -152,7 +160,7 @@ final class StorageSettingsViewController: NSViewController {
     @objc private func syncChanged(_ sender: NSButton) {
         let destination = sender.tag == 1 ? Self.iCloudDriveVault
             : URL(fileURLWithPath: (Settings.defaultVaultPath as NSString).expandingTildeInPath)
-        let source = settings.value.vaultURL
+        let source = currentVaultURL
 
         guard destination.standardizedFileURL != source.standardizedFileURL else { return }
 
@@ -201,62 +209,66 @@ final class StorageSettingsViewController: NSViewController {
 
     private func adopt(_ destination: URL, movingNotes: Bool) {
         do {
-            try FileManager.default.createDirectory(
-                at: destination, withIntermediateDirectories: true
-            )
             if movingNotes {
-                // Decision 56, reached from the one direction its amendment missed.
-                //
-                // The flush that protects this path is the one `settings.update` below triggers —
-                // and it runs *after* the files have already moved, so it writes to the old vault
-                // under a name that is no longer there, `VaultIO.write` reads that as "missing" and
-                // recreates it, and you are left with a resurrected copy in the old folder holding
-                // your newest text while the moved copy is stale.
-                //
-                // Flushing first is not quite the whole fix, and the gap survived a release
-                // (decision 140): `flush` *enqueues* on the vault queue and returns, and the loop
-                // below is `FileManager` on this thread, so the move overtook the write it was
-                // meant to wait for and the fault above happened anyway. `onWillMoveNotes` drains
-                // the queue as well as flushing it, which is what makes "first" true.
-                onWillMoveNotes?()
-                try moveNotes(from: settings.value.vaultURL, to: destination)
+                // Flush and drain pending writes before touching either folder; a timed-out or
+                // failed drain throws and stops the move (140, 222).
+                try VaultLifecycle.moveNotes(
+                    from: currentVaultURL,
+                    to: destination,
+                    drainBeforeMove: { self.onWillMoveNotes?() ?? .failed }
+                )
+            } else {
+                // Drain pending writes before updating settings or switching vaults so a timed-out
+                // or failed save keeps the old folder, session, and buffer intact (222).
+                switch self.onWillMoveNotes?() ?? .failed {
+                case .drained:
+                    break
+                case .timedOut:
+                    throw VaultLifecycle.MoveError.pendingWritesTimedOut
+                case .failed:
+                    throw VaultLifecycle.MoveError.pendingWriteFailed
+                }
+                try FileManager.default.createDirectory(
+                    at: destination, withIntermediateDirectories: true
+                )
             }
+        } catch VaultLifecycle.MoveError.pendingWritesTimedOut {
+            let alert = NSAlert()
+            alert.messageText = movingNotes ? "Could not move notes." : "Could not change notes folder."
+            alert.informativeText = "A save did not finish in time."
+            alert.alertStyle = .warning
+            _ = PanePanel.steppingAside { alert.runModal() }
+            refresh(settings.value)
+            return
+        } catch VaultLifecycle.MoveError.pendingWriteFailed {
+            let alert = NSAlert()
+            alert.messageText = movingNotes ? "Could not move notes." : "Could not change notes folder."
+            alert.informativeText = "A save failed."
+            alert.alertStyle = .warning
+            _ = PanePanel.steppingAside { alert.runModal() }
+            refresh(settings.value)
+            return
         } catch {
             let alert = NSAlert()
             alert.messageText = "Pane could not use that folder."
             alert.informativeText = error.localizedDescription
             alert.alertStyle = .warning
-            PanePanel.steppingAside { alert.runModal() }
+            _ = PanePanel.steppingAside { alert.runModal() }
             refresh(settings.value)
             return
         }
 
-        settings.update { $0.vaultPath = Self.tildified(destination) }
-        onVaultChanged?(destination)
-        refresh(settings.value)
-    }
-
-    /// Moves every `.md` file across, and stops at the first failure rather than continuing.
-    ///
-    /// A half-moved vault is recoverable — both folders are right there and every note is a plain
-    /// file — but only if the move stops and says so. Carrying on past an error would scatter the
-    /// notes across two folders and report success.
-    private func moveNotes(from source: URL, to destination: URL) throws {
-        for note in try VaultIO.listNotes(in: source) {
-            let target = destination.appendingPathComponent(note.lastPathComponent)
-            guard !FileManager.default.fileExists(atPath: target.path) else {
-                // Same filename on both sides. Frozen filenames (decision 2) make this a genuine
-                // collision rather than a coincidence, so leave both alone and let the user look.
-                continue
-            }
-            try FileManager.default.moveItem(at: note, to: target)
+        if onVaultChanged?(destination) ?? true {
+            settings.update { $0.vaultPath = Self.tildified(destination) }
         }
+        refresh(settings.value)
     }
 
     private static func tildified(_ url: URL) -> String {
         let home = NSHomeDirectory()
         let path = url.standardizedFileURL.path
-        return path.hasPrefix(home) ? "~" + path.dropFirst(home.count) : path
+        if path == home { return "~" }
+        return path.hasPrefix(home + "/") ? "~" + path.dropFirst(home.count) : path
     }
 
     private static func short(_ url: URL) -> String {

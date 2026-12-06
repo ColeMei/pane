@@ -25,6 +25,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// edit. Read back from the service instead would mean hopping onto its queue to answer a
     /// question the main actor already knows.
     private var currentVaultURL: URL?
+    private var pendingVaultSwitchToken: UUID?
+    private var isTerminating = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installMainMenu()
@@ -107,16 +109,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // half-truth: every key in settings.json reloaded live except the one whose stale value is
         // most visible, and a hand-edited vaultPath silently did nothing until the next launch.
         if new.vaultURL.standardizedFileURL != currentVaultURL?.standardizedFileURL {
-            // Write what is on screen before the service points anywhere else — decision 56's rule,
-            // reached from the other direction. Without it, an edit still inside the 500 ms debounce
-            // when the vault path changes is written against the *new* folder under the old note's
-            // name, or not at all. Safe rather than a race for the same reason: vault I/O is one
-            // serial queue, so this write runs with the old location before `setVault` changes it.
-            pane?.flush(trigger: .noteSwitched)
-            currentVaultURL = new.vaultURL
-            vault?.setVault(new.vaultURL)
-            startWatching()
-            pane?.openLastUsedNote()
+            requestVaultSwitch(to: new.vaultURL)
         }
 
         if hotkey?.registered != new.summonHotkey { installHotkey() }
@@ -140,6 +133,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if settingsWindow == nil {
             settingsWindow = SettingsWindowController(
                 settings: settings,
+                activeVaultURL: { [weak self] in
+                    guard let self else { return URL(fileURLWithPath: Settings.defaultVaultPath) }
+                    return self.vault?.currentSession.url ?? self.settings.value.vaultURL
+                },
                 // Before *Move Notes* moves anything, so what is on screen is written while the
                 // buffer still points at a file that exists (decision 73).
                 //
@@ -153,21 +150,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 // recreates it, and the old folder is left holding the newest text while the moved
                 // copy is stale and the pane reloads showing the stale one.
                 onWillMoveNotes: { [weak self] in
-                    self?.pane.flush(trigger: .noteSwitched)
-                    self?.vault.drain()
+                    guard let self else { return .failed }
+                    // Flush and wait for the write lane before moving files; a timed-out or failed
+                    // drain stops the move instead of racing it (140, 222).
+                    return self.pane.flushAndDrain(trigger: .noteSwitched)
                 },
                 onUpdateStatus: { [weak self] in self?.recordUpdateStatus($0) },
                 onInstallUpdate: { [weak self] in self?.installUpdate($0) }
             ) { [weak self] url in
-                guard let self else { return }
-                // Same as the hand-edited path above, and this is the one people actually use: the
-                // Sync radio and "Notes folder" both land here, and *Move Notes* (decision 30) moves
-                // the file the buffer is pointing at.
-                self.pane.flush(trigger: .noteSwitched)
-                self.vault.setVault(url)
-                self.startWatching()
-                self.pane.openLastUsedNote()
-                self.refreshMenuBar()
+                self?.switchVault(to: url) ?? false
             }
         }
         settingsWindow?.present()
@@ -190,14 +181,104 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        // Decision 10's third immediate flush. Everything else is recoverable; unsaved text is not.
-        pane?.flush(trigger: .quitting)
-        // And wait for it. Decision 10 lists quit as an immediate flush, but "immediate" only meant
-        // "enqueued immediately" — see `VaultService.drain`. A draft note exists nowhere but in the
-        // buffer until that write lands, which is what makes the difference load-bearing.
-        vault?.drain()
+        isTerminating = true
+        // Decision 10's third immediate flush, drained on the dedicated write lane so an in-flight
+        // search or index scan never causes quit to lose edits or drafts (62, 222). Bounded at 2 s
+        // per decision 62 so a broken filesystem never hangs quit.
+        let outcome = pane?.flushAndDrain(trigger: .quitting) ?? .drained
+        if outcome != .drained {
+            NSLog("Pane: pending save did not finish before quit (%@)", String(describing: outcome))
+        }
         state.save()
         watcher?.stop()
+    }
+
+    /// Acknowledges any in-flight WebContent `.edited` messages before draining and switching vaults
+    /// in response to a hand-edited `settings.json` (222).
+    private func requestVaultSwitch(to url: URL) {
+        let target = url.standardizedFileURL
+        guard target != currentVaultURL?.standardizedFileURL else { return }
+        let token = UUID()
+        pendingVaultSwitchToken = token
+
+        let rollbackSettings: @MainActor () -> Void = { [weak self] in
+            guard let self else { return }
+            self.pane?.restoreFocusIfVisible()
+            if let oldURL = self.currentVaultURL,
+               self.settings.value.vaultURL.standardizedFileURL != oldURL.standardizedFileURL {
+                // Keep settings.json aligned with the active session without clobbering
+                // unrelated preferences from the same hand edit (222).
+                self.settings.update { $0.vaultPath = Self.tildified(oldURL) }
+            }
+        }
+
+        let finish: @MainActor (Bool) -> Void = { [weak self] acknowledged in
+            guard let self, self.pendingVaultSwitchToken == token else { return }
+            self.pendingVaultSwitchToken = nil
+            guard self.settings.value.vaultURL.standardizedFileURL == target else { return }
+            guard acknowledged else {
+                self.pane?.showProblemBanner(
+                    "Could not switch notes folder: the editor did not respond in time."
+                )
+                rollbackSettings()
+                return
+            }
+            if !self.switchVault(to: url) {
+                rollbackSettings()
+            }
+        }
+
+        if let pane {
+            pane.prepareForVaultSwitch(completion: finish)
+        } else {
+            finish(true)
+        }
+    }
+
+    /// Switches the active vault to `url` through one path (56, 140, 222).
+    ///
+    /// Flushes and drains pending writes against the old session first. If the drain times out or
+    /// fails (except during missing-vault recovery, where the old folder is already gone), keeps
+    /// the old session and buffer intact rather than discarding unsaved edits.
+    @discardableResult
+    private func switchVault(
+        to url: URL,
+        force: Bool = false,
+        allowUnsavedSwitch: Bool = false,
+        openLastUsed: Bool = true
+    ) -> Bool {
+        pendingVaultSwitchToken = nil
+        let target = url.standardizedFileURL
+        guard force || target != currentVaultURL?.standardizedFileURL else { return true }
+
+        if !allowUnsavedSwitch {
+            let outcome = pane?.flushAndDrain(trigger: .noteSwitched) ?? .drained
+            if outcome != .drained {
+                pane?.showProblemBanner(
+                    outcome == .timedOut
+                        ? "Could not switch notes folder: a save did not finish in time."
+                        : "Could not switch notes folder: a save failed."
+                )
+                return false
+            }
+        }
+
+        currentVaultURL = url
+        _ = vault?.setVault(url)
+        pane?.resetForVaultSwitch()
+        startWatching()
+        if openLastUsed {
+            pane?.openLastUsedNote(fromVaultSwitch: true)
+        }
+        refreshMenuBar()
+        return true
+    }
+
+    private static func tildified(_ url: URL) -> String {
+        let home = NSHomeDirectory()
+        let path = url.standardizedFileURL.path
+        if path == home { return "~" }
+        return path.hasPrefix(home + "/") ? "~" + path.dropFirst(home.count) : path
     }
 
     /// Pane has no Dock icon by default, but if `showDockIcon` is on, clicking it should summon
@@ -252,6 +333,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func handleVaultMissing() {
+        guard !isTerminating else { return }
         guard case .vaultMissing = VaultLifecycle.situation(
             vault: settings.value.vaultURL,
             everCreated: state.value.vaultEverCreated
@@ -297,42 +379,61 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
+        if vault != nil {
+            // The previous vault folder is already gone (`.vaultMissing`), so bypass the drain
+            // guard, preserve all unsaved snapshots across the recovery switch, and save them into
+            // the chosen folder as unique new notes without overwriting existing files (222).
+            let unsavedRecoveries = pane?.unsavedRecoverySnapshot() ?? []
+            switchVault(
+                to: chosen,
+                force: true,
+                allowUnsavedSwitch: true,
+                openLastUsed: unsavedRecoveries.isEmpty
+            )
+            if !unsavedRecoveries.isEmpty {
+                pane?.restoreUnsavedRecovery(unsavedRecoveries)
+            }
+        }
         settings.update { $0.vaultPath = chosen.path }
         state.update { $0.vaultEverCreated = true }
 
         if vault == nil {
             applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
-        } else {
-            vault.setVault(chosen)
-            startWatching()
-            pane.openLastUsedNote()
         }
     }
 
     private func startWatching() {
         watcher?.stop()
+        let session = vault.currentSession
         let watcher = VaultWatcher { [weak self] paths in
             let names = VaultWatcher.noteFilenames(in: paths)
             guard !names.isEmpty else { return }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    self?.pane?.vaultChanged(filenames: names)
-                    self?.refreshMenuBar()
+                    guard let self, self.vault.isCurrent(session) else { return }
+                    self.pane?.vaultChanged(filenames: names)
+                    self.refreshMenuBar()
                 }
             }
         }
-        watcher.start(watching: settings.value.vaultURL)
+        watcher.start(watching: session.url)
         self.watcher = watcher
     }
 
     /// Drops caret offsets and pins for notes that are no longer in the vault.
     ///
     /// Only ever from a listing that succeeded, and never for a note that is merely evicted —
-    /// `AppState.forgetNotes` documents why: a slow sync is not a deletion.
+    /// `AppState.forgetNotes` documents why: a slow sync is not a deletion. Snapshots keys known
+    /// when the scan started so notes created, renamed, restored, or conflicted on `writeQueue`
+    /// while `present()` scans on `indexQueue` are never pruned (222).
     private func pruneStateForMissingNotes() {
+        let knownAtStart = Set(state.value.notes.keys)
         vault.present { [weak self] present in
             guard let self, !present.isEmpty else { return }
-            self.state.update { $0.forgetNotes(missingFrom: present) }
+            let addedSinceStart = Set(self.state.value.notes.keys).subtracting(knownAtStart)
+            var keep = present.union(addedSinceStart)
+            if let current = self.pane?.currentFilename { keep.insert(current) }
+            self.state.update { $0.forgetNotes(missingFrom: keep) }
             self.refreshMenuBar()
         }
     }
@@ -489,7 +590,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var titles: [String: String] = [:]
 
     private func refreshMenuBar() {
-        vault.titles { [weak self] titles in
+        let pinned = Set(state.value.notes.filter(\.value.isPinned).keys)
+        vault.titles(including: pinned) { [weak self] titles in
             guard let self else { return }
             self.titles = titles
             self.menuBar?.rebuild(hotkey: self.settings.value.summonHotkey)

@@ -218,6 +218,93 @@ public enum VaultIO {
         return outcome
     }
 
+    /// Creates a brand-new note in `vault` exclusively without overwriting an existing file (222).
+    ///
+    /// Propagates directory-listing errors instead of treating an unreadable folder as empty, and
+    /// retries with a `-2`, `-3`, ... suffix if another process or sync peer created the chosen
+    /// filename between listing and creation.
+    public static func createExclusive(
+        text: String,
+        in vault: URL,
+        now: Date = Date(),
+        knownExisting: Set<String>? = nil
+    ) throws -> (filename: String, hash: String) {
+        let normalized = MarkdownDocument.normalizeTrailingNewline(text)
+        let data = Data(normalized.utf8)
+        let newHash = ContentHash.of(data)
+        let title = MarkdownDocument.title(of: text)
+
+        var existing: Set<String>
+        if let knownExisting {
+            existing = knownExisting
+        } else {
+            existing = Set(try listNotes(in: vault).map(\.lastPathComponent))
+        }
+
+        for _ in 0..<1000 {
+            let candidate = NoteFilename.unique(title: title, date: now, existing: existing)
+            let url = vault.appendingPathComponent(candidate)
+
+            var created = false
+            var collided = false
+            var thrown: (any Error)?
+            var coordinationError: NSError?
+
+            let coordinator = NSFileCoordinator(filePresenter: nil)
+            coordinator.coordinate(writingItemAt: url, options: [], error: &coordinationError) { actual in
+                let tempURL = actual.deletingLastPathComponent()
+                    .appendingPathComponent(".\(UUID().uuidString).pane.tmp")
+                do {
+                    try data.write(to: tempURL, options: [])
+                    var tempPublished = false
+                    defer {
+                        if !tempPublished { _ = Darwin.unlink(tempURL.path) }
+                    }
+
+                    // Prefer atomic exclusive rename (`RENAME_EXCL`) so sync daemons never observe
+                    // a partial `.md` file and a concurrent creator fails with `EEXIST`.
+                    if Darwin.renamex_np(tempURL.path, actual.path, UInt32(RENAME_EXCL)) == 0 {
+                        tempPublished = true
+                        created = true
+                        return
+                    }
+                    let renameErr = errno
+                    if renameErr == EEXIST {
+                        collided = true
+                        return
+                    }
+                    // Fall back to atomic exclusive hard link where `RENAME_EXCL` is unsupported.
+                    if renameErr == ENOTSUP || renameErr == EINVAL {
+                        if Darwin.link(tempURL.path, actual.path) == 0 {
+                            created = true
+                            return
+                        }
+                        let linkErr = errno
+                        if linkErr == EEXIST {
+                            collided = true
+                            return
+                        }
+                        thrown = POSIXError(POSIXErrorCode(rawValue: linkErr) ?? .EIO)
+                        return
+                    }
+                    thrown = POSIXError(POSIXErrorCode(rawValue: renameErr) ?? .EIO)
+                } catch {
+                    thrown = error
+                }
+            }
+
+            if let coordinationError { throw VaultError.coordination(coordinationError.localizedDescription) }
+            if created { return (filename: candidate, hash: newHash) }
+            if collided {
+                existing.insert(candidate)
+                continue
+            }
+            if let thrown { throw thrown }
+            throw VaultError.coordination("exclusive create produced no outcome")
+        }
+        throw VaultError.coordination("could not allocate a unique filename")
+    }
+
     // MARK: - iCloud's own conflicts
 
     /// Files iCloud is holding as unresolved conflict versions of `url`, written out as ordinary
