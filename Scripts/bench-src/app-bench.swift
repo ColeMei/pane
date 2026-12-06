@@ -419,6 +419,7 @@ private final class IsolatedPane {
     let execPath: String
     let homeURL: URL
     let vaultURL: URL
+    let paintLogURL: URL
     private(set) var pid: pid_t = 0
     let hotkeyKeyCode: CGKeyCode = 49 // Space
     let hotkeyFlags: CGEventFlags = [.maskControl, .maskAlternate, .maskShift]
@@ -434,6 +435,7 @@ private final class IsolatedPane {
         appURL = tempRoot.appendingPathComponent("Pane.app")
         execPath = appURL.appendingPathComponent("Contents/MacOS/Pane").path
         homeURL = tempRoot.appendingPathComponent("home")
+        paintLogURL = tempRoot.appendingPathComponent("switcher-paint.jsonl")
 
         let fm = FileManager.default
         let support = homeURL.appendingPathComponent("Library/Application Support/Pane (Debug)")
@@ -474,6 +476,7 @@ private final class IsolatedPane {
             "-n", "-g", "-a", appURL.path,
             "--env", "HOME=\(homeURL.path)",
             "--env", "CFFIXED_USER_HOME=\(homeURL.path)",
+            "--env", "PANE_BENCH_PAINT_LOG=\(paintLogURL.path)",
         ]
         p.standardOutput = FileHandle.nullDevice
         p.standardError = FileHandle.nullDevice
@@ -862,6 +865,29 @@ private struct WarmSummonResult: Codable {
     var diskVerifiedXDelta: Int
 }
 
+private struct PaintSample: Codable {
+    var seq: Int
+    var query: String
+    var renderMs: Double
+    var raf1Ms: Double
+    var paintMs: Double
+    var rows: Int
+    var total: Int
+}
+
+private func readPaintSamples(from url: URL) -> [PaintSample] {
+    guard let data = try? Data(contentsOf: url),
+          let text = String(data: data, encoding: .utf8) else { return [] }
+    let decoder = JSONDecoder()
+    var out: [PaintSample] = []
+    for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
+        if let sample = try? decoder.decode(PaintSample.self, from: Data(line.utf8)) {
+            out.append(sample)
+        }
+    }
+    return out
+}
+
 private struct SwitcherQueryResult: Codable {
     var name: String
     var transition: String
@@ -869,12 +895,20 @@ private struct SwitcherQueryResult: Codable {
     var p50Ms: Double
     var p95Ms: Double
     var maxMs: Double
+    var renderP50Ms: Double
+    var renderP95Ms: Double
+    var raf1P50Ms: Double
+    var raf1P95Ms: Double
+    var axP50Ms: Double
+    var axP95Ms: Double
+    var axMaxMs: Double
 }
 
 private struct SwitcherBenchResult: Codable {
     var warmOpenMs: Double
     var queries: [SwitcherQueryResult]
     var worstP95Ms: Double
+    var worstAxP95Ms: Double
 }
 
 private struct ParkedRunResult: Codable {
@@ -1048,7 +1082,7 @@ private func runWarmSummon(driver: PaneDriver, web: AXUIElement, trials: Int) th
     )
 }
 
-private func runSwitcherBench(driver: PaneDriver, web: AXUIElement, notes: Int, maxTrials: Int) throws -> SwitcherBenchResult {
+private func runSwitcherBench(driver: PaneDriver, web: AXUIElement, paintLogURL: URL, notes: Int, maxTrials: Int) throws -> SwitcherBenchResult {
     // Summon pane if parked.
     if !driver.paneUp() {
         driver.postHotkey(holdMs: 30)
@@ -1189,9 +1223,26 @@ private func runSwitcherBench(driver: PaneDriver, web: AXUIElement, notes: Int, 
         ),
     ]
 
+    func waitForPaintSample(afterSeq minSeq: Int, query: String, timeoutMs: Double = 5_000) throws -> PaintSample {
+        let dl = nowMs() + timeoutMs
+        while nowMs() < dl {
+            let samples = readPaintSamples(from: paintLogURL)
+            if let hit = samples.first(where: { $0.seq > minSeq && $0.query == query }) {
+                return hit
+            }
+            usleep(1_000)
+        }
+        let recent = readPaintSamples(from: paintLogURL).suffix(3).map { "\($0.seq):'\($0.query)'" }.joined(separator: ",")
+        throw BenchError(message: "timed out waiting for in-page paint sample query='\(query)' after seq=\(minSeq) (recent=[\(recent)])")
+    }
+
     var results: [SwitcherQueryResult] = []
     for tc in cases {
-        var samples: [Double] = []
+        let targetQuery = tc.selectAllBeforeKey ? tc.key : tc.prefix + tc.key
+        var paintSamples: [Double] = []
+        var renderSamples: [Double] = []
+        var raf1Samples: [Double] = []
+        var axSamples: [Double] = []
         for trialIdx in 1...maxTrials {
             // If the current switcher state already satisfies `prefixSettled` (e.g., previous case
             // ended with the same match count), transition through a unique miss first so
@@ -1223,24 +1274,36 @@ private func runSwitcherBench(driver: PaneDriver, web: AXUIElement, notes: Int, 
                 }
                 guard selected else { throw BenchError(message: "could not select prefix '\(tc.prefix)' before replacement keystroke") }
             }
+            let minSeq = readPaintSamples(from: paintLogURL).last?.seq ?? 0
             let t0 = nowMs()
             driver.postUnicode(tc.key)
             _ = try waitSwitcher(predicate: tc.targetSettled)
-            let dt = nowMs() - t0
-            samples.append(dt)
-            if trialIdx % 5 == 0 && trialIdx < maxTrials && dt > 1000.0 {
-                logErr("switcher \(tc.name) progress: \(trialIdx)/\(maxTrials) (last=\(String(format: "%.0f", dt))ms)")
+            let axDt = nowMs() - t0
+            let paint = try waitForPaintSample(afterSeq: minSeq, query: targetQuery)
+            paintSamples.append(paint.paintMs)
+            renderSamples.append(paint.renderMs)
+            raf1Samples.append(paint.raf1Ms)
+            axSamples.append(axDt)
+            if trialIdx % 5 == 0 && trialIdx < maxTrials && paint.paintMs > 1000.0 {
+                logErr("switcher \(tc.name) progress: \(trialIdx)/\(maxTrials) (paint=\(String(format: "%.0f", paint.paintMs))ms ax=\(String(format: "%.0f", axDt))ms)")
             }
         }
         results.append(SwitcherQueryResult(
             name: tc.name,
             transition: tc.label,
-            trials: samples.count,
-            p50Ms: median(samples),
-            p95Ms: percentile(samples, 0.95),
-            maxMs: samples.max() ?? 0
+            trials: paintSamples.count,
+            p50Ms: median(paintSamples),
+            p95Ms: percentile(paintSamples, 0.95),
+            maxMs: paintSamples.max() ?? 0,
+            renderP50Ms: median(renderSamples),
+            renderP95Ms: percentile(renderSamples, 0.95),
+            raf1P50Ms: median(raf1Samples),
+            raf1P95Ms: percentile(raf1Samples, 0.95),
+            axP50Ms: median(axSamples),
+            axP95Ms: percentile(axSamples, 0.95),
+            axMaxMs: axSamples.max() ?? 0
         ))
-        logErr("switcher \(tc.name) (\(samples.count) trials): p50=\(String(format: "%.1f", median(samples)))ms p95=\(String(format: "%.1f", percentile(samples, 0.95)))ms")
+        logErr("switcher \(tc.name) (\(paintSamples.count) trials): paint p50=\(String(format: "%.1f", median(paintSamples)))ms p95=\(String(format: "%.1f", percentile(paintSamples, 0.95)))ms (render=\(String(format: "%.1f", median(renderSamples)))ms raf1=\(String(format: "%.1f", median(raf1Samples)))ms | ax p50=\(String(format: "%.1f", median(axSamples)))ms p95=\(String(format: "%.1f", percentile(axSamples, 0.95)))ms)")
     }
 
     // Close switcher and dismiss.
@@ -1249,7 +1312,8 @@ private func runSwitcherBench(driver: PaneDriver, web: AXUIElement, notes: Int, 
     _ = driver.dismiss()
 
     let worstP95 = results.map(\.p95Ms).max() ?? 0
-    return SwitcherBenchResult(warmOpenMs: warmOpenMs, queries: results, worstP95Ms: worstP95)
+    let worstAxP95 = results.map(\.axP95Ms).max() ?? 0
+    return SwitcherBenchResult(warmOpenMs: warmOpenMs, queries: results, worstP95Ms: worstP95, worstAxP95Ms: worstAxP95)
 }
 
 /// Scripted everyday session (PLAN-0.8.0.md section 7 item 3): summon, type into the open note,
@@ -1396,7 +1460,7 @@ private func cmdParked(
     }
     if withSwitcher {
         logErr("running ⌘P keystroke bench on v\(notes) (\(switcherTrials) samples/query)...")
-        switcherResult = try runSwitcherBench(driver: driver, web: web, notes: notes, maxTrials: switcherTrials)
+        switcherResult = try runSwitcherBench(driver: driver, web: web, paintLogURL: pane.paintLogURL, notes: notes, maxTrials: switcherTrials)
     }
 
     try cleanupCoordinator.finishAndRestore {

@@ -436,17 +436,26 @@ def print_summary(results: dict) -> None:
                 f"(disk Δx={w['diskVerifiedXDelta']}/{w['trials'] + 1})"
             )
 
-    # 5. ⌘P single-keystroke to painted rows (AX-observed proxy)
+    # 5. ⌘P single-keystroke to painted rows (in-page input -> 2nd rAF + AX cross-check)
     sw_rows = [(k, v["switcher"]) for k, v in app_parked.items() if v.get("switcher")]
     if sw_rows:
-        print(f"\n[5] {app_label} ⌘P single-keystroke latency (AX-observed proxy: DOM/layout commit + AX IPC)")
+        print(f"\n[5] {app_label} ⌘P single-keystroke latency (in-page input -> 2nd rAF gate; AX proxy beside it)")
         for name, sw in sorted(sw_rows, key=lambda kv: app_parked[kv[0]]["notes"]):
-            print(f"  {name} (warm ⌘P open: {fmt_ms(sw['warmOpenMs'])}, worst p95: {fmt_ms(sw['worstP95Ms'])}):")
+            worst_ax = sw.get("worstAxP95Ms")
+            ax_note = f", worst AX p95: {fmt_ms(worst_ax)}" if worst_ax is not None else ""
+            print(f"  {name} (warm ⌘P open: {fmt_ms(sw['warmOpenMs'])}, worst paint p95: {fmt_ms(sw['worstP95Ms'])}{ax_note}):")
             for q in sw["queries"]:
+                extra = ""
+                if "axP95Ms" in q:
+                    extra = (
+                        f"  [render={fmt_ms(q.get('renderP50Ms'))} "
+                        f"raf1={fmt_ms(q.get('raf1P50Ms'))} "
+                        f"ax={fmt_ms(q['axP50Ms'])}/{fmt_ms(q['axP95Ms'])}]"
+                    )
                 print(
                     f"    {q['name']:<16} n={q['trials']:<2}  "
-                    f"p50={fmt_ms(q['p50Ms']):>9}  p95={fmt_ms(q['p95Ms']):>9}  max={fmt_ms(q['maxMs']):>9}  "
-                    f"({q['transition']})"
+                    f"p50={fmt_ms(q['p50Ms']):>9}  p95={fmt_ms(q['p95Ms']):>9}  max={fmt_ms(q['maxMs']):>9}"
+                    f"{extra}  ({q['transition']})"
                 )
 
     # 6. 1 MiB note
@@ -497,26 +506,37 @@ def print_summary(results: dict) -> None:
     p10k = app_parked.get("v10000")
     c10k = app_cold.get("v10000")
 
-    sw10k = p10k.get("switcher") if p10k else None
-    sw10k_p95 = sw10k["worstP95Ms"] if sw10k else None
-    sw10k_min_n = min((q["trials"] for q in sw10k["queries"]), default=0) if sw10k else 0
-    # AX polling/IPC is an indirect proxy for display paint in both directions (it can observe
-    # DOM commit before pixels hit the screen, or lag slightly past paint due to AX IPC), so
-    # report AX threshold status while keeping the paint gate explicitly unverified.
-    sw_status: str | None = None
-    if sw10k_p95 is not None:
+    def switcher_gate_status(sw: dict | None) -> tuple[str, str | None]:
+        if not sw:
+            return "—", None
+        p95 = sw["worstP95Ms"]
+        min_n = min((q["trials"] for q in sw["queries"]), default=0)
+        ax_p95 = sw.get("worstAxP95Ms")
+        measured = f"{fmt_ms(p95)} p95 (n={min_n})"
+        if ax_p95 is not None:
+            measured = f"{fmt_ms(p95)} (ax {fmt_ms(ax_p95)})"
         if is_debug:
-            sw_status = "UNVERIFIED (debug build)"
-        elif sw10k_min_n < 20:
-            sw_status = f"UNVERIFIED (n={sw10k_min_n}<20)"
-        else:
-            sw_status = "AX>16 (paint unverified)" if sw10k_p95 > 16.0 else "AX<=16 (paint unverified)"
+            return measured, "UNVERIFIED (debug build)"
+        if min_n < 20:
+            return measured, f"UNVERIFIED (n={min_n}<20)"
+        return measured, ("PASS" if p95 <= 16.0 else "FAIL")
+
+    sw200_measured, sw200_status = switcher_gate_status(p200.get("switcher") if p200 else None)
     row(
-        "⌘P keystroke (10k, AX proxy)",
+        "⌘P keystroke to paint (200, 2nd rAF)",
         "<= 16 ms p95",
-        (f"{fmt_ms(sw10k_p95)} p95 (n={sw10k_min_n})" if sw10k_p95 is not None else "—"),
+        sw200_measured,
         None,
-        custom_status=sw_status,
+        custom_status=sw200_status,
+    )
+
+    sw10k_measured, sw10k_status = switcher_gate_status(p10k.get("switcher") if p10k else None)
+    row(
+        "⌘P keystroke to paint (10k, 2nd rAF)",
+        "<= 16 ms p95",
+        sw10k_measured,
+        None,
+        custom_status=sw10k_status,
     )
 
     cold10k_ms = c10k["medianUsableMs"] if c10k else None

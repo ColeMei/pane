@@ -67,6 +67,10 @@ enum PaneMessage {
     /// The format bar's heading button was pressed. Carries the button's rect (CSS pixels, top-left
     /// origin) and the caret's current heading level, so the menu can tick it.
     case headingMenu(button: CGRect, level: Int?)
+    /// Scratch-only bench probe: in-page ⌘P timing from input event to 2nd rAF (PLAN-0.8.0 §7).
+    case benchSwitcherPaint(
+        seq: Int, query: String, renderMs: Double, raf1Ms: Double, paintMs: Double, rows: Int, total: Int
+    )
 
     init?(body: Any) {
         guard let dict = body as? [String: Any], let type = dict["type"] as? String else { return nil }
@@ -147,6 +151,17 @@ enum PaneMessage {
             self = .headingMenu(
                 button: Self.rect(dict["button"]),
                 level: (dict["level"] as? NSNumber)?.intValue
+            )
+        case "benchSwitcherPaint":
+            guard BuildProfile.current == .scratch else { return nil }
+            self = .benchSwitcherPaint(
+                seq: Int(number("seq")),
+                query: string("query"),
+                renderMs: number("renderMs"),
+                raf1Ms: number("raf1Ms"),
+                paintMs: number("paintMs"),
+                rows: Int(number("rows")),
+                total: Int(number("total"))
             )
         default:
             return nil

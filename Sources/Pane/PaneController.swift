@@ -60,6 +60,9 @@ final class PaneController: NSObject {
     private let vault: VaultService
     private let state: StateStore
     private let settings: SettingsStore
+    /// Scratch-only bench output path for in-page ⌘P paint timing (`PANE_BENCH_PAINT_LOG`).
+    /// Always `nil` in release builds and in interactive debug runs without the env var.
+    private let benchPaintLogURL: URL?
 
     /// Called when pins change, so the menu bar's pinned section can be rebuilt.
     var onPinsChanged: (() -> Void)?
@@ -187,6 +190,13 @@ final class PaneController: NSObject {
         self.vault = vault
         self.state = state
         self.settings = settings
+        if BuildProfile.current == .scratch,
+           let path = ProcessInfo.processInfo.environment["PANE_BENCH_PAINT_LOG"],
+           !path.isEmpty {
+            self.benchPaintLogURL = URL(fileURLWithPath: path)
+        } else {
+            self.benchPaintLogURL = nil
+        }
         self.editorSessionID = vault.currentSession.id
 
         // Reuse the pane the last session left behind, so its remembered frames come back with it.
@@ -1838,6 +1848,9 @@ extension PaneController: EditorWebViewDelegate {
         case .ready:
             editor.markReady()
             applySettings()
+            if benchPaintLogURL != nil {
+                editor.call("setBenchPaintEnabled", [true])
+            }
             if currentFilename == nil, !isDraft { openLastUsedNote() }
 
         case .edited(let text, let caret):
@@ -2031,6 +2044,14 @@ extension PaneController: EditorWebViewDelegate {
 
         case .headingMenu(let button, let level):
             showHeadingMenu(below: button, current: level)
+
+        case .benchSwitcherPaint(
+            let seq, let query, let renderMs, let raf1Ms, let paintMs, let rows, let total
+        ):
+            recordBenchSwitcherPaint(
+                seq: seq, query: query, renderMs: renderMs, raf1Ms: raf1Ms,
+                paintMs: paintMs, rows: rows, total: total
+            )
         }
     }
 
@@ -2071,6 +2092,38 @@ extension PaneController: EditorWebViewDelegate {
     @objc private func chooseHeading(_ sender: NSMenuItem) {
         editor.call("setHeadingLevel", [sender.tag])
         restoreFocusIfVisible()
+    }
+
+    private func recordBenchSwitcherPaint(
+        seq: Int,
+        query: String,
+        renderMs: Double,
+        raf1Ms: Double,
+        paintMs: Double,
+        rows: Int,
+        total: Int
+    ) {
+        guard BuildProfile.current == .scratch, let url = benchPaintLogURL else { return }
+        let payload: [String: Any] = [
+            "seq": seq,
+            "query": query,
+            "renderMs": renderMs,
+            "raf1Ms": raf1Ms,
+            "paintMs": paintMs,
+            "rows": rows,
+            "total": total,
+        ]
+        guard var data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) else {
+            return
+        }
+        data.append(0x0A)
+        let fd = Darwin.open(url.path, O_WRONLY | O_CREAT | O_APPEND, 0o600)
+        guard fd >= 0 else { return }
+        defer { Darwin.close(fd) }
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            _ = write(fd, base, raw.count)
+        }
     }
 }
 

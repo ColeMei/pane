@@ -23,6 +23,16 @@ export interface NoteSummary {
   match?: { pre: string; hit: string; post: string };
 }
 
+export interface SwitcherPaintSample {
+  seq: number;
+  query: string;
+  renderMs: number;
+  raf1Ms: number;
+  paintMs: number;
+  rows: number;
+  total: number;
+}
+
 interface SwitcherOptions {
   root: HTMLElement;
   pane: HTMLElement;
@@ -41,6 +51,8 @@ interface SwitcherOptions {
   onForgetDeleted: (storedName: string) => void;
   /** Carries the height the panel wants, so the pane can grow to hold it (decision 45). */
   onVisibilityChange: (open: boolean, height: number) => void;
+  /** Scratch-only in-page ⌘P paint timing for the bench harness (PLAN-0.8.0 §7). */
+  onBenchPaint?: (sample: SwitcherPaintSample) => void;
 }
 
 /**
@@ -74,6 +86,15 @@ export function mountSwitcher(options: SwitcherOptions) {
   /** Suppresses premature queries while an input method is composing raw letters (213). */
   let composingQuery = false;
   let lastQuery = "";
+  /** Scratch-only bench timing: armed only when Swift enables it in a bench scratch build. */
+  let benchPaintEnabled = false;
+  let paintSeq = 0;
+  let pendingPaint: { seq: number; query: string; startedAt: number } | null = null;
+
+  function setBenchPaintEnabled(enabled: boolean): void {
+    benchPaintEnabled = enabled;
+    if (!enabled) pendingPaint = null;
+  }
 
   function isOpen(): boolean {
     return pane.hasAttribute("data-switcher");
@@ -117,6 +138,10 @@ export function mountSwitcher(options: SwitcherOptions) {
   function open(): void {
     if (isOpen()) return;
     mode = "notes";
+    if (benchPaintEnabled) {
+      paintSeq += 1;
+      pendingPaint = null;
+    }
     pointer.reset();
     show();
     options.onQuery("");
@@ -138,6 +163,10 @@ export function mountSwitcher(options: SwitcherOptions) {
 
   function close(): void {
     if (!isOpen()) return;
+    if (benchPaintEnabled) {
+      paintSeq += 1;
+      pendingPaint = null;
+    }
     pane.removeAttribute("data-switcher");
     options.onVisibilityChange(false, 0);
   }
@@ -189,13 +218,34 @@ export function mountSwitcher(options: SwitcherOptions) {
 
     if (total === 0) {
       renderEmptyVault();
-      return;
-    }
-    if (rows.length === 0) {
+    } else if (rows.length === 0) {
       renderNoResults();
-      return;
+    } else {
+      renderRows(total);
     }
-    renderRows(total);
+
+    if (benchPaintEnabled && pendingPaint && pendingPaint.query === forQuery) {
+      const { seq, startedAt } = pendingPaint;
+      pendingPaint = null;
+      const renderMs = performance.now() - startedAt;
+      const renderedRows = rows.length;
+      requestAnimationFrame(() => {
+        if (seq !== paintSeq || !isOpen() || mode !== "notes") return;
+        const raf1Ms = performance.now() - startedAt;
+        requestAnimationFrame(() => {
+          if (seq !== paintSeq || !isOpen() || mode !== "notes") return;
+          options.onBenchPaint?.({
+            seq,
+            query: forQuery,
+            renderMs,
+            raf1Ms,
+            paintMs: performance.now() - startedAt,
+            rows: renderedRows,
+            total,
+          });
+        });
+      });
+    }
   }
 
   /**
@@ -432,6 +482,7 @@ export function mountSwitcher(options: SwitcherOptions) {
   // ---- Events -------------------------------------------------------------------------------
 
   function submitQuery(): void {
+    const startedAt = benchPaintEnabled ? performance.now() : 0;
     const value = search.value;
     if (value === lastQuery) return;
     lastQuery = value;
@@ -440,6 +491,10 @@ export function mountSwitcher(options: SwitcherOptions) {
       query = value;
       applyQuery();
     } else {
+      if (benchPaintEnabled) {
+        paintSeq += 1;
+        pendingPaint = { seq: paintSeq, query: value, startedAt };
+      }
       options.onQuery(value);
     }
   }
@@ -543,5 +598,5 @@ export function mountSwitcher(options: SwitcherOptions) {
   });
 
 
-  return { open, close, toggle, render, renderDeleted, openDeleted, isOpen };
+  return { open, close, toggle, render, renderDeleted, openDeleted, isOpen, setBenchPaintEnabled };
 }

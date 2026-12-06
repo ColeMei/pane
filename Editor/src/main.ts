@@ -111,7 +111,17 @@ type OutboundMessage =
   | { type: "textSize"; action: "in" | "out" | "reset" }
   | { type: "navigate"; back: boolean }
   | { type: "dragRegions"; titleBar: Rect; exclusions: Rect[]; close: Rect }
-  | { type: "headingMenu"; button: Rect; level: number | null };
+  | { type: "headingMenu"; button: Rect; level: number | null }
+  | {
+      type: "benchSwitcherPaint";
+      seq: number;
+      query: string;
+      renderMs: number;
+      raf1Ms: number;
+      paintMs: number;
+      rows: number;
+      total: number;
+    };
 
 interface Rect {
   x: number;
@@ -969,6 +979,7 @@ const switcher = mountSwitcher({
     send({ type: "switcherOpen", open, height });
     if (!open) view.focus();
   },
+  onBenchPaint: (sample) => send({ type: "benchSwitcherPaint", ...sample }),
 });
 
 /** One slot: opening either panel closes the other first, here rather than at every call site
@@ -1187,6 +1198,11 @@ const host = {
 
   showNotes(notes: NoteSummary[], total: number, query: string): void {
     switcher.render(notes, total, query);
+  },
+
+  /** Scratch-only bench hook: arms in-page ⌘P paint timing (input → 2nd rAF). */
+  setBenchPaintEnabled(enabled: boolean): void {
+    switcher.setBenchPaintEnabled(enabled);
   },
 
   /** Recently Deleted's rows (decision 20). Same shape, same list, different verb on ⏎. */
