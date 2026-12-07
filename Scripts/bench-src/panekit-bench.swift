@@ -126,6 +126,7 @@ private struct SizedResult: Codable {
     var baselineMiB: Double
     var settledMiB: Double
     var initialBuildMs: Double
+    var indexBytes: Int64
     var queries: [QueryStats]
     var warmRefreshRuns: [WarmRefreshRun]
     var warmRefreshMedianMs: Double
@@ -221,43 +222,71 @@ private func runOneMB(vault: URL) {
     ))
 }
 
+private func measureSQLiteBytes(at dbURL: URL) -> Int64 {
+    var total: Int64 = 0
+    for suffix in ["", "-wal", "-shm"] {
+        var st = stat()
+        if lstat(dbURL.path + suffix, &st) == 0 {
+            total += st.st_size
+        }
+    }
+    return total
+}
+
 private func runSized(vault: URL, maxTrials: Int) {
     let manifestURL = vault.appendingPathComponent(".bench-manifest.json")
     guard let data = try? Data(contentsOf: manifestURL),
           let manifest = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-          let expectedNotes = manifest["notes"] as? Int,
-          let expectedMap = manifest["expected"] as? [String: Int] else {
+          let expectedNotes = manifest["notes"] as? Int else {
         fail("missing or invalid .bench-manifest.json in \(vault.path)")
     }
+    let expectedMap = (manifest["expected"] as? [String: Int]) ?? [:]
+    let isCJKVault = (manifest["kind"] as? String) == "cjk_realistic"
 
-    let index = NoteIndex()
+    let cacheDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("panekit-bench-cache-\(getpid())-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: cacheDir) }
+
     let state = AppState()
     let baseline = footprintMiB()
 
     let t0 = nowMs()
+    let index: SQLiteNoteIndex
     do {
-        _ = try autoreleasepool {
-            try index.refresh(vault: vault)
+        index = try SQLiteNoteIndex(vault: vault, cacheDirectory: cacheDir)
+        try autoreleasepool {
+            try index.reconcileAll(vault: vault, batchSize: 250)
         }
+        // Reopen cleanly after optimize + checkpoint so query memory reflects settled steady state.
+        let dbPath = index.dbURL
+        index.close()
+        _ = dbPath
     } catch {
-        fail("index.refresh failed: \(error)")
+        fail("SQLiteNoteIndex build failed: \(error)")
     }
     let buildMs = nowMs() - t0
+
+    let queryIndex: SQLiteNoteIndex
+    do {
+        queryIndex = try SQLiteNoteIndex(vault: vault, cacheDirectory: cacheDir)
+    } catch {
+        fail("SQLiteNoteIndex reopen failed: \(error)")
+    }
+    defer { queryIndex.close() }
+    let indexBytes = measureSQLiteBytes(at: queryIndex.dbURL)
     let settled = footprintMiB()
 
-    guard index.filenames.count == expectedNotes else {
-        fail("indexed count mismatch: got \(index.filenames.count), expected \(expectedNotes)")
+    guard queryIndex.totalNotes == expectedNotes else {
+        fail("indexed count mismatch: got \(queryIndex.totalNotes), expected \(expectedNotes)")
     }
 
-    // Validate auxiliary prefix controls on <= 2k vaults (fast), and validate every timed query's
-    // exact expected match count on every vault including 10k and 50k.
     var gen = 0
-    if expectedNotes <= 2_000 {
+    if !isCJKVault && expectedNotes <= 2_000 {
         for q in ["zephyr", "quasarx", "東"] {
             if let want = expectedMap[q] {
                 gen += 1
                 let page = autoreleasepool {
-                    index.beginQuery(query: q, generation: gen, state: state, current: nil)
+                    queryIndex.beginQuery(query: q, generation: gen, state: state, current: nil)
                 }
                 let got = page?.totalMatches ?? -1
                 guard got == want else {
@@ -267,7 +296,9 @@ private func runSized(vault: URL, maxTrials: Int) {
         }
     }
 
-    let benchQueries = ["", "zephyrk", "quasarxy", "雪", "東京", "absentxyz"]
+    let benchQueries = isCJKVault
+        ? ["", "系统架构", "文件同步", "雪", "东京", "的", "不存在词"]
+        : ["", "zephyrk", "session", "quasarxy", "q", "j", "qu", "jq", "雪", "東京", "absentxyz"]
     var queryStats: [QueryStats] = []
     for q in benchQueries {
         var samples: [Double] = []
@@ -278,7 +309,7 @@ private func runSized(vault: URL, maxTrials: Int) {
             gen += 1
             let qt0 = nowMs()
             let page = autoreleasepool {
-                index.beginQuery(query: q, generation: gen, state: state, current: nil)
+                queryIndex.beginQuery(query: q, generation: gen, state: state, current: nil)
             }
             let elapsed = nowMs() - qt0
             deliveredRows = page?.rows.count ?? 0
@@ -293,7 +324,6 @@ private func runSized(vault: URL, maxTrials: Int) {
                 }
             }
             samples.append(elapsed)
-            // Keep baseline slow stress vaults bounded while running 3..maxTrials when fast.
             let minTrials = elapsed > 5000.0 ? 1 : 3
             if samples.count >= minTrials && (nowMs() - budgetStart) > 5000.0 {
                 break
@@ -311,20 +341,20 @@ private func runSized(vault: URL, maxTrials: Int) {
         ))
     }
 
-    // Warm unchanged-vault refresh + miss query (work Mac warm-refresh.txt method: 3 runs when fast,
-    // 1 run when a single scan already exceeds 10 s on a slow stress baseline).
+    // Warm unchanged-vault reconcile + miss query.
+    let missQuery = isCJKVault ? "不存在词" : "absentxyz"
     var warmRuns: [WarmRefreshRun] = []
     for runIdx in 0..<3 {
         let r0 = nowMs()
         do {
-            _ = try autoreleasepool { try index.refresh(vault: vault) }
+            try autoreleasepool { try queryIndex.reconcileAll(vault: vault, batchSize: 500) }
         } catch {
-            fail("warm refresh failed: \(error)")
+            fail("warm reconcile failed: \(error)")
         }
         let rDone = nowMs()
         gen += 1
         let page = autoreleasepool {
-            index.beginQuery(query: "absentxyz", generation: gen, state: state, current: nil)
+            queryIndex.beginQuery(query: missQuery, generation: gen, state: state, current: nil)
         }
         let qDone = nowMs()
         let total = qDone - r0
@@ -344,6 +374,7 @@ private func runSized(vault: URL, maxTrials: Int) {
         baselineMiB: baseline,
         settledMiB: settled,
         initialBuildMs: buildMs,
+        indexBytes: indexBytes,
         queries: queryStats,
         warmRefreshRuns: warmRuns,
         warmRefreshMedianMs: median(warmRuns.map(\.refreshMs)),

@@ -133,8 +133,13 @@ def expected_counts(n: int) -> dict[str, int]:
         "": n,
         "zephyr": min(10, max(0, n - 10)),
         "zephyrk": 1 if n >= 15 else 0,
+        "session": n,
         "quasarx": n // 100,
         "quasarxy": n // 200,
+        "q": n // 100,
+        "j": 0,
+        "qu": n // 100,
+        "jq": 0,
         "雪": n // 100,
         "東": n // 100,
         "東京": n // 200,
@@ -420,6 +425,121 @@ def generate_1mb_vault(root: pathlib.Path, root_fd: int, regenerate: bool) -> pa
     return vault
 
 
+# Realistic Chinese prose blocks for measuring SQLite index disk usage on real Chinese notes
+# (PLAN-0.8.0 §7 item 4), rather than uniform-random Chinese characters.
+CJK_TOPICS = [
+    ("研究记录", "实验设计", "对比基线与消融实验的参数配置，确保样本分布和随机种子在复现过程中完全一致。"),
+    ("读书笔记", "系统架构", "缓存应当永远保持可丢弃属性，磁盘上的原始文件才是唯一可信的数据来源，任何同步冲突都保留副本。"),
+    ("周报整理", "性能分析", "冷启动路径只枚举文件名而不读取正文，索引重建放在后台分批推进，保证主线程与保存队列不被阻塞。"),
+    ("会议纪要", "交互细节", "快捷键唤起浮窗后直接聚焦编辑区域，按回车提交候选结果，中文输入法组合态期间不触发多余搜索请求。"),
+    ("技术方案", "存储结构", "目录监听器只负责标记变更路径，不依赖事件标志区分下载或驱逐，具体状态统一通过文件属性重新核对。"),
+    ("日常随笔", "工具心得", "顺手的笔记工具往往克制而轻量，打开即写，关掉即存，不需要在菜单和文件夹层级里反复切换上下文。"),
+    ("项目排期", "里程碑", "先补齐自动化回归用例并确认失败，再逐步落地实现，最后在真实样本库上核验延迟、内存和索引体积。"),
+    ("排障记录", "内存观察", "排查常驻内存时应以物理内存占用为准，结合进程组视图区分主程序、渲染进程与图形服务的各自开销。"),
+    ("设计评审", "搜索体验", "标题与文件名继续保留模糊子序列匹配，正文检索按查询长度自动走三元组或短词索引，保持排序完全一致。"),
+    ("版本规划", "兼容性", "最低部署版本沿用系统自带数据库能力，不引入外部扩展加载；若索引无法创建则自动退回内存路径继续工作。"),
+]
+
+CJK_PARAS = [
+    "在日常使用中，绝大多数笔记都集中在几百到几千字之间，包含标题、项目符号列表、代码片段以及零散的阶段性结论。为了避免文件同步软件产生半写入内容，所有保存操作都通过原子替换完成，并严格保留末尾单个换行符。",
+    "跨设备同步依赖云盘机制时，长期未打开的旧文档可能被系统自动回收为占位文件。这类文件在目录列表中保留原始文件名、字节长度与修改时间，直接读取会触发数秒网络阻塞，因此在扫描索引前必须检查本地可用状态。",
+    "性能基准测试需要覆盖不同规模的资料库：小型文档集验证日常开销，万篇文档模拟长期积累，单篇百万字节长文检验输入响应。每一项指标都记录中位数与九十五分位，确保偶发抖动也能被准确捕获。",
+    "当查询词长度只有一到两个字符时，常规三元组倒排索引无法直接命中。通过在索引阶段切分短片段并写入独立检索表，可以在不扫描全部正文的前提下快速定位中英文短查询候选集，并由应用层裁切高亮摘要。",
+    "文档命名在首次落盘时确定，随后在离开当前笔记前随首行标题动态更新。这样做既保证了文件路径稳定可追踪，又让快速记录的想法自动拥有清晰可读的文件名称，方便在其他编辑器或终端里直接检索。",
+    "界面交互的很多问题无法只靠阅读源码发现，往往需要在真实窗口里反复输入、切换、滚动并测量绘制矩形。将容易回归的场景沉淀为可重复运行的自动化测试，比依赖人工记忆检查列表可靠得多。",
+]
+
+
+def make_cjk_note_content(i: int, target_bytes: int = NOTE_BYTES) -> tuple[str, bytes]:
+    topic, sub, summary = CJK_TOPICS[i % len(CJK_TOPICS)]
+    t2, s2, sum2 = CJK_TOPICS[(i * 7 + 3) % len(CJK_TOPICS)]
+    title = f"# {topic} {i:05d} — {sub}"
+    slug = f"cjk-note-{i:05d}"
+
+    parts = [
+        f"{title}\n\n",
+        f"{summary}{sum2}\n\n",
+        f"## {sub}与{s2}\n\n",
+        f"- 编号 {i:05d}：{CJK_PARAS[i % len(CJK_PARAS)]}\n",
+        f"- 补充说明：{CJK_PARAS[(i + 2) % len(CJK_PARAS)]}\n",
+        f"- 关联条目：{t2} / {s2}，记录于第 {(i % 52) + 1} 周。\n\n",
+    ]
+    if i % 100 == 0:
+        parts.append("季节标记：冬日初雪落在窗台。\n\n")
+    if i % 200 == 50:
+        parts.append("城市标记：东京出差行程备忘。\n\n")
+    elif i % 100 == 50:
+        parts.append("方位标记：东侧会议室讨论纪要。\n\n")
+
+    raw_chunks = ["".join(parts).encode("utf-8")]
+    cur = len(raw_chunks[0])
+    idx = i
+    while cur < target_bytes:
+        para = (f"### 小节 {(idx % 12) + 1}\n\n" + CJK_PARAS[idx % len(CJK_PARAS)] + "\n\n").encode("utf-8")
+        if cur + len(para) >= target_bytes:
+            break
+        raw_chunks.append(para)
+        cur += len(para)
+        idx += 1
+
+    raw = b"".join(raw_chunks)
+    if len(raw) < target_bytes:
+        # Pad with clean Chinese prose trimmed on a UTF-8 character boundary + trailing newline.
+        rem = target_bytes - len(raw)
+        if rem == 1:
+            raw += b"\n"
+        else:
+            pad_str = (CJK_PARAS[(i + 1) % len(CJK_PARAS)] + "。") * 4
+            pad_bytes = b""
+            for ch in pad_str:
+                cb = ch.encode("utf-8")
+                if len(pad_bytes) + len(cb) > rem - 1:
+                    break
+                pad_bytes += cb
+            while len(pad_bytes) < rem - 1:
+                pad_bytes += b"."
+            raw += pad_bytes + b"\n"
+    if len(raw) > target_bytes:
+        # Trim cleanly on UTF-8 boundary + '\n'.
+        raw = raw[: target_bytes - 1].decode("utf-8", errors="ignore").rstrip("\n").encode("utf-8") + b"\n"
+    return slug, raw
+
+
+def generate_cjk_vault(root: pathlib.Path, root_fd: int, n: int, regenerate: bool) -> pathlib.Path:
+    vault_name = f"vcjk{n}"
+    vault = root / vault_name
+    manifest = {
+        "version": MANIFEST_VERSION,
+        "kind": "cjk_realistic",
+        "notes": n,
+        "bytes_per_note": NOTE_BYTES,
+    }
+    if not regenerate and verify_manifest(root_fd, vault_name, manifest):
+        print(f"  ✓ {vault_name}: {n} realistic Chinese notes already present and verified")
+        return vault
+
+    t0 = time.monotonic()
+    dir_fd = open_clean_vault_fd(root_fd, vault_name)
+    try:
+        span_seconds = 180 * 86400
+        step = span_seconds / max(1, n)
+        for i in range(1, n + 1):
+            mtime = int(BASE_EPOCH - 60 - (n - i) * step)
+            stamp = dt.datetime.fromtimestamp(mtime, tz=dt.timezone.utc).strftime("%Y-%m-%d-%H%M")
+            slug, content = make_cjk_note_content(i, NOTE_BYTES)
+            filename = f"{stamp}-{slug}.md"
+            write_file_in_dir(dir_fd, filename, content, mtime=mtime)
+        manifest_bytes = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        write_file_in_dir(dir_fd, ".bench-manifest.json", manifest_bytes)
+    finally:
+        os.close(dir_fd)
+
+    elapsed = time.monotonic() - t0
+    mb = (n * NOTE_BYTES) / 1_000_000
+    print(f"  + {vault_name}: generated {n} realistic Chinese notes ({mb:.1f} MB) in {elapsed:.2f}s")
+    return vault
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Generate synthetic Pane bench vaults.")
     parser.add_argument(
@@ -432,6 +552,12 @@ def main() -> None:
         default=",".join(str(s) for s in DEFAULT_SIZES),
         help="Comma-separated vault sizes (default: 200,2000,10000,50000)",
     )
+    parser.add_argument(
+        "--cjk-size",
+        type=int,
+        default=0,
+        help="If > 0, also generate a realistic Chinese vault vcjk<N> (e.g. 10000)",
+    )
     parser.add_argument("--regenerate", action="store_true", help="Force rewrite existing vaults")
     args = parser.parse_args()
 
@@ -441,6 +567,8 @@ def main() -> None:
         print(f"Bench vaults root: {root}")
         for n in sizes:
             generate_sized_vault(root, root_fd, n, args.regenerate)
+        if args.cjk_size > 0:
+            generate_cjk_vault(root, root_fd, args.cjk_size, args.regenerate)
         generate_1mb_vault(root, root_fd, args.regenerate)
     finally:
         os.close(root_fd)

@@ -501,10 +501,9 @@ private final class IsolatedPane {
         throw NSError(domain: "app-bench", code: 2, userInfo: [NSLocalizedDescriptionKey: "timed out finding launched Pane PID"])
     }
 
-    func shutdownAndClean() {
+    func terminateProcessOnly() {
         shutdownLock.lock()
         defer { shutdownLock.unlock() }
-        cleaned = true
         if pid == 0 {
             let targetPath = URL(fileURLWithPath: execPath).resolvingSymlinksInPath().path
             for candidate in allPids() {
@@ -533,6 +532,13 @@ private final class IsolatedPane {
             usleep(200_000)
             pid = 0
         }
+    }
+
+    func shutdownAndClean() {
+        terminateProcessOnly()
+        shutdownLock.lock()
+        defer { shutdownLock.unlock() }
+        cleaned = true
         try? FileManager.default.removeItem(at: tempRoot)
     }
 
@@ -866,13 +872,24 @@ private struct WarmSummonResult: Codable {
 }
 
 private struct PaintSample: Codable {
+    var kind: String?
     var seq: Int
     var query: String
+    var isOpen: Bool?
     var renderMs: Double
     var raf1Ms: Double
     var paintMs: Double
     var rows: Int
     var total: Int
+}
+
+private struct EditorKeySample: Codable {
+    var kind: String
+    var seq: Int
+    var renderMs: Double
+    var raf1Ms: Double
+    var paintMs: Double
+    var docLength: Int
 }
 
 private func readPaintSamples(from url: URL) -> [PaintSample] {
@@ -881,11 +898,60 @@ private func readPaintSamples(from url: URL) -> [PaintSample] {
     let decoder = JSONDecoder()
     var out: [PaintSample] = []
     for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
-        if let sample = try? decoder.decode(PaintSample.self, from: Data(line.utf8)) {
+        if let sample = try? decoder.decode(PaintSample.self, from: Data(line.utf8)),
+           sample.kind == nil || sample.kind == "switcher" {
             out.append(sample)
         }
     }
     return out
+}
+
+private func readEditorKeySamples(from url: URL) -> [EditorKeySample] {
+    guard let data = try? Data(contentsOf: url),
+          let text = String(data: data, encoding: .utf8) else { return [] }
+    let decoder = JSONDecoder()
+    var out: [EditorKeySample] = []
+    for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
+        if let sample = try? decoder.decode(EditorKeySample.self, from: Data(line.utf8)),
+           sample.kind == "editor_key" {
+            out.append(sample)
+        }
+    }
+    return out
+}
+
+private func measureIndexCacheBytes(in homeURL: URL) -> (sqliteBytes: Int64, totalBytes: Int64) {
+    let dir = homeURL.appendingPathComponent("Library/Caches/Pane (Debug)", isDirectory: true)
+    guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else {
+        return (0, 0)
+    }
+    var sqliteBytes: Int64 = 0
+    var totalBytes: Int64 = 0
+    for name in names where name.hasPrefix("index-") {
+        let p = dir.appendingPathComponent(name).path
+        var st = stat()
+        if lstat(p, &st) == 0 {
+            totalBytes += st.st_size
+            if name.hasSuffix(".sqlite") {
+                sqliteBytes += st.st_size
+            }
+        }
+    }
+    return (sqliteBytes, totalBytes)
+}
+
+private struct SwitcherOpenResult: Codable {
+    var trials: Int
+    var renderP50Ms: Double
+    var renderP95Ms: Double
+    var renderMaxMs: Double
+    var raf1P50Ms: Double
+    var raf1P95Ms: Double
+    var paintP50Ms: Double
+    var paintP95Ms: Double
+    var axP50Ms: Double
+    var axP95Ms: Double
+    var axMaxMs: Double
 }
 
 private struct SwitcherQueryResult: Codable {
@@ -897,6 +963,7 @@ private struct SwitcherQueryResult: Codable {
     var maxMs: Double
     var renderP50Ms: Double
     var renderP95Ms: Double
+    var renderMaxMs: Double
     var raf1P50Ms: Double
     var raf1P95Ms: Double
     var axP50Ms: Double
@@ -906,7 +973,9 @@ private struct SwitcherQueryResult: Codable {
 
 private struct SwitcherBenchResult: Codable {
     var warmOpenMs: Double
+    var open: SwitcherOpenResult
     var queries: [SwitcherQueryResult]
+    var worstRenderP95Ms: Double
     var worstP95Ms: Double
     var worstAxP95Ms: Double
 }
@@ -922,6 +991,9 @@ private struct ParkedRunResult: Codable {
     var postSessionSettleSeconds: Double
     var vmmapPaneFootprint: String?
     var memory: MemorySnapshot
+    var indexSqliteBytes: Int64
+    var indexTotalBytes: Int64
+    var indexAfterQuitBytes: Int64
     var warmSummon: WarmSummonResult?
     var switcher: SwitcherBenchResult?
 }
@@ -952,6 +1024,13 @@ private struct OneMBAppResult: Codable {
     var summonWindowMs: Double
     var openMemory: MemorySnapshot
     var trials: Int
+    var renderP50Ms: Double
+    var renderP95Ms: Double
+    var renderMaxMs: Double
+    var raf1P50Ms: Double
+    var raf1P95Ms: Double
+    var paintP50Ms: Double
+    var paintP95Ms: Double
     var keystrokeP50Ms: Double
     var keystrokeP95Ms: Double
     var keystrokeMaxMs: Double
@@ -1091,24 +1170,88 @@ private func runSwitcherBench(driver: PaneDriver, web: AXUIElement, paintLogURL:
         sleepMs(250)
     }
 
-    // Open ⌘P and time until both a selectable row and the footer render.
-    let openStart = nowMs()
-    driver.postKey(35, .maskCommand) // ⌘P
-    var sw: AXUIElement?
-    let openDeadline = nowMs() + 90_000
-    while nowMs() < openDeadline {
-        if let s = driver.switcherDialog(in: web) {
-            let st = driver.switcherStatus(s)
-            if firstInteger(in: st.footer) == notes && !st.footer.contains("match") && st.hasSelectableRow {
-                sw = s
-                break
+    func waitForOpenSample(afterSeq minSeq: Int, timeoutMs: Double = 10_000) throws -> PaintSample {
+        let dl = nowMs() + timeoutMs
+        while nowMs() < dl {
+            let samples = readPaintSamples(from: paintLogURL)
+            if let hit = samples.first(where: { $0.seq > minSeq && $0.isOpen == true }) {
+                return hit
             }
+            usleep(1_000)
         }
-        usleep(1_000)
+        let recent = readPaintSamples(from: paintLogURL).suffix(3).map { "\($0.seq):open=\($0.isOpen ?? false)" }.joined(separator: ",")
+        throw BenchError(message: "timed out waiting for in-page ⌘P open sample after seq=\(minSeq) (recent=[\(recent)])")
     }
-    let warmOpenMs = nowMs() - openStart
-    guard let sw else { throw BenchError(message: "⌘P switcher did not render rows within 90s") }
-    sleepMs(150)
+
+    func openSwitcherOnce() throws -> (sw: AXUIElement, axMs: Double, sample: PaintSample) {
+        let minSeq = readPaintSamples(from: paintLogURL).last?.seq ?? 0
+        let t0 = nowMs()
+        driver.postKey(35, .maskCommand) // ⌘P
+        var found: AXUIElement?
+        let openDeadline = nowMs() + 90_000
+        while nowMs() < openDeadline {
+            if let s = driver.switcherDialog(in: web) {
+                let st = driver.switcherStatus(s)
+                if firstInteger(in: st.footer) == notes && !st.footer.contains("match") && st.hasSelectableRow {
+                    found = s
+                    break
+                }
+            }
+            usleep(500)
+        }
+        let axMs = nowMs() - t0
+        guard let found else { throw BenchError(message: "⌘P switcher did not render rows within 90s") }
+        let sample = try waitForOpenSample(afterSeq: minSeq)
+        return (found, axMs, sample)
+    }
+
+    func closeSwitcherAndWait() throws {
+        driver.postKey(53) // Esc
+        let dl = nowMs() + 5_000
+        while nowMs() < dl {
+            if driver.switcherDialog(in: web) == nil { return }
+            usleep(1_000)
+        }
+        throw BenchError(message: "⌘P switcher did not close within 5s")
+    }
+
+    // First open (warmup + warmOpenMs).
+    let firstOpen = try openSwitcherOnce()
+    let warmOpenMs = firstOpen.axMs
+    var sw = firstOpen.sw
+    sleepMs(80)
+
+    // Timed ⌘P opens (PLAN-0.8.0 §7: opening ⌘P is held to the same <= 16 ms p95 budget as a keystroke).
+    var openRenderSamples: [Double] = []
+    var openRaf1Samples: [Double] = []
+    var openPaintSamples: [Double] = []
+    var openAxSamples: [Double] = []
+    for _ in 1...maxTrials {
+        try closeSwitcherAndWait()
+        sleepMs(60)
+        let res = try openSwitcherOnce()
+        sw = res.sw
+        openRenderSamples.append(res.sample.renderMs)
+        openRaf1Samples.append(res.sample.raf1Ms)
+        openPaintSamples.append(res.sample.paintMs)
+        openAxSamples.append(res.axMs)
+        sleepMs(50)
+    }
+    let openResult = SwitcherOpenResult(
+        trials: openRenderSamples.count,
+        renderP50Ms: median(openRenderSamples),
+        renderP95Ms: percentile(openRenderSamples, 0.95),
+        renderMaxMs: openRenderSamples.max() ?? 0,
+        raf1P50Ms: median(openRaf1Samples),
+        raf1P95Ms: percentile(openRaf1Samples, 0.95),
+        paintP50Ms: median(openPaintSamples),
+        paintP95Ms: percentile(openPaintSamples, 0.95),
+        axP50Ms: median(openAxSamples),
+        axP95Ms: percentile(openAxSamples, 0.95),
+        axMaxMs: openAxSamples.max() ?? 0
+    )
+    logErr("switcher open (\(openResult.trials) trials): render p50=\(String(format: "%.1f", openResult.renderP50Ms))ms p95=\(String(format: "%.1f", openResult.renderP95Ms))ms max=\(String(format: "%.1f", openResult.renderMaxMs))ms (2nd-rAF p50=\(String(format: "%.1f", openResult.paintP50Ms))ms p95=\(String(format: "%.1f", openResult.paintP95Ms))ms | ax p50=\(String(format: "%.1f", openResult.axP50Ms))ms p95=\(String(format: "%.1f", openResult.axP95Ms))ms)")
+    sleepMs(100)
 
     func waitSwitcher(timeoutMs: Double = 120_000, predicate: (PaneDriver.SwitcherStatus) -> Bool) throws -> Double {
         let t0 = nowMs()
@@ -1149,7 +1292,9 @@ private func runSwitcherBench(driver: PaneDriver, web: AXUIElement, paintLogURL:
         let label: String
         let prefix: String
         let selectAllBeforeKey: Bool
+        let useBackspace: Bool
         let key: String
+        let targetQuery: String
         let prefixSettled: (PaneDriver.SwitcherStatus) -> Bool
         let targetSettled: (PaneDriver.SwitcherStatus) -> Bool
     }
@@ -1162,7 +1307,9 @@ private func runSwitcherBench(driver: PaneDriver, web: AXUIElement, paintLogURL:
             label: "zephyr + 'k' -> zephyrk (10->1)",
             prefix: "zephyr",
             selectAllBeforeKey: false,
+            useBackspace: false,
             key: "k",
+            targetQuery: "zephyrk",
             prefixSettled: { firstInteger(in: $0.footer) == 10 && $0.footer.contains("match") && $0.listChildCount > 0 },
             targetSettled: {
                 firstInteger(in: $0.footer) == 1
@@ -1171,11 +1318,28 @@ private func runSwitcherBench(driver: PaneDriver, web: AXUIElement, paintLogURL:
             }
         ),
         TransitionCase(
+            name: "body_all",
+            label: "sessionz + ⌫ -> session (0->\(notes))",
+            prefix: "sessionz",
+            selectAllBeforeKey: false,
+            useBackspace: true,
+            key: "",
+            targetQuery: "session",
+            prefixSettled: { ($0.noResults ?? "").contains("sessionz") },
+            targetSettled: {
+                firstInteger(in: $0.footer) == notes
+                    && $0.footer.contains("match")
+                    && $0.listChildCount > 0
+            }
+        ),
+        TransitionCase(
             name: "body_ascii_hit",
             label: "quasarx + 'y' -> quasarxy (\(c100)->\(c200))",
             prefix: "quasarx",
             selectAllBeforeKey: false,
+            useBackspace: false,
             key: "y",
+            targetQuery: "quasarxy",
             prefixSettled: { firstInteger(in: $0.footer) == c100 && $0.footer.contains("match") && $0.listChildCount > 0 },
             targetSettled: {
                 firstInteger(in: $0.footer) == c200
@@ -1185,11 +1349,76 @@ private func runSwitcherBench(driver: PaneDriver, web: AXUIElement, paintLogURL:
             }
         ),
         TransitionCase(
+            name: "body_miss",
+            label: "absentxy + 'z' -> absentxyz (0->0)",
+            prefix: "absentxy",
+            selectAllBeforeKey: false,
+            useBackspace: false,
+            key: "z",
+            targetQuery: "absentxyz",
+            prefixSettled: { ($0.noResults ?? "").contains("absentxy") && !($0.noResults ?? "").contains("absentxyz") },
+            targetSettled: { ($0.noResults ?? "").contains("absentxyz") }
+        ),
+        TransitionCase(
+            name: "latin1_hit",
+            label: "replace -> 'q' (0->\(c100))",
+            prefix: "absentxy",
+            selectAllBeforeKey: true,
+            useBackspace: false,
+            key: "q",
+            targetQuery: "q",
+            prefixSettled: { ($0.noResults ?? "").contains("absentxy") },
+            targetSettled: {
+                firstInteger(in: $0.footer) == c100
+                    && $0.footer.contains("match")
+                    && $0.listChildCount > 0
+            }
+        ),
+        TransitionCase(
+            name: "latin1_miss",
+            label: "replace -> 'j' (0->0)",
+            prefix: "absentxy",
+            selectAllBeforeKey: true,
+            useBackspace: false,
+            key: "j",
+            targetQuery: "j",
+            prefixSettled: { ($0.noResults ?? "").contains("absentxy") },
+            targetSettled: { ($0.noResults ?? "").contains("“j”") }
+        ),
+        TransitionCase(
+            name: "latin2_hit",
+            label: "quz + ⌫ -> qu (0->\(c100))",
+            prefix: "quz",
+            selectAllBeforeKey: false,
+            useBackspace: true,
+            key: "",
+            targetQuery: "qu",
+            prefixSettled: { ($0.noResults ?? "").contains("“quz”") },
+            targetSettled: {
+                firstInteger(in: $0.footer) == c100
+                    && $0.footer.contains("match")
+                    && $0.listChildCount > 0
+            }
+        ),
+        TransitionCase(
+            name: "latin2_miss",
+            label: "j + 'q' -> jq (0->0)",
+            prefix: "j",
+            selectAllBeforeKey: false,
+            useBackspace: false,
+            key: "q",
+            targetQuery: "jq",
+            prefixSettled: { ($0.noResults ?? "").contains("“j”") },
+            targetSettled: { ($0.noResults ?? "").contains("“jq”") }
+        ),
+        TransitionCase(
             name: "body_cjk1_hit",
             label: "replace -> '雪' (0->\(c100))",
             prefix: "absentxy",
             selectAllBeforeKey: true,
+            useBackspace: false,
             key: "雪",
+            targetQuery: "雪",
             prefixSettled: { ($0.noResults ?? "").contains("absentxy") },
             targetSettled: {
                 firstInteger(in: $0.footer) == c100
@@ -1203,7 +1432,9 @@ private func runSwitcherBench(driver: PaneDriver, web: AXUIElement, paintLogURL:
             label: "東 + '京' -> 東京 (\(c100)->\(c200))",
             prefix: "東",
             selectAllBeforeKey: false,
+            useBackspace: false,
             key: "京",
+            targetQuery: "東京",
             prefixSettled: { firstInteger(in: $0.footer) == c100 && $0.footer.contains("match") && $0.listChildCount > 0 },
             targetSettled: {
                 firstInteger(in: $0.footer) == c200
@@ -1212,22 +1443,13 @@ private func runSwitcherBench(driver: PaneDriver, web: AXUIElement, paintLogURL:
                     && ($0.firstRowText ?? "").contains("東京")
             }
         ),
-        TransitionCase(
-            name: "body_miss",
-            label: "absentxy + 'z' -> absentxyz (0->0)",
-            prefix: "absentxy",
-            selectAllBeforeKey: false,
-            key: "z",
-            prefixSettled: { ($0.noResults ?? "").contains("absentxy") && !($0.noResults ?? "").contains("absentxyz") },
-            targetSettled: { ($0.noResults ?? "").contains("absentxyz") }
-        ),
     ]
 
     func waitForPaintSample(afterSeq minSeq: Int, query: String, timeoutMs: Double = 5_000) throws -> PaintSample {
         let dl = nowMs() + timeoutMs
         while nowMs() < dl {
             let samples = readPaintSamples(from: paintLogURL)
-            if let hit = samples.first(where: { $0.seq > minSeq && $0.query == query }) {
+            if let hit = samples.first(where: { $0.seq > minSeq && $0.isOpen != true && $0.query == query }) {
                 return hit
             }
             usleep(1_000)
@@ -1238,22 +1460,17 @@ private func runSwitcherBench(driver: PaneDriver, web: AXUIElement, paintLogURL:
 
     var results: [SwitcherQueryResult] = []
     for tc in cases {
-        let targetQuery = tc.selectAllBeforeKey ? tc.key : tc.prefix + tc.key
+        let targetQuery = tc.targetQuery
         var paintSamples: [Double] = []
         var renderSamples: [Double] = []
         var raf1Samples: [Double] = []
         var axSamples: [Double] = []
         for trialIdx in 1...maxTrials {
-            // If the current switcher state already satisfies `prefixSettled` (e.g., previous case
-            // ended with the same match count), transition through a unique miss first so
-            // `setSearchPrefix` always waits for the real prefix search to complete.
             if tc.prefixSettled(driver.switcherStatus(sw)) {
                 try setSearchPrefix("absentreset", settlePred: { ($0.noResults ?? "").contains("absentreset") })
             }
             try setSearchPrefix(tc.prefix, settlePred: tc.prefixSettled)
             if tc.selectAllBeforeKey {
-                // Select all via AX range (or ⌘A fallback) and verify the full prefix is selected
-                // before posting the single replacement keystroke.
                 let wantLen = tc.prefix.utf16.count
                 var range = CFRange(location: 0, length: wantLen)
                 if let axRange = AXValueCreate(.cfRange, &range) {
@@ -1276,7 +1493,11 @@ private func runSwitcherBench(driver: PaneDriver, web: AXUIElement, paintLogURL:
             }
             let minSeq = readPaintSamples(from: paintLogURL).last?.seq ?? 0
             let t0 = nowMs()
-            driver.postUnicode(tc.key)
+            if tc.useBackspace {
+                driver.postKey(51) // Backspace
+            } else {
+                driver.postUnicode(tc.key)
+            }
             _ = try waitSwitcher(predicate: tc.targetSettled)
             let axDt = nowMs() - t0
             let paint = try waitForPaintSample(afterSeq: minSeq, query: targetQuery)
@@ -1285,7 +1506,7 @@ private func runSwitcherBench(driver: PaneDriver, web: AXUIElement, paintLogURL:
             raf1Samples.append(paint.raf1Ms)
             axSamples.append(axDt)
             if trialIdx % 5 == 0 && trialIdx < maxTrials && paint.paintMs > 1000.0 {
-                logErr("switcher \(tc.name) progress: \(trialIdx)/\(maxTrials) (paint=\(String(format: "%.0f", paint.paintMs))ms ax=\(String(format: "%.0f", axDt))ms)")
+                logErr("switcher \(tc.name) progress: \(trialIdx)/\(maxTrials) (render=\(String(format: "%.0f", paint.renderMs))ms paint=\(String(format: "%.0f", paint.paintMs))ms ax=\(String(format: "%.0f", axDt))ms)")
             }
         }
         results.append(SwitcherQueryResult(
@@ -1297,13 +1518,14 @@ private func runSwitcherBench(driver: PaneDriver, web: AXUIElement, paintLogURL:
             maxMs: paintSamples.max() ?? 0,
             renderP50Ms: median(renderSamples),
             renderP95Ms: percentile(renderSamples, 0.95),
+            renderMaxMs: renderSamples.max() ?? 0,
             raf1P50Ms: median(raf1Samples),
             raf1P95Ms: percentile(raf1Samples, 0.95),
             axP50Ms: median(axSamples),
             axP95Ms: percentile(axSamples, 0.95),
             axMaxMs: axSamples.max() ?? 0
         ))
-        logErr("switcher \(tc.name) (\(paintSamples.count) trials): paint p50=\(String(format: "%.1f", median(paintSamples)))ms p95=\(String(format: "%.1f", percentile(paintSamples, 0.95)))ms (render=\(String(format: "%.1f", median(renderSamples)))ms raf1=\(String(format: "%.1f", median(raf1Samples)))ms | ax p50=\(String(format: "%.1f", median(axSamples)))ms p95=\(String(format: "%.1f", percentile(axSamples, 0.95)))ms)")
+        logErr("switcher \(tc.name) (\(paintSamples.count) trials): render p50=\(String(format: "%.1f", median(renderSamples)))ms p95=\(String(format: "%.1f", percentile(renderSamples, 0.95)))ms (2nd-rAF p50=\(String(format: "%.1f", median(paintSamples)))ms p95=\(String(format: "%.1f", percentile(paintSamples, 0.95)))ms | ax p50=\(String(format: "%.1f", median(axSamples)))ms p95=\(String(format: "%.1f", percentile(axSamples, 0.95)))ms)")
     }
 
     // Close switcher and dismiss.
@@ -1311,9 +1533,17 @@ private func runSwitcherBench(driver: PaneDriver, web: AXUIElement, paintLogURL:
     sleepMs(100)
     _ = driver.dismiss()
 
+    let worstRenderP95 = results.map(\.renderP95Ms).max() ?? 0
     let worstP95 = results.map(\.p95Ms).max() ?? 0
     let worstAxP95 = results.map(\.axP95Ms).max() ?? 0
-    return SwitcherBenchResult(warmOpenMs: warmOpenMs, queries: results, worstP95Ms: worstP95, worstAxP95Ms: worstAxP95)
+    return SwitcherBenchResult(
+        warmOpenMs: warmOpenMs,
+        open: openResult,
+        queries: results,
+        worstRenderP95Ms: worstRenderP95,
+        worstP95Ms: worstP95,
+        worstAxP95Ms: worstAxP95
+    )
 }
 
 /// Scripted everyday session (PLAN-0.8.0.md section 7 item 3): summon, type into the open note,
@@ -1463,6 +1693,10 @@ private func cmdParked(
         switcherResult = try runSwitcherBench(driver: driver, web: web, paintLogURL: pane.paintLogURL, notes: notes, maxTrials: switcherTrials)
     }
 
+    let indexAtRest = measureIndexCacheBytes(in: pane.homeURL)
+    pane.terminateProcessOnly()
+    let indexAfterQuit = measureIndexCacheBytes(in: pane.homeURL).totalBytes
+
     try cleanupCoordinator.finishAndRestore {
         if var w = warmResult {
             w.diskVerifiedXDelta = backup.countAddedXOnDisk()
@@ -1481,6 +1715,9 @@ private func cmdParked(
         postSessionSettleSeconds: postElapsed,
         vmmapPaneFootprint: atRestVmmap,
         memory: atRestSnap,
+        indexSqliteBytes: indexAtRest.sqliteBytes,
+        indexTotalBytes: indexAtRest.totalBytes,
+        indexAfterQuitBytes: indexAfterQuit,
         warmSummon: warmResult,
         switcher: switcherResult
     ))
@@ -1612,16 +1849,33 @@ private func cmdOneMB(appURL: URL, vaultURL: URL, trials: Int) throws {
 
     let openMem = sampleMemory(rootPid: pane.pid) ?? settle.medianSnap
 
-    // Warmup one character, then time `trials` individual keystrokes using kAXNumberOfCharactersAttribute.
+    func waitForEditorKeySample(afterSeq minSeq: Int, timeoutMs: Double = 5_000) throws -> EditorKeySample {
+        let dl = nowMs() + timeoutMs
+        while nowMs() < dl {
+            let samples = readEditorKeySamples(from: pane.paintLogURL)
+            if let hit = samples.first(where: { $0.seq > minSeq }) {
+                return hit
+            }
+            usleep(1_000)
+        }
+        throw BenchError(message: "1 MiB: timed out waiting for in-page editor_key sample after seq=\(minSeq)")
+    }
+
+    // Warmup one character, then time `trials` individual keystrokes using both in-page timer and AX proxy.
     var keyTimes: [Double] = []
+    var renderTimes: [Double] = []
+    var raf1Times: [Double] = []
+    var paintTimes: [Double] = []
     for idx in 0..<(trials + 1) {
+        let minSeq = readEditorKeySamples(from: pane.paintLogURL).last?.seq ?? 0
         let before = driver.charCount(ta) ?? 0
         let kt0 = nowMs()
         driver.postKey(7) // 'x'
         var observed = false
+        var axDt = 0.0
         while nowMs() - kt0 < 5_000 {
             if (driver.charCount(ta) ?? 0) > before {
-                if idx > 0 { keyTimes.append(nowMs() - kt0) }
+                axDt = nowMs() - kt0
                 observed = true
                 break
             }
@@ -1629,6 +1883,13 @@ private func cmdOneMB(appURL: URL, vaultURL: URL, trials: Int) throws {
         }
         guard observed else {
             throw BenchError(message: "1 MiB keystroke \(idx) was not observed in AX within 5s")
+        }
+        let sample = try waitForEditorKeySample(afterSeq: minSeq)
+        if idx > 0 {
+            keyTimes.append(axDt)
+            renderTimes.append(sample.renderMs)
+            raf1Times.append(sample.raf1Ms)
+            paintTimes.append(sample.paintMs)
         }
         sleepMs(150)
     }
@@ -1650,6 +1911,13 @@ private func cmdOneMB(appURL: URL, vaultURL: URL, trials: Int) throws {
         summonWindowMs: summonWinMs,
         openMemory: openMem,
         trials: keyTimes.count,
+        renderP50Ms: median(renderTimes),
+        renderP95Ms: percentile(renderTimes, 0.95),
+        renderMaxMs: renderTimes.max() ?? 0,
+        raf1P50Ms: median(raf1Times),
+        raf1P95Ms: percentile(raf1Times, 0.95),
+        paintP50Ms: median(paintTimes),
+        paintP95Ms: percentile(paintTimes, 0.95),
         keystrokeP50Ms: median(keyTimes),
         keystrokeP95Ms: percentile(keyTimes, 0.95),
         keystrokeMaxMs: keyTimes.max() ?? 0,
