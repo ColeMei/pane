@@ -126,7 +126,13 @@ private struct SizedResult: Codable {
     var baselineMiB: Double
     var settledMiB: Double
     var initialBuildMs: Double
+    var openExistingMs: Double
     var indexBytes: Int64
+    var saveMedianMs: Double
+    var saveP95Ms: Double
+    var deleteMs: Double
+    var closeAfterDeleteMs: Double
+    var peakAfterDeleteMiB: Double
     var queries: [QueryStats]
     var warmRefreshRuns: [WarmRefreshRun]
     var warmRefreshMedianMs: Double
@@ -266,13 +272,16 @@ private func runSized(vault: URL, maxTrials: Int) {
     }
     let buildMs = nowMs() - t0
 
+    let openStart = nowMs()
     let queryIndex: SQLiteNoteIndex
     do {
         queryIndex = try SQLiteNoteIndex(vault: vault, cacheDirectory: cacheDir)
     } catch {
         fail("SQLiteNoteIndex reopen failed: \(error)")
     }
-    defer { queryIndex.close() }
+    let openExistingMs = nowMs() - openStart
+    var closedQueryIndex = false
+    defer { if !closedQueryIndex { queryIndex.close() } }
     let indexBytes = measureSQLiteBytes(at: queryIndex.dbURL)
     let settled = footprintMiB()
 
@@ -367,6 +376,44 @@ private func runSized(vault: URL, maxTrials: Int) {
         if runIdx == 0 && total > 10_000.0 { break }
     }
 
+    // Measure per-save update cost (FTS5 secure-delete 2-txn update), delete cost, and fast close
+    // after one deletion (on the temporary cache dir only — never mutating any vault file).
+    let sampleNames = (try? FileManager.default.contentsOfDirectory(atPath: vault.path))?
+        .filter { $0.hasSuffix(".md") }.sorted() ?? []
+    var saveSamples: [Double] = []
+    if let firstName = sampleNames.last,
+       let origText = try? String(contentsOf: vault.appendingPathComponent(firstName), encoding: .utf8) {
+        let baseNs = Int64(Date().timeIntervalSince1970 * 1_000_000_000.0)
+        for round in 1...10 {
+            let edited = origText + "\nbench_save_round_\(round)\n"
+            let st0 = nowMs()
+            try? queryIndex.upsertFromWrite(
+                filename: firstName,
+                text: edited,
+                size: Int64(edited.utf8.count),
+                mtimeNs: baseNs + Int64(round * 1000)
+            )
+            saveSamples.append(nowMs() - st0)
+        }
+    }
+    let saveSorted = saveSamples.sorted()
+    let saveMedianMs = median(saveSamples)
+    let saveP95Ms = percentile(saveSorted, 0.95)
+
+    var deleteMs = 0.0
+    var peakAfterDeleteMiB = footprintMiB()
+    if let delName = sampleNames.first {
+        let dt0 = nowMs()
+        try? queryIndex.forget(delName)
+        deleteMs = nowMs() - dt0
+        peakAfterDeleteMiB = max(peakAfterDeleteMiB, footprintMiB())
+    }
+    let ct0 = nowMs()
+    queryIndex.close()
+    closedQueryIndex = true
+    let closeAfterDeleteMs = nowMs() - ct0
+    peakAfterDeleteMiB = max(peakAfterDeleteMiB, footprintMiB())
+
     emitJSON(SizedResult(
         kind: "panekit_sized",
         vault: vault.lastPathComponent,
@@ -374,7 +421,13 @@ private func runSized(vault: URL, maxTrials: Int) {
         baselineMiB: baseline,
         settledMiB: settled,
         initialBuildMs: buildMs,
+        openExistingMs: openExistingMs,
         indexBytes: indexBytes,
+        saveMedianMs: saveMedianMs,
+        saveP95Ms: saveP95Ms,
+        deleteMs: deleteMs,
+        closeAfterDeleteMs: closeAfterDeleteMs,
+        peakAfterDeleteMiB: peakAfterDeleteMiB,
         queries: queryStats,
         warmRefreshRuns: warmRuns,
         warmRefreshMedianMs: median(warmRuns.map(\.refreshMs)),

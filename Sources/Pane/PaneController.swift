@@ -1566,7 +1566,7 @@ final class PaneController: NSObject {
     func reconcileProgress(indexed: Int, total: Int) {
         guard switcherIsOpen, !switcherShowsDeleted else { return }
         let now = ProcessInfo.processInfo.systemUptime
-        if indexed < total, now - lastReconcileSwitcherRefresh < 0.25 {
+        if now - lastReconcileSwitcherRefresh < 0.25 {
             return
         }
         lastReconcileSwitcherRefresh = now

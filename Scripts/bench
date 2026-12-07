@@ -375,7 +375,7 @@ def print_summary(results: dict) -> None:
     pk_sized = results.get("panekit", {}).get("sized", [])
     if pk_sized:
         print("\n[1] PaneKit (-O, SQLite index, fresh process per vault)")
-        hdr = f"{'Vault':<10} {'Build':>8} {'Disk':>8} {'Mem':>7} {'Empty':>6} {'Title':>6} {'All':>6} {'ASCII':>6} {'q(1L)':>6} {'j(1M)':>6} {'qu':>6} {'jq':>6} {'雪':>6} {'東京':>6} {'Miss':>6} {'WarmRec':>8}"
+        hdr = f"{'Vault':<10} {'Build':>8} {'Open':>6} {'Save':>6} {'Del':>6} {'Close':>6} {'Disk':>7} {'Mem':>7} {'Empty':>6} {'Title':>6} {'All':>6} {'ASCII':>6} {'q(1L)':>6} {'j(1M)':>6} {'qu':>6} {'jq':>6} {'雪':>6} {'東京':>6} {'Miss':>6} {'WarmRec':>8}"
         print(hdr)
         print("-" * len(hdr))
         for r in pk_sized:
@@ -385,7 +385,11 @@ def print_summary(results: dict) -> None:
             print(
                 f"{r['vault']:<10} "
                 f"{fmt_ms(r['initialBuildMs']):>8} "
-                f"{disk_str:>8} "
+                f"{fmt_ms(r.get('openExistingMs')):>6} "
+                f"{fmt_ms(r.get('saveMedianMs')):>6} "
+                f"{fmt_ms(r.get('deleteMs')):>6} "
+                f"{fmt_ms(r.get('closeAfterDeleteMs')):>6} "
+                f"{disk_str:>7} "
                 f"{fmt_mib(r['settledMiB']):>7} "
                 f"{fmt_ms(qmap.get('')):>6} "
                 f"{fmt_ms(qmap.get('zephyrk') or qmap.get('系统架构')):>6} "
@@ -449,14 +453,33 @@ def print_summary(results: dict) -> None:
                 after = (r.get("indexAfterQuitBytes") or 0) / 1_048_576.0
                 print(f"    {name:<8} at-rest: sqlite={sq:.2f} MiB (all={tot:.2f} MiB)  |  after-quit={after:.2f} MiB")
 
-    # 3. Cold launch to usable ⌘P
+    # 3. Cold launch to usable ⌘P (first launch with no index + ordinary launch with existing index)
     app_cold = results.get("app", {}).get("cold_switcher", {})
-    if app_cold:
+    app_cold_existing = results.get("app", {}).get("cold_existing", {})
+    if app_cold or app_cold_existing:
         print(f"\n[3] {app_label} cold launch to usable ⌘P")
-        for name in sorted(app_cold.keys(), key=lambda k: app_cold[k]["notes"]):
-            r = app_cold[name]
-            runs_str = ", ".join(fmt_ms(s["switcherUsableMs"]) for s in r["runs"])
-            print(f"  {name:<8} median={fmt_ms(r['medianUsableMs'])}  max={fmt_ms(r['maxUsableMs'])}  (runs: {runs_str})")
+        for name in sorted(set(app_cold.keys()) | set(app_cold_existing.keys()),
+                           key=lambda k: (app_cold.get(k) or app_cold_existing[k])["notes"]):
+            if name in app_cold:
+                r = app_cold[name]
+                runs_str = ", ".join(fmt_ms(s["switcherUsableMs"]) for s in r["runs"])
+                print(f"  {name:<8} no-index       median={fmt_ms(r['medianUsableMs'])}  max={fmt_ms(r['maxUsableMs'])}  (runs: {runs_str})")
+            if name in app_cold_existing:
+                r = app_cold_existing[name]
+                runs_str = ", ".join(fmt_ms(s["switcherUsableMs"]) for s in r["runs"])
+                print(f"  {name:<8} existing-index median={fmt_ms(r['medianUsableMs'])}  max={fmt_ms(r['maxUsableMs'])}  (runs: {runs_str})")
+
+    app_quit_del = results.get("app", {}).get("quit_after_delete", {})
+    if app_quit_del:
+        print(f"\n[3b] {app_label} quit after one deletion (⌃X -> ⌘Q)")
+        for name in sorted(app_quit_del.keys(), key=lambda k: app_quit_del[k]["notes"]):
+            r = app_quit_del[name]
+            print(
+                f"  {name:<8} quit={fmt_ms(r['quitMs'])}  |  "
+                f"Pane={fmt_mib(r['paneBeforeQuitMiB'])} -> peak {fmt_mib(r['peakPaneMiB'])}  "
+                f"(4-proc peak={fmt_mib(r['peakFourProcMiB'])})  |  "
+                f"canaryCleared={r['canaryClearedAfterQuit']}"
+            )
 
     # 4. Warm summon
     warm_rows = [(k, v["warmSummon"]) for k, v in app_parked.items() if v.get("warmSummon")]
@@ -631,14 +654,24 @@ def print_summary(results: dict) -> None:
         custom_status=op10k_status,
     )
 
+    c10k_existing = app_cold_existing.get("v10000")
     cold10k_ms = c10k["medianUsableMs"] if c10k else None
     row(
-        "Cold launch to usable ⌘P (10k)",
+        "Cold launch to usable ⌘P (10k, no-idx)",
         "<= 1.00 s",
         fmt_ms(cold10k_ms),
         None,
         custom_status=gate_status((cold10k_ms <= 1000.0) if cold10k_ms is not None else None),
     )
+    if c10k_existing:
+        cold10k_ex_ms = c10k_existing["medianUsableMs"]
+        row(
+            "Cold launch to usable ⌘P (10k, warm-idx)",
+            "<= 1.00 s",
+            fmt_ms(cold10k_ex_ms),
+            None,
+            custom_status=gate_status(cold10k_ex_ms <= 1000.0),
+        )
 
     w200 = p200.get("warmSummon") if p200 else None
     w10k = p10k.get("warmSummon") if p10k else None
@@ -785,7 +818,7 @@ def main() -> None:
         "post_settle_s": args.post_settle_s,
         "low_power_mode": detect_low_power_mode(),
         "panekit": {"sized": [], "one_mb": None},
-        "app": {"parked": {}, "cold_switcher": {}, "one_mb": None},
+        "app": {"parked": {}, "cold_switcher": {}, "cold_existing": {}, "quit_after_delete": {}, "one_mb": None},
     }
 
     # 2. PaneKit (-O) micro-benchmarks (isolated temp HOME/CFFIXED_USER_HOME per vault)
@@ -861,11 +894,11 @@ def main() -> None:
             print(f"  -> parked + session({args.post_settle_s}s){' + warm-summon + ⌘P' if n in (200, 10000) else ''} on {v.name}...", flush=True)
             results["app"]["parked"][v.name] = run_json(cmd)
 
-        # Cold launch to usable ⌘P
-        say(f"Running {results['app_build_short']} cold launch to usable ⌘P")
+        # Cold launch to usable ⌘P (no index + existing index)
+        say(f"Running {results['app_build_short']} cold launch to usable ⌘P (no-index and existing-index)")
         for n in [s for s in (200, 2000, 10000) if s in sizes]:
             v = vault_root / f"v{n}"
-            print(f"  -> cold-switcher on {v.name} ({args.cold_runs} runs)...", flush=True)
+            print(f"  -> cold-switcher (no-index) on {v.name} ({args.cold_runs} runs)...", flush=True)
             results["app"]["cold_switcher"][v.name] = run_json([
                 str(app_bin),
                 "cold-switcher",
@@ -875,6 +908,32 @@ def main() -> None:
                 str(v),
                 "--runs",
                 str(args.cold_runs),
+            ])
+            print(f"  -> cold-switcher (existing-index) on {v.name} ({args.cold_runs} runs)...", flush=True)
+            results["app"]["cold_existing"][v.name] = run_json([
+                str(app_bin),
+                "cold-switcher",
+                "--existing-index",
+                "--app",
+                str(target_app),
+                "--vault",
+                str(v),
+                "--runs",
+                str(args.cold_runs),
+            ])
+
+        # Quit after one deletion (⌃X -> ⌘Q time and peak memory)
+        say(f"Running {results['app_build_short']} quit after one deletion benchmark")
+        for n in [s for s in (200, 10000) if s in sizes]:
+            v = vault_root / f"v{n}"
+            print(f"  -> quit-after-delete on {v.name}...", flush=True)
+            results["app"]["quit_after_delete"][v.name] = run_json([
+                str(app_bin),
+                "quit-after-delete",
+                "--app",
+                str(target_app),
+                "--vault",
+                str(v),
             ])
 
         # 1 MiB note

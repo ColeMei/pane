@@ -16,6 +16,7 @@
 import Cocoa
 import Darwin
 import ApplicationServices
+import SQLite3
 
 // Coordinate shutdown and fixture restoration on both normal exit and SIGINT/SIGTERM so
 // interrupting a run during a 60 s wait or query loop never leaves an orphan app or edited note.
@@ -397,6 +398,12 @@ private func collectHostEnv() -> HostEnv {
 
 // MARK: - Isolated debug Pane instance
 
+private func isProcessAlive(_ pid: pid_t) -> Bool {
+    guard pid > 0 else { return false }
+    if kill(pid, 0) == 0 { return true }
+    return errno == EPERM
+}
+
 private func runTool(_ path: String, _ args: [String]) throws {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: path)
@@ -517,16 +524,21 @@ private final class IsolatedPane {
         if pid > 0 {
             if let app = NSRunningApplication(processIdentifier: pid) {
                 app.terminate()
-                let deadline = nowMs() + 3000
-                while !app.isTerminated && nowMs() < deadline { usleep(20_000) }
-                if !app.isTerminated {
+                let deadline = nowMs() + 5_000
+                while isProcessAlive(pid) && nowMs() < deadline { usleep(10_000) }
+                if isProcessAlive(pid) {
                     kill(pid, SIGKILL)
-                    usleep(100_000)
+                    let killDl = nowMs() + 1_000
+                    while isProcessAlive(pid) && nowMs() < killDl { usleep(10_000) }
                 }
             } else {
                 kill(pid, SIGTERM)
-                usleep(200_000)
-                kill(pid, SIGKILL)
+                let deadline = nowMs() + 2_000
+                while isProcessAlive(pid) && nowMs() < deadline { usleep(10_000) }
+                if isProcessAlive(pid) {
+                    kill(pid, SIGKILL)
+                    usleep(100_000)
+                }
             }
             // Wait briefly for WebKit XPC helpers to wind down.
             usleep(200_000)
@@ -1010,9 +1022,22 @@ private struct ColdSwitcherResult: Codable {
     var kind: String
     var vault: String
     var notes: Int
+    var existingIndex: Bool
     var runs: [ColdRunSample]
     var medianUsableMs: Double
     var maxUsableMs: Double
+}
+
+private struct QuitAfterDeleteResult: Codable {
+    var kind: String
+    var vault: String
+    var notes: Int
+    var paneBeforeQuitMiB: Double
+    var peakPaneMiB: Double
+    var peakFourProcMiB: Double
+    var quitMs: Double
+    var canaryClearedAfterQuit: Bool
+    var indexAfterQuitBytes: Int64
 }
 
 private struct OneMBAppResult: Codable {
@@ -1723,7 +1748,77 @@ private func cmdParked(
     ))
 }
 
-private func cmdColdSwitcher(appURL: URL, vaultURL: URL, runs: Int) throws {
+private func sqliteIndexedCount(at dbURL: URL, immutable: Bool = false) -> Int {
+    var db: OpaquePointer?
+    let path: String
+    let flags: Int32
+    if immutable {
+        path = "file:" + dbURL.path + "?immutable=1"
+        flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_URI
+    } else {
+        path = dbURL.path
+        flags = SQLITE_OPEN_READONLY
+    }
+    guard sqlite3_open_v2(path, &db, flags, nil) == SQLITE_OK, let db else {
+        if let db { sqlite3_close_v2(db) }
+        return -1
+    }
+    defer { sqlite3_close_v2(db) }
+    var stmt: OpaquePointer?
+    var count = -1
+    if sqlite3_prepare_v2(db, "SELECT count(*) FROM notes WHERE indexed = 1", -1, &stmt, nil) == SQLITE_OK,
+       let stmt {
+        if sqlite3_step(stmt) == SQLITE_ROW {
+            count = Int(sqlite3_column_int(stmt, 0))
+        }
+        sqlite3_finalize(stmt)
+    }
+    return count
+}
+
+private func walFileSize(for dbURL: URL) -> Int64 {
+    var st = stat()
+    if lstat(dbURL.path + "-wal", &st) == 0 {
+        return st.st_size
+    }
+    return 0
+}
+
+private func waitForFullSQLiteIndex(
+    in homeURL: URL,
+    expectedIndexed: Int,
+    waitForWalTruncate: Bool = false,
+    timeoutS: Double = 180.0
+) throws -> URL {
+    let caches = homeURL.appendingPathComponent("Library/Caches/Pane (Debug)")
+    let deadline = nowMs() + timeoutS * 1000.0
+    var reachedFullAt: Double? = nil
+    while nowMs() < deadline {
+        if let names = try? FileManager.default.contentsOfDirectory(atPath: caches.path),
+           let sqliteName = names.first(where: { $0.hasPrefix("index-") && $0.hasSuffix(".sqlite") }) {
+            let dbURL = caches.appendingPathComponent(sqliteName)
+            let count = sqliteIndexedCount(at: dbURL)
+            if count >= expectedIndexed {
+                if !waitForWalTruncate {
+                    return dbURL
+                }
+                if reachedFullAt == nil {
+                    reachedFullAt = nowMs()
+                }
+                // After a bulk build (>= 200 writes), stepReconcile runs optimizeFTS + WAL truncate;
+                // wait until -wal is truncated to 0 bytes (or 5 s after reaching full count if
+                // writes < 200 and no optimize/truncate runs until close).
+                if walFileSize(for: dbURL) == 0 || (nowMs() - (reachedFullAt ?? nowMs())) > 5_000 {
+                    return dbURL
+                }
+            }
+        }
+        usleep(100_000)
+    }
+    throw BenchError(message: "timed out waiting for SQLite index to reach \(expectedIndexed) indexed notes in \(caches.path)")
+}
+
+private func cmdColdSwitcher(appURL: URL, vaultURL: URL, runs: Int, existingIndex: Bool) throws {
     assertScratchApp(appURL)
     assertSafeVault(vaultURL)
     let manifestURL = vaultURL.appendingPathComponent(".bench-manifest.json")
@@ -1733,16 +1828,63 @@ private func cmdColdSwitcher(appURL: URL, vaultURL: URL, runs: Int) throws {
         throw BenchError(message: "missing .bench-manifest.json in \(vaultURL.path)")
     }
 
+    // When measuring ordinary launch with an existing index, build one clean finalized SQLite cache
+    // first, then copy it into each fresh IsolatedPane before launching.
+    var seedDir: URL? = nil
+    var seedSqliteName: String? = nil
+    defer {
+        if let seedDir { try? FileManager.default.removeItem(at: seedDir) }
+    }
+    if existingIndex {
+        logErr("pre-warming existing SQLite index on v\(notes)...")
+        let warm = try IsolatedPane(sourceApp: appURL, vault: vaultURL, tag: "seed-\(notes)")
+        cleanupCoordinator.register(pane: warm)
+        _ = try warm.launch()
+        let dbURL = try waitForFullSQLiteIndex(
+            in: warm.homeURL,
+            expectedIndexed: notes,
+            waitForWalTruncate: true,
+            timeoutS: 180.0
+        )
+        warm.terminateProcessOnly()
+        let sDir = URL(fileURLWithPath: "/tmp/pane-bench-seed-\(getpid())-\(notes)-\(UInt32.random(in: 1000...9999))")
+        try FileManager.default.createDirectory(at: sDir, withIntermediateDirectories: true)
+        let seedFile = sDir.appendingPathComponent(dbURL.lastPathComponent)
+        try FileManager.default.copyItem(at: dbURL, to: seedFile)
+        let verifiedCount = sqliteIndexedCount(at: seedFile, immutable: true)
+        guard verifiedCount == notes else {
+            throw BenchError(message: "pre-warmed seed SQLite has \(verifiedCount)/\(notes) indexed rows after clean quit")
+        }
+        var st = stat()
+        let seedMiB = lstat(seedFile.path, &st) == 0 ? Double(st.st_size) / (1024.0 * 1024.0) : 0
+        logErr(String(format: "pre-warmed seed SQLite verified: %d/%d indexed (%.1f MiB)", verifiedCount, notes, seedMiB))
+        seedDir = sDir
+        seedSqliteName = dbURL.lastPathComponent
+        try cleanupCoordinator.finishAndRestore()
+        sleepMs(300)
+    }
+
+    let modeLabel = existingIndex ? "existing-index" : "no-index"
     var samples: [ColdRunSample] = []
     for r in 1...runs {
-        let pane = try IsolatedPane(sourceApp: appURL, vault: vaultURL, tag: "cold-\(notes)-r\(r)")
+        let pane = try IsolatedPane(sourceApp: appURL, vault: vaultURL, tag: "cold-\(existingIndex ? "warm" : "new")-\(notes)-r\(r)")
         cleanupCoordinator.register(pane: pane)
         defer { cleanupCoordinator.cleanupBestEffort() }
+
+        if existingIndex, let seedDir, let seedSqliteName {
+            let cachesDir = pane.homeURL.appendingPathComponent("Library/Caches/Pane (Debug)")
+            try FileManager.default.createDirectory(at: cachesDir, withIntermediateDirectories: true)
+            try FileManager.default.copyItem(
+                at: seedDir.appendingPathComponent(seedSqliteName),
+                to: cachesDir.appendingPathComponent(seedSqliteName)
+            )
+        }
+
         let (launchStart, pidReady) = try pane.launch()
 
         let driver = PaneDriver(pane: pane)
         guard let web = driver.waitForWebArea(timeoutMs: 60_000) else {
-            throw BenchError(message: "cold launch: AXWebArea did not appear")
+            throw BenchError(message: "cold launch (\(modeLabel)): AXWebArea did not appear")
         }
         let webReady = nowMs() - launchStart
 
@@ -1760,7 +1902,7 @@ private func cmdColdSwitcher(appURL: URL, vaultURL: URL, runs: Int) throws {
             sleepMs(100)
         }
         guard winUp >= 0 else {
-            throw BenchError(message: "cold launch: pane did not summon")
+            throw BenchError(message: "cold launch (\(modeLabel)): pane did not summon")
         }
 
         // Give focus a beat to settle after the window appears, then send ⌘P once per launch
@@ -1785,7 +1927,7 @@ private func cmdColdSwitcher(appURL: URL, vaultURL: URL, runs: Int) throws {
             usleep(2_000)
         }
         try cleanupCoordinator.finishAndRestore()
-        guard usableMs >= 0 else { throw BenchError(message: "cold launch: ⌘P never became usable within 120s") }
+        guard usableMs >= 0 else { throw BenchError(message: "cold launch (\(modeLabel)): ⌘P never became usable within 120s") }
 
         samples.append(ColdRunSample(
             pidReadyMs: pidReady,
@@ -1794,18 +1936,141 @@ private func cmdColdSwitcher(appURL: URL, vaultURL: URL, runs: Int) throws {
             switcherUsableMs: usableMs,
             footer: footerText
         ))
-        logErr(String(format: "cold launch v%d run %d/%d: usable ⌘P in %.0f ms (pid=%.0f web=%.0f win=%.0f | %@)",
-                      notes, r, runs, usableMs, pidReady, webReady, winUp, footerText))
+        logErr(String(format: "cold launch (%@) v%d run %d/%d: usable ⌘P in %.0f ms (pid=%.0f web=%.0f win=%.0f | %@)",
+                      modeLabel, notes, r, runs, usableMs, pidReady, webReady, winUp, footerText))
         sleepMs(500)
     }
 
     emitJSON(ColdSwitcherResult(
-        kind: "app_cold_switcher",
+        kind: existingIndex ? "app_cold_existing" : "app_cold_switcher",
         vault: vaultURL.lastPathComponent,
         notes: notes,
+        existingIndex: existingIndex,
         runs: samples,
         medianUsableMs: median(samples.map(\.switcherUsableMs)),
         maxUsableMs: samples.map(\.switcherUsableMs).max() ?? 0
+    ))
+}
+
+private func cmdQuitAfterDelete(appURL: URL, vaultURL: URL) throws {
+    assertScratchApp(appURL)
+    assertSafeVault(vaultURL)
+    let manifestURL = vaultURL.appendingPathComponent(".bench-manifest.json")
+    guard let d = try? Data(contentsOf: manifestURL),
+          let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+          let notes = j["notes"] as? Int else {
+        throw BenchError(message: "missing .bench-manifest.json in \(vaultURL.path)")
+    }
+
+    // Inject one newest canary note inside the scratch bench vault (never mutating existing notes)
+    // so Pane opens it automatically on summon and ⌃X deletes it through the full UI + SQLite path.
+    let canaryName = "2029-12-31-2359-bench-del-canary.md"
+    let canaryToken = "BENCH_QUIT_DEL_CANARY_887766"
+    let canaryURL = vaultURL.appendingPathComponent(canaryName)
+    let canaryText = "# Bench Delete Canary\n\n\(canaryToken) paragraph text to verify delete-time removal.\n"
+    try Data(canaryText.utf8).write(to: canaryURL, options: .atomic)
+    defer { try? FileManager.default.removeItem(at: canaryURL) }
+
+    let pane = try IsolatedPane(sourceApp: appURL, vault: vaultURL, tag: "quitdel-\(notes)")
+    cleanupCoordinator.register(pane: pane)
+    defer { cleanupCoordinator.cleanupBestEffort() }
+    _ = try pane.launch()
+
+    logErr("quit-after-delete v\(notes): waiting for full SQLite index (\(notes + 1) notes)...")
+    let dbURL = try waitForFullSQLiteIndex(
+        in: pane.homeURL,
+        expectedIndexed: notes + 1,
+        waitForWalTruncate: true,
+        timeoutS: 180.0
+    )
+    sleepMs(200)
+
+    let driver = PaneDriver(pane: pane)
+    guard let web = driver.waitForWebArea(timeoutMs: 30_000) else {
+        throw BenchError(message: "quit-after-delete: AXWebArea did not become ready")
+    }
+
+    // Summon pane -> newest note (our canary) loads -> press ⌃X to delete it.
+    driver.postHotkey(holdMs: 30)
+    let sumDl = nowMs() + 10_000
+    while !driver.paneUp() && nowMs() < sumDl { usleep(1_000) }
+    guard driver.paneUp() else { throw BenchError(message: "quit-after-delete: pane did not summon") }
+
+    let taDl = nowMs() + 15_000
+    var loaded = false
+    while nowMs() < taDl {
+        if let ta = driver.textArea(in: driver.webArea() ?? web),
+           let val = driver.attr(ta, kAXValueAttribute) as? String,
+           val.contains(canaryToken) {
+            loaded = true
+            break
+        }
+        usleep(10_000)
+    }
+    guard loaded else { throw BenchError(message: "quit-after-delete: canary note did not load in editor") }
+    sleepMs(200)
+
+    // Delete via ⌃X (virtual key 7 = 'x' + Control).
+    driver.postKey(7, .maskControl)
+    let delDl = nowMs() + 10_000
+    while FileManager.default.fileExists(atPath: canaryURL.path) && nowMs() < delDl {
+        usleep(10_000)
+    }
+    guard !FileManager.default.fileExists(atPath: canaryURL.path) else {
+        throw BenchError(message: "quit-after-delete: ⌃X did not delete canary note from vault")
+    }
+    // Wait briefly for Layer 1 `SQLiteNoteIndex.forget` + WAL truncate to finish on `indexQueue`.
+    sleepMs(600)
+
+    let beforeSnap = sampleMemory(rootPid: pane.pid)
+    let paneBefore = beforeSnap?.paneMiB ?? 0
+    var peakPane = paneBefore
+    var peakFour = beforeSnap?.fourProcessMiB ?? 0
+
+    let targetPid = pane.pid
+    guard let running = NSRunningApplication(processIdentifier: targetPid) else {
+        throw BenchError(message: "quit-after-delete: Pane pid \(targetPid) not found")
+    }
+    let q0 = nowMs()
+    running.terminate()
+    let qDl = q0 + 10_000
+    while isProcessAlive(targetPid) && nowMs() < qDl {
+        if let s = sampleMemory(rootPid: targetPid) {
+            peakPane = max(peakPane, s.paneMiB)
+            peakFour = max(peakFour, s.fourProcessMiB)
+        }
+        usleep(2_000)
+    }
+    let quitMs = nowMs() - q0
+    guard !isProcessAlive(targetPid) else {
+        throw BenchError(message: "quit-after-delete: Pane did not terminate within 10s")
+    }
+
+    // Verify deleted canary text is absent from `.sqlite`, `-wal`, `-shm` after quit.
+    let needle = Data(canaryToken.utf8)
+    var foundCanary = false
+    for suffix in ["", "-wal", "-shm"] {
+        if let data = try? Data(contentsOf: URL(fileURLWithPath: dbURL.path + suffix)),
+           data.range(of: needle) != nil {
+            foundCanary = true
+        }
+    }
+    let afterQuitBytes = measureIndexCacheBytes(in: pane.homeURL).totalBytes
+    try cleanupCoordinator.finishAndRestore()
+
+    logErr(String(format: "quit-after-delete v%d: quit=%.1f ms | Pane %.1f -> peak %.1f MiB (4-proc peak %.1f MiB) | canaryCleared=%@",
+                  notes, quitMs, paneBefore, peakPane, peakFour, "\(!foundCanary)"))
+
+    emitJSON(QuitAfterDeleteResult(
+        kind: "app_quit_after_delete",
+        vault: vaultURL.lastPathComponent,
+        notes: notes,
+        paneBeforeQuitMiB: paneBefore,
+        peakPaneMiB: peakPane,
+        peakFourProcMiB: peakFour,
+        quitMs: quitMs,
+        canaryClearedAfterQuit: !foundCanary,
+        indexAfterQuitBytes: afterQuitBytes
     ))
 }
 
@@ -1956,6 +2221,7 @@ struct AppBenchMain {
         var switcherTrials = 20
         var runs = 3
         var trials = 20
+        var existingIndex = false
 
         var i = 1
         while i < args.count {
@@ -1971,6 +2237,7 @@ struct AppBenchMain {
             case "--switcher-trials": i += 1; switcherTrials = Int(args[i]) ?? 20
             case "--runs": i += 1; runs = Int(args[i]) ?? 3
             case "--trials": i += 1; trials = Int(args[i]) ?? 20
+            case "--existing-index": existingIndex = true
             default: fail("unknown option: \(args[i])")
             }
             i += 1
@@ -1997,7 +2264,9 @@ struct AppBenchMain {
                     switcherTrials: switcherTrials
                 )
             case "cold-switcher":
-                try cmdColdSwitcher(appURL: appURL, vaultURL: vaultURL, runs: runs)
+                try cmdColdSwitcher(appURL: appURL, vaultURL: vaultURL, runs: runs, existingIndex: existingIndex)
+            case "quit-after-delete":
+                try cmdQuitAfterDelete(appURL: appURL, vaultURL: vaultURL)
             case "one-mb":
                 try cmdOneMB(appURL: appURL, vaultURL: vaultURL, trials: trials)
             default:

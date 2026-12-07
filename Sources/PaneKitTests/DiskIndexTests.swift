@@ -614,5 +614,233 @@ func runDiskIndexTests() {
                 idx.close()
             }
         }
+
+        // After step 3 item 1 (2026-12-07): launch skips whole-file `quick_check`, and runtime
+        // SQLITE_CORRUPT on a query or write silently drops and rebuilds the index.
+        Check.test("open skips whole-file quick_check and rebuilds when query or write hits corruption (227)") {
+            MainActor.assumeIsolated {
+                func corruptTablePage(dbURL: URL, table: String) -> Bool {
+                    var handle: OpaquePointer?
+                    guard sqlite3_open_v2(dbURL.path, &handle, SQLITE_OPEN_READONLY, nil) == SQLITE_OK,
+                          let db = handle else { return false }
+                    defer { sqlite3_close_v2(db) }
+                    func queryInt(_ sql: String) -> Int? {
+                        var stmt: OpaquePointer?
+                        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return nil }
+                        defer { sqlite3_finalize(stmt) }
+                        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+                        return Int(sqlite3_column_int(stmt, 0))
+                    }
+                    guard let pageSize = queryInt("PRAGMA page_size;"),
+                          let rootPage = queryInt("SELECT rootpage FROM sqlite_master WHERE name = '\(table)' LIMIT 1;"),
+                          rootPage > 1 else { return false }
+                    sqlite3_close_v2(db)
+                    handle = nil
+
+                    guard let fh = try? FileHandle(forUpdating: dbURL) else { return false }
+                    defer { try? fh.close() }
+                    let offset = UInt64((rootPage - 1) * pageSize)
+                    fh.seek(toFileOffset: offset)
+                    // Overwrite the B-tree page header & interior bytes with invalid values so
+                    // SQLite reports SQLITE_CORRUPT as soon as `table` is read or written.
+                    fh.write(Data(repeating: 0xFF, count: min(512, pageSize)))
+                    return true
+                }
+
+                let vault = makeDiskTestDir("pane-corrupt-vault")
+                let cache = makeDiskTestDir("pane-corrupt-cache")
+                let deleted = makeDiskTestDir("pane-corrupt-del")
+                for i in 1...60 {
+                    let name = String(format: "2026-12-07-%04d-corrupt-%03d.md", i, i)
+                    let body = "# Corrupt Test \(i)\n\n" + String(repeating: "shared paragraph text ", count: 20)
+                        + " unique_corrupt_token_\(i)\n"
+                    _ = try? VaultIO.write(text: body, to: vault.appendingPathComponent(name), expectedHash: nil)
+                }
+
+                let s0 = VaultService(vault: vault, deletedStore: deleted, cacheDirectory: cache)
+                Check.expect(runReconcileAndWait(s0), "initial build succeeded")
+                s0.shutdown()
+
+                // Reconciling an unchanged existing index must not spam onProgress across verify batches (227).
+                let sUnchanged = VaultService(
+                    vault: vault, deletedStore: deleted, cacheDirectory: cache, reconcileBatchSize: 10
+                )
+                var unchangedProgressCalls = 0
+                var unchangedDone = false
+                sUnchanged.startBackgroundReconcile(
+                    onProgress: { _, _ in unchangedProgressCalls += 1 },
+                    completion: { ok in unchangedDone = ok }
+                )
+                Check.expect(waitDiskMain(until: { unchangedDone }), "unchanged existing-index reconcile finished")
+                Check.equal(unchangedProgressCalls, 0, "unchanged existing-index verify batches emit zero progress spam")
+                sUnchanged.shutdown()
+
+                let dbURL = SQLiteNoteIndex.cacheURL(for: vault, in: cache)
+                Check.expect(corruptTablePage(dbURL: dbURL, table: "notes_fts_data"), "corrupted notes_fts_data root page")
+
+                // 1. Opening directly must NOT wipe the DB via whole-file `quick_check`:
+                //    page 1 (`user_version`, `sqlite_master`) and `notes` metadata are intact.
+                let opened = try! SQLiteNoteIndex(vault: vault, cacheDirectory: cache)
+                Check.equal(opened.totalNotes, 60, "open skipped whole-file quick_check and kept metadata")
+                Check.equal(opened.indexedNotes, 60, "existing metadata loaded immediately at open")
+                opened.close()
+
+                // 2. Runtime corruption on a QUERY triggers automatic rebuild + reconcile.
+                let s1 = VaultService(vault: vault, deletedStore: deleted, cacheDirectory: cache)
+                var gen1 = 1
+                // First query hits SQLITE_CORRUPT on `notes_fts_data` and triggers rebuild + reconcile.
+                let firstQuery = runQueryAndWait(s1, query: "unique_corrupt_token_42", generation: gen1)
+                Check.expect(firstQuery != nil, "query hitting corruption still returns cleanly")
+                let recoveredAfterQuery = waitDiskMain(timeout: 5.0) {
+                    gen1 += 1
+                    return runQueryAndWait(s1, query: "unique_corrupt_token_42", generation: gen1)?.totalMatches == 1
+                }
+                Check.expect(recoveredAfterQuery, "query hitting SQLITE_CORRUPT silently rebuilt index from disk")
+                s1.shutdown()
+
+                // 3. Runtime corruption on a WRITE triggers automatic rebuild + keeps the new save + reconciles vault.
+                Check.expect(corruptTablePage(dbURL: dbURL, table: "notes_fts_data"), "re-corrupted notes_fts_data root page")
+                let s2 = VaultService(vault: vault, deletedStore: deleted, cacheDirectory: cache)
+                var createdOK = false
+                s2.create(text: "# Saved After Corrupt\n\nsave_after_corrupt_token\n") { res in
+                    if case .success = res { createdOK = true }
+                }
+                Check.expect(waitDiskMain(until: { createdOK }), "save succeeded despite corrupt index")
+                var gen2 = 0
+                let recoveredAfterWrite = waitDiskMain(timeout: 5.0) {
+                    gen2 += 1
+                    let hasNew = runQueryAndWait(s2, query: "save_after_corrupt_token", generation: gen2)?.totalMatches == 1
+                    gen2 += 1
+                    let hasOld = runQueryAndWait(s2, query: "unique_corrupt_token_42", generation: gen2)?.totalMatches == 1
+                    return hasNew && hasOld
+                }
+                Check.expect(recoveredAfterWrite, "write hitting SQLITE_CORRUPT rebuilt index and kept both new and existing notes")
+                s2.shutdown()
+            }
+        }
+
+        // After step 3 item 2 (2026-12-07): deleted and overwritten note text is purged at delete/update
+        // time via FTS5 secure-delete + WAL truncate, with no VACUUM/optimize or `needs_purge` at quit.
+        Check.test("deleted and overwritten text leaves index files at delete time without quit VACUUM (227)") {
+            MainActor.assumeIsolated {
+                let vault = makeDiskTestDir("pane-deltime-vault")
+                let cache = makeDiskTestDir("pane-deltime-cache")
+                let deleted = makeDiskTestDir("pane-deltime-del")
+
+                let delCanary = "DELTIME_CANARY_991122"
+                let renOldCanary = "RENAME_OLD_CANARY_443322"
+                let delName = "2026-12-07-1200-deltime.md"
+                let renName = "2026-12-07-1201-renold.md"
+                let poslistName = "2026-12-07-1202-poslist.md"
+
+                for i in 1...120 {
+                    let name = String(format: "2026-12-07-%04d-filler-%03d.md", i, i)
+                    let body = "# Filler \(i)\n\n" + String(repeating: "common body prose ", count: 12) + "\n"
+                    _ = try? VaultIO.write(text: body, to: vault.appendingPathComponent(name), expectedHash: nil)
+                }
+                _ = try? VaultIO.write(
+                    text: "# Delete Me\n\n\(delCanary)\n",
+                    to: vault.appendingPathComponent(delName),
+                    expectedHash: nil
+                )
+                _ = try? VaultIO.write(
+                    text: "# Old Title\n\n\(renOldCanary)\n",
+                    to: vault.appendingPathComponent(renName),
+                    expectedHash: nil
+                )
+                // Also include a note whose repeated trigram has a 128-191 byte position list
+                // (guards against SQLite bug e86d303796 + detail=none bug e1f939f473 across edits).
+                let filler = String(repeating: "abcdef ", count: 4)
+                let posV1 = "# Poslist\n\n" + (0..<70).map { _ in "xyz " + filler }.joined() + "\n"
+                _ = try? VaultIO.write(text: posV1, to: vault.appendingPathComponent(poslistName), expectedHash: nil)
+
+                let s1 = VaultService(vault: vault, deletedStore: deleted, cacheDirectory: cache)
+                Check.expect(runReconcileAndWait(s1), "initial reconcile succeeded")
+
+                // Delete `delName` and rename/rewrite `renName` + edit `poslistName` repeatedly.
+                var delDone = false
+                s1.delete(delName) { _ in delDone = true }
+                Check.expect(waitDiskMain(until: { delDone }), "delete completed")
+
+                var renDone = false
+                s1.rename(renName, to: "2026-12-07-1201-rennew.md", text: "# Old Title\n\n\(renOldCanary)\n") { _ in
+                    renDone = true
+                }
+                Check.expect(waitDiskMain(until: { renDone }), "rename completed")
+
+                // Overwrite renamed note's text so `renOldCanary` is replaced.
+                var writeDone = false
+                s1.write(text: "# New Title\n\nbrand_new_replacement_text\n", to: "2026-12-07-1201-rennew.md", expectedHash: nil) { _ in
+                    writeDone = true
+                }
+                Check.expect(waitDiskMain(until: { writeDone }), "rewrite completed")
+
+                // Repeatedly update `poslistName` (same tokens deleted & re-inserted across rounds).
+                for round in 1...8 {
+                    var saved = false
+                    let posNext = "# Poslist\n\n" + (0..<(70 + round)).map { _ in "xyz " + filler }.joined() + " round_\(round)\n"
+                    s1.write(text: posNext, to: poslistName, expectedHash: nil) { _ in saved = true }
+                    Check.expect(waitDiskMain(until: { saved }), "poslist edit round \(round) saved")
+                }
+
+                // Wait for indexQueue to finish processing all Layer 1 updates (via a query barrier).
+                Check.equal(runQueryAndWait(s1, query: "round_8", generation: 1)?.totalMatches, 1, "latest poslist edit indexed")
+                Check.equal(runQueryAndWait(s1, query: "xy", generation: 2)?.totalMatches, 1, "2-char token survives repeated updates")
+
+                // BEFORE `shutdown()` (simulating a cut-off quit!): deleted & overwritten text must
+                // already be gone from `.sqlite`, `-wal`, and `-shm` without needing quit-time VACUUM.
+                let filesBeforeQuit = cacheFiles(in: cache)
+                Check.equal(
+                    anyFileContains(delCanary, in: filesBeforeQuit), false,
+                    "deleted note text already absent from index files before quit"
+                )
+                Check.equal(
+                    anyFileContains(renOldCanary, in: filesBeforeQuit), false,
+                    "overwritten note text already absent from index files before quit"
+                )
+                s1.shutdown()
+
+                // Verify FTS5 integrity-check passes and `meta` carries no `needs_purge` row.
+                let dbURL = SQLiteNoteIndex.cacheURL(for: vault, in: cache)
+                var handle: OpaquePointer?
+                Check.equal(sqlite3_open_v2(dbURL.path, &handle, SQLITE_OPEN_READWRITE, nil), SQLITE_OK, "reopen sqlite for integrity check")
+                if let db = handle {
+                    defer { sqlite3_close_v2(db) }
+                    Check.equal(sqlite3_exec(db, "INSERT INTO notes_fts(notes_fts) VALUES('integrity-check');", nil, nil, nil), SQLITE_OK, "notes_fts integrity-check ok")
+                    Check.equal(sqlite3_exec(db, "INSERT INTO notes_short_fts(notes_short_fts) VALUES('integrity-check');", nil, nil, nil), SQLITE_OK, "notes_short_fts integrity-check ok")
+                    var stmt: OpaquePointer?
+                    sqlite3_prepare_v2(db, "SELECT count(*) FROM meta WHERE key = 'needs_purge'", -1, &stmt, nil)
+                    sqlite3_step(stmt)
+                    Check.equal(sqlite3_column_int(stmt, 0), 0, "no needs_purge flag used")
+                    sqlite3_finalize(stmt)
+                }
+            }
+        }
+
+        // After step 3 NUL fix (2026-12-07): sqlite3_bind_text passes exact UTF-8 byte length so
+        // embedded NUL bytes do not truncate indexed text.
+        Check.test("embedded NUL byte does not truncate indexed body or search matches (227)") {
+            MainActor.assumeIsolated {
+                let vault = makeDiskTestDir("pane-nul-vault")
+                let cache = makeDiskTestDir("pane-nul-cache")
+                let deleted = makeDiskTestDir("pane-nul-del")
+
+                let name = "2026-12-07-1230-nul.md"
+                let text = "# Nul Header\n\nbefore\u{0000}AFTER_NUL_CANARY_7744\n\u{0000}qz\n"
+                _ = try? Data(text.utf8).write(to: vault.appendingPathComponent(name))
+
+                let service = VaultService(vault: vault, deletedStore: deleted, cacheDirectory: cache)
+                Check.expect(runReconcileAndWait(service), "reconcile with embedded NUL succeeded")
+
+                let tri = runQueryAndWait(service, query: "AFTER_NUL_CANARY_7744", generation: 1)
+                Check.equal(tri?.totalMatches, 1, "3+-char token after embedded NUL is indexed and matched")
+                Check.equal(tri?.rows.first?.match?.hit, "AFTER_NUL_CANARY_7744", "snippet preserves text after NUL")
+
+                let short = runQueryAndWait(service, query: "qz", generation: 2)
+                Check.equal(short?.totalMatches, 1, "2-char token after embedded NUL is indexed and matched")
+
+                service.shutdown()
+            }
+        }
     }
 }

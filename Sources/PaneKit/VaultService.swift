@@ -219,10 +219,14 @@ public final class VaultService: @unchecked Sendable {
         indexQueue.async {
             guard self.isCurrent(session) else { return }
             self.syncIndexSession(session)
-            if let disk = self.diskIndex {
+            if self.diskIndex != nil {
                 for name in filenames {
                     guard self.isCurrent(session) else { return }
-                    _ = try? disk.reconcilePath(name, in: session.url, availabilityOf: self.availabilityOf)
+                    if let activeDisk = self.diskIndex {
+                        self.performDiskWrite(session: session, disk: activeDisk) { d in
+                            try d.reconcilePath(name, in: session.url, availabilityOf: self.availabilityOf)
+                        }
+                    }
                 }
             } else {
                 if (try? self.index.refresh(vault: session.url, availabilityOf: self.availabilityOf)) != nil {
@@ -334,12 +338,78 @@ public final class VaultService: @unchecked Sendable {
         }
     }
 
+    /// Silently drops and rebuilds a corrupt SQLite index (227), then kicks off a background
+    /// reconcile to repopulate it from disk. Falls back to in-memory `NoteIndex` if recreating
+    /// the cache fails. Must run on `indexQueue`.
+    @discardableResult
+    private func recoverCorruptDiskIndex(
+        session: VaultSession,
+        disk: SQLiteNoteIndex,
+        startReconcile: Bool = true
+    ) -> Bool {
+        activeReconcileToken &+= 1
+        activeReconcilePlan = nil
+        isReconcileInFlight = false
+        lastReconcileCompletedAt = nil
+        do {
+            try disk.rebuildEmpty()
+            let dbURL = disk.dbURL
+            diskIndexStatus.withLock {
+                $0.active = true
+                $0.url = dbURL
+            }
+            if startReconcile {
+                let cancelEpoch = reconcileCancelEpoch.withLock { $0 }
+                beginReconcileOnIndexQueue(
+                    session: session,
+                    cancelEpoch: cancelEpoch,
+                    onProgress: nil,
+                    completion: nil,
+                    allowCorruptionRecovery: false
+                )
+            }
+            return true
+        } catch {
+            disk.close()
+            diskIndex = nil
+            diskIndexStatus.withLock {
+                $0.active = false
+                $0.url = nil
+            }
+            return false
+        }
+    }
+
+    /// Executes a SQLite index write on `indexQueue`; if SQLite reports corruption, rebuilds the
+    /// cache cleanly, retries the write once, and triggers a background reconcile for the vault (227).
+    private func performDiskWrite(
+        session: VaultSession,
+        disk: SQLiteNoteIndex,
+        _ op: (SQLiteNoteIndex) throws -> Void
+    ) {
+        do {
+            try op(disk)
+            if disk.corrupted {
+                if recoverCorruptDiskIndex(session: session, disk: disk, startReconcile: true) {
+                    _ = try? op(disk)
+                }
+            }
+        } catch let error as SQLiteNoteIndex.IndexError where error.isCorruption {
+            if recoverCorruptDiskIndex(session: session, disk: disk, startReconcile: true) {
+                _ = try? op(disk)
+            }
+        } catch {
+            // Non-corruption error (e.g. closed) — ignore.
+        }
+    }
+
     /// Must be called on `indexQueue`.
     private func beginReconcileOnIndexQueue(
         session: VaultSession,
         cancelEpoch: UInt64,
         onProgress: (@MainActor (Int, Int) -> Void)?,
-        completion: (@MainActor (Bool) -> Void)?
+        completion: (@MainActor (Bool) -> Void)?,
+        allowCorruptionRecovery: Bool = true
     ) {
         guard isCurrent(session), reconcileCancelEpoch.withLock({ $0 }) == cancelEpoch else {
             deliverOnMain(session: session) { completion?(false) }
@@ -360,7 +430,23 @@ public final class VaultService: @unchecked Sendable {
             return
         }
 
-        guard let initialPlan = try? disk.beginReconcile(vault: session.url) else {
+        let initialPlan: SQLiteNoteIndex.ReconcilePlan
+        do {
+            initialPlan = try disk.beginReconcile(vault: session.url)
+        } catch let error as SQLiteNoteIndex.IndexError where allowCorruptionRecovery && error.isCorruption {
+            if recoverCorruptDiskIndex(session: session, disk: disk, startReconcile: false) {
+                beginReconcileOnIndexQueue(
+                    session: session,
+                    cancelEpoch: cancelEpoch,
+                    onProgress: onProgress,
+                    completion: completion,
+                    allowCorruptionRecovery: false
+                )
+            } else {
+                deliverOnMain(session: session) { completion?(false) }
+            }
+            return
+        } catch {
             deliverOnMain(session: session) { completion?(false) }
             return
         }
@@ -390,7 +476,8 @@ public final class VaultService: @unchecked Sendable {
             token: token,
             cancelEpoch: cancelEpoch,
             onProgress: onProgress,
-            completion: completion
+            completion: completion,
+            allowCorruptionRecovery: allowCorruptionRecovery
         )
     }
 
@@ -399,7 +486,8 @@ public final class VaultService: @unchecked Sendable {
         token: UInt64,
         cancelEpoch: UInt64,
         onProgress: (@MainActor (Int, Int) -> Void)?,
-        completion: (@MainActor (Bool) -> Void)?
+        completion: (@MainActor (Bool) -> Void)?,
+        allowCorruptionRecovery: Bool = true
     ) {
         indexQueue.async {
             guard self.isCurrent(session),
@@ -415,32 +503,56 @@ public final class VaultService: @unchecked Sendable {
                 return
             }
             do {
+                let prevIndexed = disk.indexedNotes
+                let prevTotal = disk.totalNotes
+                let prevWrites = plan.writesInPass
                 let status = try disk.stepReconcile(
                     &plan,
                     vault: session.url,
                     batchSize: self.reconcileBatchSize,
                     availabilityOf: self.availabilityOf
                 )
+                let batchChanged = status.indexed != prevIndexed
+                    || status.total != prevTotal
+                    || plan.writesInPass != prevWrites
                 if status.done {
                     self.activeReconcilePlan = nil
                     self.isReconcileInFlight = false
                     self.lastReconcileCompletedAt = Date()
+                    let passChanged = batchChanged || plan.writesInPass > 0
                     self.deliverOnMain(session: session) {
-                        onProgress?(status.indexed, status.total)
+                        if passChanged {
+                            onProgress?(status.indexed, status.total)
+                        }
                         completion?(true)
                     }
                 } else {
                     self.activeReconcilePlan = plan
-                    self.deliverOnMain(session: session) {
-                        onProgress?(status.indexed, status.total)
+                    if batchChanged {
+                        self.deliverOnMain(session: session) {
+                            onProgress?(status.indexed, status.total)
+                        }
                     }
                     self.scheduleReconcileStep(
                         session: session,
                         token: token,
                         cancelEpoch: cancelEpoch,
                         onProgress: onProgress,
-                        completion: completion
+                        completion: completion,
+                        allowCorruptionRecovery: allowCorruptionRecovery
                     )
+                }
+            } catch let error as SQLiteNoteIndex.IndexError where allowCorruptionRecovery && error.isCorruption {
+                if self.recoverCorruptDiskIndex(session: session, disk: disk, startReconcile: false) {
+                    self.beginReconcileOnIndexQueue(
+                        session: session,
+                        cancelEpoch: cancelEpoch,
+                        onProgress: onProgress,
+                        completion: completion,
+                        allowCorruptionRecovery: false
+                    )
+                } else {
+                    self.deliverOnMain(session: session) { completion?(false) }
                 }
             } catch {
                 self.activeReconcilePlan = nil
@@ -475,7 +587,9 @@ public final class VaultService: @unchecked Sendable {
             guard self.isCurrent(session) else { return }
             self.syncIndexSession(session)
             if let disk = self.diskIndex {
-                _ = try? disk.upsertFromWrite(filename: filename, text: text, size: size, mtimeNs: mtimeNs)
+                self.performDiskWrite(session: session, disk: disk) { d in
+                    try d.upsertFromWrite(filename: filename, text: text, size: size, mtimeNs: mtimeNs)
+                }
             } else {
                 self.index.update(filename: filename, text: text, modified: fileMeta?.modified ?? modified)
             }
@@ -487,7 +601,9 @@ public final class VaultService: @unchecked Sendable {
             guard self.isCurrent(session) else { return }
             self.syncIndexSession(session)
             if let disk = self.diskIndex {
-                _ = try? disk.forget(filename)
+                self.performDiskWrite(session: session, disk: disk) { d in
+                    try d.forget(filename)
+                }
             } else {
                 self.index.forget(filename)
             }
@@ -508,7 +624,9 @@ public final class VaultService: @unchecked Sendable {
             guard self.isCurrent(session) else { return }
             self.syncIndexSession(session)
             if let disk = self.diskIndex {
-                _ = try? disk.rename(from: oldName, to: newName, text: text, size: size, mtimeNs: mtimeNs)
+                self.performDiskWrite(session: session, disk: disk) { d in
+                    try d.rename(from: oldName, to: newName, text: text, size: size, mtimeNs: mtimeNs)
+                }
             } else {
                 self.index.forget(oldName)
                 self.index.update(filename: newName, text: text, modified: fileMeta?.modified ?? modified)
@@ -626,7 +744,7 @@ public final class VaultService: @unchecked Sendable {
                     )
                 }
                 guard self.isQueryActive(session: session, generation: generation, epoch: epoch) else { return }
-                page = disk.beginQuery(
+                var candidate = disk.beginQuery(
                     query: query,
                     generation: generation,
                     state: state,
@@ -635,6 +753,23 @@ public final class VaultService: @unchecked Sendable {
                     pageSize: pageSize,
                     shouldCancel: { !self.isQueryActive(session: session, generation: generation, epoch: epoch) }
                 )
+                if disk.corrupted {
+                    if self.recoverCorruptDiskIndex(session: session, disk: disk, startReconcile: true),
+                       self.isQueryActive(session: session, generation: generation, epoch: epoch) {
+                        candidate = disk.beginQuery(
+                            query: query,
+                            generation: generation,
+                            state: state,
+                            current: current,
+                            order: order,
+                            pageSize: pageSize,
+                            shouldCancel: { !self.isQueryActive(session: session, generation: generation, epoch: epoch) }
+                        )
+                    } else {
+                        candidate = nil
+                    }
+                }
+                page = candidate
             } else {
                 if refresh || !self.indexHasRefreshed {
                     if (try? self.index.refresh(vault: session.url, availabilityOf: self.availabilityOf)) != nil {
@@ -680,7 +815,13 @@ public final class VaultService: @unchecked Sendable {
             self.syncIndexSession(session)
             let page: NoteIndex.Page?
             if let disk = self.diskIndex {
-                page = disk.nextPage(generation: generation, offset: offset, pageSize: pageSize)
+                let candidate = disk.nextPage(generation: generation, offset: offset, pageSize: pageSize)
+                if disk.corrupted {
+                    _ = self.recoverCorruptDiskIndex(session: session, disk: disk, startReconcile: true)
+                    page = nil
+                } else {
+                    page = candidate
+                }
             } else {
                 page = self.index.nextPage(generation: generation, offset: offset, pageSize: pageSize)
             }
@@ -708,11 +849,13 @@ public final class VaultService: @unchecked Sendable {
             self.syncIndexSession(session)
             if let disk = self.diskIndex {
                 if refresh {
-                    _ = try? disk.reconcileAll(vault: session.url, availabilityOf: self.availabilityOf)
+                    self.performDiskWrite(session: session, disk: disk) { d in
+                        try d.reconcileAll(vault: session.url, availabilityOf: self.availabilityOf)
+                    }
                     self.lastReconcileCompletedAt = Date()
                 }
                 guard self.isCurrent(session) else { return }
-                let page = disk.beginQuery(
+                var page = disk.beginQuery(
                     query: query,
                     generation: 0,
                     state: state,
@@ -720,6 +863,21 @@ public final class VaultService: @unchecked Sendable {
                     order: order,
                     pageSize: max(1, disk.totalNotes)
                 )
+                if disk.corrupted {
+                    if self.recoverCorruptDiskIndex(session: session, disk: disk, startReconcile: false) {
+                        _ = try? disk.reconcileAll(vault: session.url, availabilityOf: self.availabilityOf)
+                        page = disk.beginQuery(
+                            query: query,
+                            generation: 0,
+                            state: state,
+                            current: current,
+                            order: order,
+                            pageSize: max(1, disk.totalNotes)
+                        )
+                    } else {
+                        page = nil
+                    }
+                }
                 let rows = page?.rows ?? []
                 let total = disk.totalNotes
                 self.deliverOnMain(session: session) {
@@ -917,11 +1075,15 @@ public final class VaultService: @unchecked Sendable {
                     self.indexQueue.async {
                         guard self.isCurrent(session) else { return }
                         self.syncIndexSession(session)
-                        if let disk = self.diskIndex {
+                        if self.diskIndex != nil {
                             for siblingURL in writtenURLs {
-                                _ = try? disk.reconcilePath(
-                                    siblingURL.lastPathComponent, in: session.url, availabilityOf: self.availabilityOf
-                                )
+                                if let activeDisk = self.diskIndex {
+                                    self.performDiskWrite(session: session, disk: activeDisk) { d in
+                                        try d.reconcilePath(
+                                            siblingURL.lastPathComponent, in: session.url, availabilityOf: self.availabilityOf
+                                        )
+                                    }
+                                }
                             }
                         } else {
                             _ = try? self.index.refresh(vault: session.url, availabilityOf: self.availabilityOf)
@@ -1211,7 +1373,9 @@ public final class VaultService: @unchecked Sendable {
             guard self.isCurrent(session) else { return }
             self.syncIndexSession(session)
             if let disk = self.diskIndex {
-                _ = try? disk.forget(filename)
+                self.performDiskWrite(session: session, disk: disk) { d in
+                    try d.forget(filename)
+                }
             } else {
                 self.index.forget(filename)
             }
@@ -1277,9 +1441,11 @@ public final class VaultService: @unchecked Sendable {
                         guard self.isCurrent(session) else { return }
                         self.syncIndexSession(session)
                         if let disk = self.diskIndex {
-                            _ = try? disk.reconcilePath(
-                                restored, in: session.url, availabilityOf: self.availabilityOf
-                            )
+                            self.performDiskWrite(session: session, disk: disk) { d in
+                                try d.reconcilePath(
+                                    restored, in: session.url, availabilityOf: self.availabilityOf
+                                )
+                            }
                         } else {
                             _ = try? self.index.refresh(vault: session.url, availabilityOf: self.availabilityOf)
                         }

@@ -15,12 +15,24 @@ public final class SQLiteNoteIndex {
 
     public enum IndexError: Error {
         case openFailed(Int32, String)
+        case corrupt(Int32, String)
         case sqlFailed(Int32, String)
         case invalidCacheDirectory(String)
         case closed
+
+        public var isCorruption: Bool {
+            if case .corrupt = self { return true }
+            return false
+        }
     }
 
-    public static let schemaVersion: Int32 = 1
+    public static func isCorruptionError(_ rc: Int32) -> Bool {
+        let primary = rc & 0xFF
+        return primary == SQLITE_CORRUPT || primary == SQLITE_NOTADB
+    }
+
+    /// Bumped to 2 when FTS5 `secure-delete = 1` became permanent at schema creation (227).
+    public static let schemaVersion: Int32 = 2
 
     private static let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
     private static let exactBodyScoreThreshold = 256
@@ -119,7 +131,7 @@ public final class SQLiteNoteIndex {
         }
         fileprivate var pending: [WorkItem]
         fileprivate var cursor: Int = 0
-        fileprivate var writesInPass: Int = 0
+        public internal(set) var writesInPass: Int = 0
         public var totalNotes: Int
         public var isComplete: Bool { cursor >= pending.count }
     }
@@ -127,7 +139,8 @@ public final class SQLiteNoteIndex {
     public let dbURL: URL
     private let isCaseSensitiveVolume: Bool
     private var db: OpaquePointer?
-    private var needsPurge = false
+    /// Set when any read or write observes `SQLITE_CORRUPT` / `SQLITE_NOTADB` (227).
+    public private(set) var corrupted = false
 
     // Contiguous metadata storage + O(1) lookups by canonical key and SQLite rowid.
     private var entries: [MetaEntry] = []
@@ -147,6 +160,7 @@ public final class SQLiteNoteIndex {
     private var stmtUpdateNote: OpaquePointer?
     private var stmtUpdateFilename: OpaquePointer?
     private var stmtUpdateMetaOnly: OpaquePointer?
+    private var stmtClearBodyForUpdate: OpaquePointer?
     private var stmtDeleteNote: OpaquePointer?
     private var stmtSelectBody: OpaquePointer?
     private var stmtInsertFts: OpaquePointer?
@@ -172,9 +186,14 @@ public final class SQLiteNoteIndex {
         self.dbURL = Self.cacheURL(for: vault, in: cacheDirectory)
         self.asciiTokenBuf.reserveCapacity(4096)
 
-        try openOrRebuild()
-        try prepareStatements()
-        try loadMetadataFromDisk()
+        let openedExisting = try openOrRebuild()
+        do {
+            try prepareStatements()
+            try loadMetadataFromDisk()
+        } catch let error as IndexError where openedExisting && error.isCorruption {
+            // Corrupt table encountered right after fast open: silently rebuild empty cache (227).
+            try rebuildEmpty()
+        }
     }
 
     deinit {
@@ -195,23 +214,57 @@ public final class SQLiteNoteIndex {
         return entries[slot].indexed
     }
 
+    /// Drops the current cache files and opens a fresh empty SQLite database with the same URL (227).
+    public func rebuildEmpty() throws {
+        finalizeStatements()
+        if let db {
+            sqlite3_close_v2(db)
+            self.db = nil
+        }
+        Self.removeCacheFiles(at: dbURL)
+        entries.removeAll(keepingCapacity: false)
+        slotByCanonical.removeAll(keepingCapacity: false)
+        slotByID.removeAll(keepingCapacity: false)
+        indexedCount = 0
+        frozen = nil
+        sortedIDsByModified = nil
+        corrupted = false
+
+        _ = try createFreshDatabase()
+        try prepareStatements()
+    }
+
     // MARK: - Open / schema / corruption recovery (D1)
 
-    private func openOrRebuild() throws {
+    /// Opens an existing cache (checking only `user_version` and schema tables — no whole-file
+    /// `quick_check` at launch, 227) or creates a fresh database. Returns `true` if an existing
+    /// database was reused.
+    private func openOrRebuild() throws -> Bool {
         let existed = FileManager.default.fileExists(atPath: dbURL.path)
         if existed {
             if let handle = try? openHandle(at: dbURL) {
                 if validateExistingDatabase(handle) {
                     self.db = handle
-                    try applyRuntimePragmas(handle)
-                    return
+                    do {
+                        try applyRuntimePragmas(handle)
+                        return true
+                    } catch {
+                        self.db = nil
+                        sqlite3_close_v2(handle)
+                    }
+                } else {
+                    sqlite3_close_v2(handle)
                 }
-                sqlite3_close_v2(handle)
             }
-            // Corrupt file or schema mismatch: silently drop cache files and rebuild (D1).
+            // Corrupt header/schema or version mismatch: silently drop cache files and rebuild (D1).
             Self.removeCacheFiles(at: dbURL)
         }
 
+        _ = try createFreshDatabase()
+        return false
+    }
+
+    private func createFreshDatabase() throws -> OpaquePointer {
         let handle = try openHandle(at: dbURL)
         do {
             // `auto_vacuum = INCREMENTAL` must be set before any table is created.
@@ -219,6 +272,7 @@ public final class SQLiteNoteIndex {
             try applyRuntimePragmas(handle)
             try createSchema(handle)
             self.db = handle
+            return handle
         } catch {
             sqlite3_close_v2(handle)
             Self.removeCacheFiles(at: dbURL)
@@ -254,10 +308,8 @@ public final class SQLiteNoteIndex {
               version == Self.schemaVersion else {
             return false
         }
-        guard let check = queryString(handle, "PRAGMA quick_check(1);"),
-              check == "ok" else {
-            return false
-        }
+        // Skip whole-file `PRAGMA quick_check` at launch (0.93 s at 10k); runtime SQLITE_CORRUPT
+        // in any query or write silently drops and rebuilds the cache instead (227).
         let required = ["meta", "notes", "notes_fts", "notes_short_fts"]
         for name in required {
             let found = queryString(
@@ -300,6 +352,8 @@ public final class SQLiteNoteIndex {
                 columnsize=0,
                 tokenize='ascii'
             );
+            INSERT INTO notes_fts(notes_fts, rank) VALUES('secure-delete', 1);
+            INSERT INTO notes_short_fts(notes_short_fts, rank) VALUES('secure-delete', 1);
             PRAGMA user_version = \(Self.schemaVersion);
             """)
     }
@@ -326,6 +380,7 @@ public final class SQLiteNoteIndex {
             db,
             "UPDATE notes SET filename = ?, size = ?, mtime_ns = ?, availability = ?, indexed = ? WHERE id = ?"
         )
+        stmtClearBodyForUpdate = try prepare(db, "UPDATE notes SET indexed = 0, body = NULL WHERE id = ?")
         stmtDeleteNote = try prepare(db, "DELETE FROM notes WHERE id = ?")
         stmtSelectBody = try prepare(db, "SELECT body FROM notes WHERE id = ?")
         stmtInsertFts = try prepare(db, "INSERT INTO notes_fts(rowid, body) VALUES(?, ?)")
@@ -341,7 +396,7 @@ public final class SQLiteNoteIndex {
     private func finalizeStatements() {
         let stmts = [
             stmtInsertNote, stmtUpdateNote, stmtUpdateFilename, stmtUpdateMetaOnly,
-            stmtDeleteNote, stmtSelectBody,
+            stmtClearBodyForUpdate, stmtDeleteNote, stmtSelectBody,
             stmtInsertFts, stmtDeleteFts, stmtInsertShort, stmtDeleteShort,
             stmtSearchTrigram, stmtSearchShort,
         ]
@@ -352,6 +407,7 @@ public final class SQLiteNoteIndex {
         stmtUpdateNote = nil
         stmtUpdateFilename = nil
         stmtUpdateMetaOnly = nil
+        stmtClearBodyForUpdate = nil
         stmtDeleteNote = nil
         stmtSelectBody = nil
         stmtInsertFts = nil
@@ -370,17 +426,23 @@ public final class SQLiteNoteIndex {
         indexedCount = 0
         sortedIDsByModified = nil
 
-        if queryString(db, "SELECT value FROM meta WHERE key = 'needs_purge' LIMIT 1;") == "1" {
-            needsPurge = true
-        }
-
         let stmt = try prepare(
             db,
             "SELECT id, filename, canonical_key, size, mtime_ns, availability, indexed, title, text_flags, body IS NOT NULL FROM notes"
         )
         defer { sqlite3_finalize(stmt) }
 
-        while sqlite3_step(stmt) == SQLITE_ROW {
+        while true {
+            let rc = sqlite3_step(stmt)
+            if rc == SQLITE_DONE { break }
+            guard rc == SQLITE_ROW else {
+                let msg = String(cString: sqlite3_errmsg(db))
+                if Self.isCorruptionError(rc) {
+                    corrupted = true
+                    throw IndexError.corrupt(rc, msg)
+                }
+                throw IndexError.sqlFailed(rc, msg)
+            }
             let id = sqlite3_column_int64(stmt, 0)
             let filename = columnText(stmt, 1)
             let canonical = columnText(stmt, 2)
@@ -416,21 +478,21 @@ public final class SQLiteNoteIndex {
         }
     }
 
-    /// Closes SQLite cleanly, purging deleted text from all index files when any deletions
-    /// occurred (PLAN-0.8.0 §7 item 6c) and checkpointing WAL before releasing the handle.
+    /// Closes SQLite cleanly with a fast WAL truncate checkpoint (no `VACUUM` or `optimize` at
+    /// quit — deleted text is already removed at delete time via FTS5 `secure-delete`, 227).
     public func close() {
         guard let db else { return }
         finalizeStatements()
-        if needsPurge {
-            _ = try? exec(db, "INSERT INTO notes_fts(notes_fts) VALUES('optimize');")
-            _ = try? exec(db, "INSERT INTO notes_short_fts(notes_short_fts) VALUES('optimize');")
-            _ = try? exec(db, "DELETE FROM meta WHERE key = 'needs_purge';")
-            _ = try? exec(db, "VACUUM;")
-            needsPurge = false
+        if !corrupted {
+            _ = sqlite3_wal_checkpoint_v2(db, nil, SQLITE_CHECKPOINT_TRUNCATE, nil, nil)
         }
-        _ = sqlite3_wal_checkpoint_v2(db, nil, SQLITE_CHECKPOINT_TRUNCATE, nil, nil)
         sqlite3_close_v2(db)
         self.db = nil
+    }
+
+    private func checkpointTruncate() {
+        guard let db, !corrupted else { return }
+        _ = sqlite3_wal_checkpoint_v2(db, nil, SQLITE_CHECKPOINT_TRUNCATE, nil, nil)
     }
 
     // MARK: - Canonical filename identity (D3)
@@ -623,6 +685,11 @@ public final class SQLiteNoteIndex {
     // MARK: - Layer 1: Pane's own writes (D3)
 
     /// Updates or inserts one note immediately after Pane writes/creates/loads it.
+    ///
+    /// When replacing an existing indexed body, splits FTS deletion and insertion across two
+    /// transactions so `detail=none` + `secure-delete` (SQLite `[e1f939f473]`) and 128-191 B
+    /// poslist updates (`[e86d303796]`) never combine delete+insert on the same token in one
+    /// transaction, then truncates WAL so replaced bytes leave disk immediately (227).
     public func upsertFromWrite(
         filename: String,
         text: String,
@@ -630,9 +697,8 @@ public final class SQLiteNoteIndex {
         mtimeNs: Int64
     ) throws {
         guard let db else { throw IndexError.closed }
-        try inTransaction(db) {
-            try upsertAvailableLocked(filename: filename, text: text, size: size, mtimeNs: mtimeNs)
-        }
+        let replaced = try upsertAvailableTwoTxn(db: db, filename: filename, text: text, size: size, mtimeNs: mtimeNs)
+        if replaced { checkpointTruncate() }
     }
 
     /// Moves a note inside the index after Pane renames it.
@@ -644,22 +710,29 @@ public final class SQLiteNoteIndex {
         mtimeNs: Int64
     ) throws {
         guard let db else { throw IndexError.closed }
-        try inTransaction(db) {
-            let oldKey = canonicalKey(for: oldFilename)
-            let newKey = canonicalKey(for: newFilename)
-            if oldKey != newKey {
+        let oldKey = canonicalKey(for: oldFilename)
+        let newKey = canonicalKey(for: newFilename)
+        var removedAny = false
+        if oldKey != newKey, slotByCanonical[oldKey] != nil {
+            try inTransaction(db) {
                 try deleteByCanonicalLocked(oldKey)
             }
-            try upsertAvailableLocked(filename: newFilename, text: text, size: size, mtimeNs: mtimeNs)
+            removedAny = true
         }
+        let replaced = try upsertAvailableTwoTxn(db: db, filename: newFilename, text: text, size: size, mtimeNs: mtimeNs)
+        if removedAny || replaced { checkpointTruncate() }
     }
 
-    /// Removes a note from the index and flags purge-on-close so its bytes leave the SQLite files.
+    /// Removes a note from the index and immediately flushes zeroed pages + truncates WAL so
+    /// deleted text leaves `.sqlite` and `-wal` at delete time rather than at quit (227).
     public func forget(_ filename: String) throws {
         guard let db else { throw IndexError.closed }
+        let key = canonicalKey(for: filename)
+        guard slotByCanonical[key] != nil else { return }
         try inTransaction(db) {
-            try deleteByCanonicalLocked(canonicalKey(for: filename))
+            try deleteByCanonicalLocked(key)
         }
+        checkpointTruncate()
     }
 
     // MARK: - Layer 2: Single-path FSEvents re-check (D3)
@@ -676,16 +749,22 @@ public final class SQLiteNoteIndex {
         let key = canonicalKey(for: filename)
 
         guard let meta = VaultIO.fileMetadata(of: url) else {
-            try inTransaction(db) {
-                try deleteByCanonicalLocked(key)
+            if slotByCanonical[key] != nil {
+                try inTransaction(db) {
+                    try deleteByCanonicalLocked(key)
+                }
+                checkpointTruncate()
             }
             return
         }
 
         let availability = availabilityOf(url)
         if case .missing = availability {
-            try inTransaction(db) {
-                try deleteByCanonicalLocked(key)
+            if slotByCanonical[key] != nil {
+                try inTransaction(db) {
+                    try deleteByCanonicalLocked(key)
+                }
+                checkpointTruncate()
             }
             return
         }
@@ -705,8 +784,27 @@ public final class SQLiteNoteIndex {
             }
         }
 
-        try inTransaction(db) {
-            try applyDiskFileLocked(meta: meta, availability: availability, vault: vault)
+        switch availability {
+        case .missing:
+            if slotByCanonical[key] != nil {
+                try inTransaction(db) { try deleteByCanonicalLocked(key) }
+                checkpointTruncate()
+            }
+        case .available:
+            guard let text = try? VaultIO.loadTextForIndexing(url) else { return }
+            let replaced = try upsertAvailableTwoTxn(
+                db: db, filename: meta.filename, text: text, size: meta.size, mtimeNs: meta.mtimeNs
+            )
+            if replaced { checkpointTruncate() }
+        case .evicted:
+            try inTransaction(db) {
+                try upsertEvictedLocked(
+                    filename: meta.filename,
+                    size: meta.size,
+                    mtimeNs: meta.mtimeNs,
+                    availability: availability
+                )
+            }
         }
     }
 
@@ -765,6 +863,9 @@ public final class SQLiteNoteIndex {
                     }
                 }
             }
+            if !removedKeys.isEmpty {
+                checkpointTruncate()
+            }
         }
 
         // Insert brand-new files as lightweight listed-only in-memory rows immediately (D5) so ⌘P
@@ -818,10 +919,17 @@ public final class SQLiteNoteIndex {
         let limit = min(plan.pending.count, plan.cursor + max(1, batchSize))
 
         var inTxn = false
+        var purgedAny = false
         func ensureTxn() throws {
             if !inTxn {
                 try exec(db, "BEGIN;")
                 inTxn = true
+            }
+        }
+        func flushTxn() throws {
+            if inTxn {
+                try exec(db, "COMMIT;")
+                inTxn = false
             }
         }
 
@@ -840,6 +948,7 @@ public final class SQLiteNoteIndex {
                         try ensureTxn()
                         try deleteByCanonicalLocked(key)
                         plan.writesInPass += 1
+                        purgedAny = true
                     }
                     continue
                 }
@@ -866,15 +975,28 @@ public final class SQLiteNoteIndex {
 
                 // Re-stat right before reading to capture exact size + whole-nanosecond mtime.
                 let freshMeta = VaultIO.fileMetadata(of: url) ?? meta
-                try ensureTxn()
-                try applyDiskFileLocked(meta: freshMeta, availability: avail, vault: vault)
-                plan.writesInPass += 1
+                if case .available = avail,
+                   let slot = slotByCanonical[key],
+                   entries[slot].id > 0,
+                   entries[slot].hasBody {
+                    // Existing indexed row changed on disk: commit the batch first and run a
+                    // two-transaction FTS delete + insert so delete and insert never share a txn (227).
+                    guard let text = try? VaultIO.loadTextForIndexing(url) else { continue }
+                    try flushTxn()
+                    _ = try upsertAvailableTwoTxn(
+                        db: db, filename: freshMeta.filename, text: text,
+                        size: freshMeta.size, mtimeNs: freshMeta.mtimeNs
+                    )
+                    plan.writesInPass += 1
+                    purgedAny = true
+                } else {
+                    try ensureTxn()
+                    try applyDiskFileLocked(meta: freshMeta, availability: avail, vault: vault)
+                    plan.writesInPass += 1
+                }
             }
 
-            if inTxn {
-                try exec(db, "COMMIT;")
-                inTxn = false
-            }
+            try flushTxn()
         } catch {
             if inTxn { _ = try? exec(db, "ROLLBACK;") }
             throw error
@@ -883,6 +1005,8 @@ public final class SQLiteNoteIndex {
         let done = plan.cursor >= plan.pending.count
         if done && plan.writesInPass >= 200 {
             try optimizeFTS()
+        } else if purgedAny {
+            checkpointTruncate()
         }
         plan.totalNotes = entries.count
         return (done: done, indexed: indexedCount, total: entries.count)
@@ -1396,6 +1520,45 @@ public final class SQLiteNoteIndex {
         }
     }
 
+    /// Updates or inserts an available note, splitting FTS deletion and FTS insertion into two
+    /// separate transactions whenever replacing an existing indexed body (avoids SQLite FTS5
+    /// `secure-delete` same-transaction bugs `[e1f939f473]` and `[e86d303796]`). Returns `true`
+    /// if an existing body was replaced.
+    private func upsertAvailableTwoTxn(
+        db: OpaquePointer,
+        filename: String,
+        text: String,
+        size: Int64,
+        mtimeNs: Int64
+    ) throws -> Bool {
+        let key = canonicalKey(for: filename)
+        var replaced = false
+        if let slot = slotByCanonical[key], entries[slot].id > 0, entries[slot].hasBody {
+            let rowID = entries[slot].id
+            let oldBody = selectSingleText(stmtSelectBody, id: rowID)
+            if corrupted { throw IndexError.corrupt(SQLITE_CORRUPT, "corrupt body read") }
+            try inTransaction(db) {
+                if let oldBody {
+                    try deleteFTSLocked(rowID: rowID, oldBody: oldBody)
+                }
+                if let stmt = stmtClearBodyForUpdate {
+                    sqlite3_reset(stmt)
+                    sqlite3_clear_bindings(stmt)
+                    sqlite3_bind_int64(stmt, 1, rowID)
+                    try stepDone(stmt)
+                }
+            }
+            if entries[slot].indexed { indexedCount -= 1 }
+            entries[slot].indexed = false
+            entries[slot].hasBody = false
+            replaced = true
+        }
+        try inTransaction(db) {
+            try upsertAvailableLocked(filename: filename, text: text, size: size, mtimeNs: mtimeNs)
+        }
+        return replaced
+    }
+
     private func upsertAvailableLocked(
         filename: String,
         text: String,
@@ -1413,9 +1576,14 @@ public final class SQLiteNoteIndex {
             let existing = entries[slot]
             let rowID = existing.id
 
-            // Delete old FTS entries using the previously stored body before updating.
-            if existing.hasBody, let oldBody = selectSingleText(stmtSelectBody, id: rowID) {
-                try deleteFTSLocked(rowID: rowID, oldBody: oldBody)
+            // Delete old FTS entries if still present (callers replacing an existing body normally
+            // clear them in a prior transaction via `upsertAvailableTwoTxn`).
+            if existing.hasBody {
+                let oldBody = selectSingleText(stmtSelectBody, id: rowID)
+                if corrupted { throw IndexError.corrupt(SQLITE_CORRUPT, "corrupt body read") }
+                if let oldBody {
+                    try deleteFTSLocked(rowID: rowID, oldBody: oldBody)
+                }
             }
 
             try bindAndStepUpdateNote(
@@ -1585,8 +1753,12 @@ public final class SQLiteNoteIndex {
         let removed = entries[slot]
 
         if removed.id > 0 {
-            if removed.hasBody, let oldBody = selectSingleText(stmtSelectBody, id: removed.id) {
-                try deleteFTSLocked(rowID: removed.id, oldBody: oldBody)
+            if removed.hasBody {
+                let oldBody = selectSingleText(stmtSelectBody, id: removed.id)
+                if corrupted { throw IndexError.corrupt(SQLITE_CORRUPT, "corrupt body read") }
+                if let oldBody {
+                    try deleteFTSLocked(rowID: removed.id, oldBody: oldBody)
+                }
             }
             if let stmt = stmtDeleteNote {
                 sqlite3_reset(stmt)
@@ -1595,10 +1767,6 @@ public final class SQLiteNoteIndex {
                 try stepDone(stmt)
             }
             slotByID.removeValue(forKey: removed.id)
-            if !needsPurge, let db {
-                needsPurge = true
-                try exec(db, "INSERT OR REPLACE INTO meta(key, value) VALUES('needs_purge', '1');")
-            }
         }
 
         if removed.indexed { indexedCount -= 1 }
@@ -1796,8 +1964,14 @@ public final class SQLiteNoteIndex {
         sqlite3_clear_bindings(stmt)
         bindText(stmt, 1, quotedQuery)
         var ids: [Int64] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            ids.append(sqlite3_column_int64(stmt, 0))
+        while true {
+            let rc = sqlite3_step(stmt)
+            if rc == SQLITE_ROW {
+                ids.append(sqlite3_column_int64(stmt, 0))
+            } else {
+                if rc != SQLITE_DONE, Self.isCorruptionError(rc) { corrupted = true }
+                break
+            }
         }
         return ids
     }
@@ -1809,8 +1983,14 @@ public final class SQLiteNoteIndex {
         sqlite3_clear_bindings(stmt)
         bindText(stmt, 1, "\"\(token)\"")
         var ids: [Int64] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            ids.append(sqlite3_column_int64(stmt, 0))
+        while true {
+            let rc = sqlite3_step(stmt)
+            if rc == SQLITE_ROW {
+                ids.append(sqlite3_column_int64(stmt, 0))
+            } else {
+                if rc != SQLITE_DONE, Self.isCorruptionError(rc) { corrupted = true }
+                break
+            }
         }
         return ids
     }
@@ -1836,15 +2016,25 @@ public final class SQLiteNoteIndex {
             let idList = ids[start..<end].map(String.init).joined(separator: ",")
             let sql = "SELECT id, preview, body FROM notes WHERE id IN (\(idList))"
             var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { continue }
+            let prepRC = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
+            guard prepRC == SQLITE_OK, let stmt else {
+                if Self.isCorruptionError(prepRC) { corrupted = true }
+                continue
+            }
             defer { sqlite3_finalize(stmt) }
-            while sqlite3_step(stmt) == SQLITE_ROW {
-                let id = sqlite3_column_int64(stmt, 0)
-                if sqlite3_column_type(stmt, 1) != SQLITE_NULL {
-                    previews[id] = columnText(stmt, 1)
-                }
-                if sqlite3_column_type(stmt, 2) != SQLITE_NULL {
-                    bodies[id] = columnText(stmt, 2)
+            while true {
+                let rc = sqlite3_step(stmt)
+                if rc == SQLITE_ROW {
+                    let id = sqlite3_column_int64(stmt, 0)
+                    if sqlite3_column_type(stmt, 1) != SQLITE_NULL {
+                        previews[id] = columnText(stmt, 1)
+                    }
+                    if sqlite3_column_type(stmt, 2) != SQLITE_NULL {
+                        bodies[id] = columnText(stmt, 2)
+                    }
+                } else {
+                    if rc != SQLITE_DONE, Self.isCorruptionError(rc) { corrupted = true }
+                    break
                 }
             }
         }
@@ -1865,12 +2055,22 @@ public final class SQLiteNoteIndex {
             let idList = ids[start..<end].map(String.init).joined(separator: ",")
             let sql = "SELECT id, preview FROM notes WHERE id IN (\(idList))"
             var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { continue }
+            let prepRC = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
+            guard prepRC == SQLITE_OK, let stmt else {
+                if Self.isCorruptionError(prepRC) { corrupted = true }
+                continue
+            }
             defer { sqlite3_finalize(stmt) }
-            while sqlite3_step(stmt) == SQLITE_ROW {
-                let id = sqlite3_column_int64(stmt, 0)
-                if sqlite3_column_type(stmt, 1) != SQLITE_NULL {
-                    out[id] = columnText(stmt, 1)
+            while true {
+                let rc = sqlite3_step(stmt)
+                if rc == SQLITE_ROW {
+                    let id = sqlite3_column_int64(stmt, 0)
+                    if sqlite3_column_type(stmt, 1) != SQLITE_NULL {
+                        out[id] = columnText(stmt, 1)
+                    }
+                } else {
+                    if rc != SQLITE_DONE, Self.isCorruptionError(rc) { corrupted = true }
+                    break
                 }
             }
         }
@@ -1970,16 +2170,27 @@ public final class SQLiteNoteIndex {
         sqlite3_reset(stmt)
         sqlite3_clear_bindings(stmt)
         sqlite3_bind_int64(stmt, 1, id)
-        guard sqlite3_step(stmt) == SQLITE_ROW,
-              sqlite3_column_type(stmt, 0) != SQLITE_NULL else {
+        let rc = sqlite3_step(stmt)
+        if rc != SQLITE_ROW {
+            if rc != SQLITE_DONE, Self.isCorruptionError(rc) { corrupted = true }
             return nil
         }
+        guard sqlite3_column_type(stmt, 0) != SQLITE_NULL else { return nil }
         return columnText(stmt, 0)
     }
 
     private func bindText(_ stmt: OpaquePointer, _ idx: Int32, _ value: String) {
-        _ = value.withCString { cstr in
-            sqlite3_bind_text(stmt, idx, cstr, -1, Self.sqliteTransient)
+        var copy = value
+        copy.withUTF8 { buf in
+            // Pass explicit UTF-8 byte length so embedded NUL bytes never truncate indexed text
+            // (and pass a non-nil empty C string for zero-length strings so SQLite binds TEXT `""`
+            // rather than SQL NULL).
+            if buf.isEmpty {
+                _ = sqlite3_bind_text(stmt, idx, "", 0, Self.sqliteTransient)
+            } else if let base = buf.baseAddress {
+                let ptr = UnsafeRawPointer(base).assumingMemoryBound(to: CChar.self)
+                _ = sqlite3_bind_text(stmt, idx, ptr, Int32(buf.count), Self.sqliteTransient)
+            }
         }
     }
 
@@ -1995,6 +2206,10 @@ public final class SQLiteNoteIndex {
         let rc = sqlite3_prepare_v2(handle, sql, -1, &stmt, nil)
         guard rc == SQLITE_OK, let stmt else {
             let msg = String(cString: sqlite3_errmsg(handle))
+            if Self.isCorruptionError(rc) {
+                corrupted = true
+                throw IndexError.corrupt(rc, msg)
+            }
             throw IndexError.sqlFailed(rc, msg)
         }
         return stmt
@@ -2004,6 +2219,10 @@ public final class SQLiteNoteIndex {
         let rc = sqlite3_step(stmt)
         guard rc == SQLITE_DONE else {
             let msg = db.map { String(cString: sqlite3_errmsg($0)) } ?? "rc=\(rc)"
+            if Self.isCorruptionError(rc) {
+                corrupted = true
+                throw IndexError.corrupt(rc, msg)
+            }
             throw IndexError.sqlFailed(rc, msg)
         }
     }
@@ -2014,6 +2233,10 @@ public final class SQLiteNoteIndex {
         if rc != SQLITE_OK {
             let msg = err.map { String(cString: $0) } ?? "rc=\(rc)"
             if let err { sqlite3_free(err) }
+            if Self.isCorruptionError(rc) {
+                corrupted = true
+                throw IndexError.corrupt(rc, msg)
+            }
             throw IndexError.sqlFailed(rc, msg)
         }
     }
