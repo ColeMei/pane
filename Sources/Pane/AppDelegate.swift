@@ -25,6 +25,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// edit. Read back from the service instead would mean hopping onto its queue to answer a
     /// question the main actor already knows.
     private var currentVaultURL: URL?
+    private var lastUseDiskIndexSetting: Bool = true
     private var pendingVaultSwitchToken: UUID?
     private var isTerminating = false
 
@@ -36,17 +37,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // read a note out of it, and "create it" is only ever allowed to happen once.
         guard prepareVault() else { return }
 
-        vault = VaultService(vault: settings.value.vaultURL)
+        vault = VaultService(
+            vault: settings.value.vaultURL,
+            cacheDirectory: try? SQLiteNoteIndex.standardCacheDirectory(),
+            useDiskIndex: settings.value.useDiskIndex
+        )
         currentVaultURL = settings.value.vaultURL
+        lastUseDiskIndexSetting = settings.value.useDiskIndex
         pane = PaneController(vault: vault, state: state, settings: settings)
         pane.onPinsChanged = { [weak self] in self?.refreshMenuBar() }
         pane.onVaultMissing = { [weak self] in self?.handleVaultMissing() }
         pane.onOpenSettings = { [weak self] in self?.openSettingsWindow() }
-        pane.onSummoned = { [weak self] in self?.checkForUpdateIfDue() }
+        pane.onSummoned = { [weak self] in
+            self?.checkForUpdateIfDue()
+            self?.reconcileVaultIfStale()
+        }
 
         installMenuBarItem()
         installHotkey()
         startWatching()
+        startBackgroundReconcile()
         applyLaunchAtLogin()
 
         settings.onChange = { [weak self] new in self?.settingsChanged(new) }
@@ -110,6 +120,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // most visible, and a hand-edited vaultPath silently did nothing until the next launch.
         if new.vaultURL.standardizedFileURL != currentVaultURL?.standardizedFileURL {
             requestVaultSwitch(to: new.vaultURL)
+        }
+        if new.useDiskIndex != lastUseDiskIndexSetting {
+            lastUseDiskIndexSetting = new.useDiskIndex
+            vault?.setUseDiskIndex(new.useDiskIndex)
+            startBackgroundReconcile()
         }
 
         if hotkey?.registered != new.summonHotkey { installHotkey() }
@@ -191,6 +206,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         state.save()
         watcher?.stop()
+        // Close the disposable SQLite cache cleanly, purging deleted note text and checkpointing
+        // WAL (decision 227; PLAN-0.8.0 §7 item 6c), bounded so quit never hangs (decision 62).
+        vault?.shutdown(timeout: 2.0)
     }
 
     /// Acknowledges any in-flight WebContent `.edited` messages before draining and switching vaults
@@ -267,6 +285,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         _ = vault?.setVault(url)
         pane?.resetForVaultSwitch()
         startWatching()
+        startBackgroundReconcile()
         if openLastUsed {
             pane?.openLastUsedNote(fromVaultSwitch: true)
         }
@@ -402,17 +421,61 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func startBackgroundReconcile() {
+        let session = vault.currentSession
+        vault.startBackgroundReconcile(
+            onProgress: { [weak self] indexed, total in
+                guard let self, self.vault.isCurrent(session) else { return }
+                self.pane?.reconcileProgress(indexed: indexed, total: total)
+            },
+            completion: { [weak self] _ in
+                guard let self, self.vault.isCurrent(session) else { return }
+                self.pane?.refreshSwitcherForIndexUpdate()
+                self.refreshMenuBar()
+            }
+        )
+    }
+
+    private func reconcileVaultIfStale() {
+        let session = vault.currentSession
+        vault?.reconcileIfStale(
+            maxAge: 600,
+            onProgress: { [weak self] indexed, total in
+                guard let self, self.vault.isCurrent(session) else { return }
+                self.pane?.reconcileProgress(indexed: indexed, total: total)
+            },
+            completion: { [weak self] _ in
+                guard let self, self.vault.isCurrent(session) else { return }
+                self.pane?.refreshSwitcherForIndexUpdate()
+                self.refreshMenuBar()
+            }
+        )
+    }
+
     private func startWatching() {
         watcher?.stop()
         let session = vault.currentSession
-        let watcher = VaultWatcher { [weak self] paths in
-            let names = VaultWatcher.noteFilenames(in: paths)
-            guard !names.isEmpty else { return }
+        let watcher = VaultWatcher { [weak self] batch in
+            let names = VaultWatcher.noteFilenames(in: batch.paths)
+            guard batch.needsFullReconcile || !names.isEmpty else { return }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard let self, self.vault.isCurrent(session) else { return }
-                    self.pane?.vaultChanged(filenames: names)
-                    self.refreshMenuBar(changed: Set(names))
+                    if batch.needsFullReconcile {
+                        self.startBackgroundReconcile()
+                        if !names.isEmpty {
+                            self.pane?.vaultChanged(filenames: names, refreshSwitcherNow: false)
+                        }
+                    } else {
+                        // Layer 2 (PLAN-0.8.0 D3): re-check changed paths on disk without reading
+                        // meaning into event flags, then refresh an open ⌘P and menu bar titles.
+                        self.pane?.vaultChanged(filenames: names, refreshSwitcherNow: false)
+                        self.vault.reconcilePaths(names) { [weak self] in
+                            guard let self, self.vault.isCurrent(session) else { return }
+                            self.pane?.refreshSwitcherForIndexUpdate()
+                            self.refreshMenuBar(changed: Set(names))
+                        }
+                    }
                 }
             }
         }

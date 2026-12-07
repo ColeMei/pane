@@ -100,6 +100,8 @@ public final class NoteIndex {
         public var totalMatches: Int
         /// Total notes currently in the vault.
         public var totalNotes: Int
+        /// Notes whose bodies have been indexed so far (`< totalNotes` during D5 first-launch build).
+        public var indexedNotes: Int
         /// Starting index of `rows` within the frozen ordered list.
         public var offset: Int
         /// True when another page can be fetched from the frozen ordered list (empty query only).
@@ -111,6 +113,7 @@ public final class NoteIndex {
             rows: [SwitcherRow],
             totalMatches: Int,
             totalNotes: Int,
+            indexedNotes: Int? = nil,
             offset: Int,
             hasMore: Bool
         ) {
@@ -119,6 +122,7 @@ public final class NoteIndex {
             self.rows = rows
             self.totalMatches = totalMatches
             self.totalNotes = totalNotes
+            self.indexedNotes = indexedNotes ?? totalNotes
             self.offset = offset
             self.hasMore = hasMore
         }
@@ -942,7 +946,7 @@ public enum NoteSearch {
 
     /// Literal, case-insensitive body search without building `[Character]` arrays or per-position
     /// slices (224, PLAN-0.8.0 D7).
-    private static func bodyMatch(
+    static func bodyMatch(
         in text: String,
         query: PreparedQuery,
         flags: TextFlags

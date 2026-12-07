@@ -17,8 +17,34 @@ public final class VaultWatcher {
     /// staying far below the point where a change feels stale.
     public static let latency: CFTimeInterval = 0.2
 
+    /// One coalesced FSEvents callback carrying changed paths and whether any event requires a
+    /// full directory reconcile (dropped, wrapped, or root-changed — PLAN-0.8.0 D3).
+    public struct EventBatch: Equatable, Sendable {
+        public var paths: [String]
+        public var needsFullReconcile: Bool
+
+        public init(paths: [String], needsFullReconcile: Bool) {
+            self.paths = paths
+            self.needsFullReconcile = needsFullReconcile
+        }
+    }
+
+    /// Event flags that mean individual paths may have been lost and the caller must run a full
+    /// directory reconcile instead of trusting the path list alone (PLAN-0.8.0 D3).
+    public static let fullReconcileMask: FSEventStreamEventFlags = FSEventStreamEventFlags(
+        kFSEventStreamEventFlagMustScanSubDirs
+            | kFSEventStreamEventFlagUserDropped
+            | kFSEventStreamEventFlagKernelDropped
+            | kFSEventStreamEventFlagEventIdsWrapped
+            | kFSEventStreamEventFlagRootChanged
+    )
+
+    public static func needsFullReconcile(flags: FSEventStreamEventFlags) -> Bool {
+        (flags & fullReconcileMask) != 0
+    }
+
     private let queue: DispatchQueue
-    private let handler: @Sendable ([String]) -> Void
+    private let batchHandler: @Sendable (EventBatch) -> Void
     private var stream: FSEventStreamRef?
 
     /// - Parameter handler: called on `queue` with the changed paths. Never called on the main
@@ -28,7 +54,17 @@ public final class VaultWatcher {
         handler: @escaping @Sendable ([String]) -> Void
     ) {
         self.queue = queue
-        self.handler = handler
+        self.batchHandler = { batch in handler(batch.paths) }
+    }
+
+    /// Preserves FSEvent flags alongside changed paths so callers can fall back to a full
+    /// reconcile when the OS drops or wraps events (PLAN-0.8.0 D3).
+    public init(
+        queue: DispatchQueue = DispatchQueue(label: "dev.colemei.pane.vault-watcher"),
+        batchHandler: @escaping @Sendable (EventBatch) -> Void
+    ) {
+        self.queue = queue
+        self.batchHandler = batchHandler
     }
 
     deinit {
@@ -56,13 +92,23 @@ public final class VaultWatcher {
             copyDescription: nil
         )
 
-        let callback: FSEventStreamCallback = { _, info, count, paths, _, _ in
+        let callback: FSEventStreamCallback = { _, info, count, paths, eventFlags, _ in
             guard let info else { return }
             let watcher = Unmanaged<VaultWatcher>.fromOpaque(info).takeUnretainedValue()
 
             // `.UseCFTypes` makes this a CFArray of CFStrings rather than a C string array.
             guard let cfPaths = unsafeBitCast(paths, to: NSArray.self) as? [String] else { return }
-            watcher.handler(Array(cfPaths.prefix(count)))
+            var fullReconcile = false
+            for i in 0..<count {
+                if VaultWatcher.needsFullReconcile(flags: eventFlags[i]) {
+                    fullReconcile = true
+                    break
+                }
+            }
+            watcher.batchHandler(EventBatch(
+                paths: Array(cfPaths.prefix(count)),
+                needsFullReconcile: fullReconcile
+            ))
         }
 
         let flags = UInt32(

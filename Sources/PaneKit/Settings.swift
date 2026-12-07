@@ -308,6 +308,10 @@ public struct Settings: Codable, Equatable, Sendable {
     /// the news, not the update.
     public var checkForUpdates: Bool
 
+    /// Hidden fallback switch for the 0.8 line (PLAN-0.8.0 D1): set `"useDiskIndex": false` in
+    /// `settings.json` to force the in-memory index instead of the SQLite cache. No Settings UI.
+    public var useDiskIndex: Bool
+
     // MARK: Defaults
 
     public init(
@@ -329,7 +333,8 @@ public struct Settings: Codable, Equatable, Sendable {
         translucentPanes: Bool = true,
         hideFromScreenCapture: Bool = false,
         showOnEverySpace: Bool = true,
-        checkForUpdates: Bool = true
+        checkForUpdates: Bool = true,
+        useDiskIndex: Bool = true
     ) {
         self.schemaVersion = schemaVersion
         self.vaultPath = vaultPath
@@ -350,6 +355,7 @@ public struct Settings: Codable, Equatable, Sendable {
         self.hideFromScreenCapture = hideFromScreenCapture
         self.showOnEverySpace = showOnEverySpace
         self.checkForUpdates = checkForUpdates
+        self.useDiskIndex = useDiskIndex
     }
 
     /// Every key is optional on the way in. This file is meant to be hand-edited, which means it
@@ -393,6 +399,8 @@ public struct Settings: Codable, Equatable, Sendable {
             try c.decodeIfPresent(Bool.self, forKey: .showOnEverySpace) ?? d.showOnEverySpace
         checkForUpdates =
             try c.decodeIfPresent(Bool.self, forKey: .checkForUpdates) ?? d.checkForUpdates
+        useDiskIndex =
+            try c.decodeIfPresent(Bool.self, forKey: .useDiskIndex) ?? d.useDiskIndex
 
         // Clamp rather than reject: a hand-typed 0 or 9999 should land somewhere sensible.
         textSize = min(max(textSize, Settings.textSizeRange.lowerBound), Settings.textSizeRange.upperBound)

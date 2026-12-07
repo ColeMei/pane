@@ -127,6 +127,15 @@ public enum VaultIO {
         return (MarkdownDocument.normalizeTrailingNewline(raw), ContentHash.of(data))
     }
 
+    /// Read-only fast load for background indexing: keeps `IOPOL_MATERIALIZE_DATALESS_FILES_OFF`
+    /// so evicted notes fail immediately without blocking, while skipping `NSFileCoordinator` XPC
+    /// roundtrips across thousands of read-only index reads (PLAN-0.8.0 D3/D5).
+    public static func loadTextForIndexing(_ url: URL) throws -> String {
+        let data = try readWithoutMaterializing(url)
+        guard let raw = String(data: data, encoding: .utf8) else { throw VaultError.notUTF8(url) }
+        return MarkdownDocument.normalizeTrailingNewline(raw)
+    }
+
     // MARK: - Writing
 
     public enum WriteOutcome: Equatable, Sendable {
@@ -414,6 +423,58 @@ public enum VaultIO {
         return names
             .filter(NoteFilename.isNoteFile)
             .map { vault.appendingPathComponent($0) }
+    }
+
+    /// Whole-nanosecond file metadata read via `lstat` / `fstatat` without opening or materialising
+    /// the file (PLAN-0.8.0 D3).
+    public struct FileMetadata: Equatable, Sendable {
+        public var filename: String
+        public var size: Int64
+        public var mtimeNs: Int64
+
+        public var modified: Date {
+            Date(timeIntervalSince1970: Double(mtimeNs) / 1_000_000_000.0)
+        }
+
+        public init(filename: String, size: Int64, mtimeNs: Int64) {
+            self.filename = filename
+            self.size = size
+            self.mtimeNs = mtimeNs
+        }
+    }
+
+    /// Reads size and whole-nanosecond mtime of `url` via `stat`, never materialising a dataless file.
+    public static func fileMetadata(of url: URL) -> FileMetadata? {
+        var st = stat()
+        guard stat(url.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return nil }
+        let mtimeNs = Int64(st.st_mtimespec.tv_sec) &* 1_000_000_000 &+ Int64(st.st_mtimespec.tv_nsec)
+        return FileMetadata(filename: url.lastPathComponent, size: st.st_size, mtimeNs: mtimeNs)
+    }
+
+    /// Every note in `vault` with exact byte size and whole-nanosecond mtime from directory
+    /// metadata alone (`opendir` + `fstatat`), never opening a file or materialising an iCloud
+    /// placeholder (PLAN-0.8.0 D3, D5).
+    public static func listNotesWithMetadata(in vault: URL) throws -> [FileMetadata] {
+        guard let dir = opendir(vault.path) else {
+            let code = POSIXErrorCode(rawValue: errno) ?? .ENOENT
+            throw POSIXError(code)
+        }
+        defer { closedir(dir) }
+        let dirfd = Darwin.dirfd(dir)
+
+        var out: [FileMetadata] = []
+        while let entry = readdir(dir) {
+            let name = withUnsafePointer(to: entry.pointee.d_name) { ptr in
+                ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN)) { String(cString: $0) }
+            }
+            guard NoteFilename.isNoteFile(name) else { continue }
+            var st = stat()
+            guard fstatat(dirfd, name, &st, 0) == 0,
+                  (st.st_mode & S_IFMT) == S_IFREG else { continue }
+            let mtimeNs = Int64(st.st_mtimespec.tv_sec) &* 1_000_000_000 &+ Int64(st.st_mtimespec.tv_nsec)
+            out.append(FileMetadata(filename: name, size: st.st_size, mtimeNs: mtimeNs))
+        }
+        return out
     }
 
     /// Note filenames with their modification dates from directory metadata alone (`getattrlistbulk`),

@@ -6,7 +6,7 @@
  * recency bands, the relative-time format) live in Swift where they are unit-tested.
  */
 
-import { desiredOverlayHeight, pointerMotion } from "./overlay";
+import { desiredOverlayHeight, OVERLAY_PANEL_HEIGHT, pointerMotion } from "./overlay";
 import { composing } from "./ime";
 
 export interface NoteSummary {
@@ -26,6 +26,7 @@ export interface NoteSummary {
 export interface SwitcherPaintSample {
   seq: number;
   query: string;
+  isOpen: boolean;
   renderMs: number;
   raf1Ms: number;
   paintMs: number;
@@ -94,13 +95,15 @@ export function mountSwitcher(options: SwitcherOptions) {
   /** Generation of the rows currently painted in the DOM; stale replies and actions are dropped. */
   let activeGeneration = 0;
   let totalMatches = 0;
+  let totalNotes = 0;
+  let indexedNotes = 0;
   let hasMore = false;
   let loadingMore = false;
   let lastRenderedBand: string | undefined;
   /** Scratch-only bench timing: armed only when Swift enables it in a bench scratch build. */
   let benchPaintEnabled = false;
   let paintSeq = 0;
-  let pendingPaint: { seq: number; generation: number; query: string; startedAt: number } | null = null;
+  let pendingPaint: { seq: number; generation: number; query: string; isOpen: boolean; startedAt: number } | null = null;
 
   function setBenchPaintEnabled(enabled: boolean): void {
     benchPaintEnabled = enabled;
@@ -156,7 +159,13 @@ export function mountSwitcher(options: SwitcherOptions) {
     lastRenderedBand = undefined;
     if (benchPaintEnabled) {
       paintSeq += 1;
-      pendingPaint = null;
+      pendingPaint = {
+        seq: paintSeq,
+        generation: queryGeneration,
+        query: "",
+        isOpen: true,
+        startedAt: performance.now(),
+      };
     }
     pointer.reset();
     show();
@@ -187,11 +196,17 @@ export function mountSwitcher(options: SwitcherOptions) {
     queryGeneration += 1;
     hasMore = false;
     loadingMore = false;
+    rows = [];
+    selected = 0;
+    selectedFilename = null;
     if (benchPaintEnabled) {
       paintSeq += 1;
       pendingPaint = null;
     }
     pane.removeAttribute("data-switcher");
+    // Release row DOM while hidden so re-opening ⌘P never lays out stale rows before fresh ones arrive.
+    list.innerHTML = "";
+    footer.innerHTML = "";
     options.onVisibilityChange(false, 0);
   }
 
@@ -231,7 +246,8 @@ export function mountSwitcher(options: SwitcherOptions) {
     forQuery: string,
     generation?: number,
     matchCount?: number,
-    more?: boolean
+    more?: boolean,
+    indexed?: number
   ): void {
     // A `requestNotes` already in flight when Recently Deleted opened would otherwise land here and
     // replace the deleted list with the vault's — the two share one panel and one round trip.
@@ -246,6 +262,8 @@ export function mountSwitcher(options: SwitcherOptions) {
     rows = notes;
     query = forQuery;
     totalMatches = matchCount ?? notes.length;
+    totalNotes = total;
+    indexedNotes = indexed ?? total;
     hasMore = Boolean(more);
     loadingMore = false;
     lastRenderedBand = undefined;
@@ -282,8 +300,10 @@ export function mountSwitcher(options: SwitcherOptions) {
       pendingPaint.generation === gen &&
       pendingPaint.query === forQuery
     ) {
-      const { seq, startedAt } = pendingPaint;
+      const { seq, isOpen: openTiming, startedAt } = pendingPaint;
       pendingPaint = null;
+      // Force synchronous layout so `renderMs` measures input/open -> DOM updated AND laid out.
+      void list.offsetHeight;
       const renderMs = performance.now() - startedAt;
       const renderedRows = rows.length;
       requestAnimationFrame(() => {
@@ -294,6 +314,7 @@ export function mountSwitcher(options: SwitcherOptions) {
           options.onBenchPaint?.({
             seq,
             query: forQuery,
+            isOpen: openTiming,
             renderMs,
             raf1Ms,
             paintMs: performance.now() - startedAt,
@@ -391,6 +412,10 @@ export function mountSwitcher(options: SwitcherOptions) {
     reportHeight();
   }
 
+  function formatCount(n: number): string {
+    return n.toLocaleString("en-US");
+  }
+
   /** A dead end becomes capture: ⏎ creates a note whose first line is the query. */
   function renderNoResults(): void {
     list.innerHTML = `
@@ -400,13 +425,27 @@ export function mountSwitcher(options: SwitcherOptions) {
         <span class="switcher__create-spacer"></span>
         <kbd>⏎</kbd>
       </div>`;
-    footer.innerHTML = "";
-    footer.style.display = "none";
+    if (mode === "notes" && query && indexedNotes < totalNotes) {
+      // D5 + decision 76: while first-launch background indexing is still catching up, say how
+      // much of the vault has been searched so a miss reads honestly.
+      footer.style.display = "";
+      footer.innerHTML = `<span>Searched ${formatCount(indexedNotes)} of ${formatCount(totalNotes)}</span><span class="switcher__footer-spacer"></span><span>⏎ create</span>`;
+    } else {
+      footer.innerHTML = "";
+      footer.style.display = "none";
+    }
     reportHeight();
+  }
+
+  function actionsHtml(): string {
+    return mode === "deleted"
+      ? `<span class="switcher__actions"><button class="switcher__action switcher__action--danger" data-forget aria-label="Delete permanently" data-tip="Delete permanently">${TRASH_SVG}</button></span>`
+      : `<span class="switcher__actions"><button class="switcher__action" data-pin aria-label="Pin" data-tip="Pin ⌘⏎">${PIN_OUTLINE_SVG}</button><button class="switcher__action" data-delete aria-label="Delete" data-tip="Delete ${options.deleteKeyCaps()}">✕</button></span>`;
   }
 
   function buildRowsHtml(slice: NoteSummary[], startIndex: number): string {
     let html = "";
+    const actions = actionsHtml();
     for (let i = 0; i < slice.length; i += 1) {
       const note = slice[i]!;
       const index = startIndex + i;
@@ -426,41 +465,18 @@ export function mountSwitcher(options: SwitcherOptions) {
       // and leading with the date buries it. Swift suppresses recency bands during a search for the
       // same reason: the list is ordered by relevance, so a date is metadata, not structure.
       const meta = query
-        ? `${preview}<span class="switcher__meta-spacer"></span><span class="switcher__time">${escapeHtml(note.time)}</span>`
+        ? `${preview}<span class="switcher__time">${escapeHtml(note.time)}</span>`
         : `<span class="switcher__time">${escapeHtml(note.time)}</span><span class="switcher__dot">·</span>${preview}`;
 
-      html += `
-        <div class="switcher__row" role="option" data-index="${index}"
-             aria-selected="${index === selected}">
-          <div class="switcher__row-top">
-            <span class="switcher__title">${escapeHtml(note.title || "Untitled")}</span>
-            ${note.pinned ? `<span class="switcher__pin">${PIN_SVG}</span>` : ""}
-            ${note.current ? `<span class="switcher__badge">CURRENT</span>` : ""}
-            <span class="switcher__row-spacer"></span>
-            ${
-              // Pinning still means nothing to a deleted note — it would sort it to the top of a
-              // list it is not in. Erasing it does. The old note here said that was "not a button
-              // this app is going to grow", on the reasoning that retention already answers it.
-              // It does not: retention answers "eventually", and the case that matters is a
-              // password pasted into the wrong pane, where the whole point is *now*. Without this
-              // the only way to remove it was to go and find the holding folder in Finder, which
-              // is a worse thing to ask than a button.
-              mode === "deleted"
-                ? `<span class="switcher__actions">
-              <button class="switcher__action switcher__action--danger" data-forget
-                      aria-label="Delete permanently"
-                      data-tip="Delete permanently">${TRASH_SVG}</button>
-            </span>`
-                : `<span class="switcher__actions">
-              <button class="switcher__action" data-pin
-                      aria-label="Pin" data-tip="Pin ⌘⏎">${PIN_OUTLINE_SVG}</button>
-              <button class="switcher__action" data-delete
-                      aria-label="Delete" data-tip="Delete ${options.deleteKeyCaps()}">✕</button>
-            </span>`
-            }
-          </div>
-          <div class="switcher__meta">${meta}</div>
-        </div>`;
+      const isSelected = index === selected;
+      // Only the selected row carries `.switcher__actions` (moved in O(1) on selection change);
+      // `.switcher__row-top` keeps `min-height: 22px` so every row has identical height while
+      // avoiding ~600 hidden button/SVG nodes across a 100-row page.
+      // On large pages (> 35 rows), rows past index 15 (> 2 full viewports below the fold) defer
+      // off-screen layout/paint via `content-visibility: auto` while staying in the real DOM (227).
+      const deferOffscreen = rows.length > 35 && index >= 16;
+      const rowClass = deferOffscreen ? "switcher__row switcher__row--deferred" : "switcher__row";
+      html += `<div class="${rowClass}" role="option" data-index="${index}" aria-selected="${isSelected}"><div class="switcher__row-top"><span class="switcher__title">${escapeHtml(note.title || "Untitled")}</span>${note.pinned ? `<span class="switcher__pin">${PIN_SVG}</span>` : ""}${note.current ? `<span class="switcher__badge">CURRENT</span>` : ""}${isSelected ? actions : ""}</div><div class="switcher__meta${query ? " switcher__meta--search" : ""}">${meta}</div></div>`;
     }
     return html;
   }
@@ -469,23 +485,41 @@ export function mountSwitcher(options: SwitcherOptions) {
     lastRenderedBand = undefined;
     const html = buildRowsHtml(rows, 0);
 
+    // Batch all DOM writes before layout reads so WebKit runs one layout pass instead of three.
     list.innerHTML = html + `<div class="switcher__fade" aria-hidden="true"></div>`;
-
-    updateFade();
 
     footer.style.display = "";
     const hints =
       mode === "deleted"
         ? `<span>${total} deleted</span><span class="switcher__footer-spacer"></span><span>↑↓ navigate</span><span>⏎ restore</span>`
         : query
-          ? `<span>${totalMatches} of ${total} notes match</span><span class="switcher__footer-spacer"></span><span>⏎ open</span>`
+          ? indexedNotes < total
+            ? `<span>Searched ${formatCount(indexedNotes)} of ${formatCount(total)}</span><span class="switcher__footer-spacer"></span><span>⏎ open</span>`
+            : `<span>${totalMatches} of ${total} notes match</span><span class="switcher__footer-spacer"></span><span>⏎ open</span>`
           : total < 8
             ? `<span>${total} notes</span><span class="switcher__footer-spacer"></span><span>⏎ open</span><span>⌘N new</span>`
             : `<span>${total} notes</span><span class="switcher__footer-spacer"></span><span>↑↓ navigate</span><span>⏎ open</span><span>⌘⏎ pin</span>`;
     footer.innerHTML = hints;
 
-    scrollSelectedIntoView();
-    reportHeight();
+    // Single layout read block BEFORE toggling `data-overflows`/`data-at-end`.
+    const scrollHeight = list.scrollHeight;
+    const clientHeight = list.clientHeight;
+    const scrollTop = list.scrollTop;
+    if (isOpen() && !heightReported) {
+      heightReported = true;
+      const chrome = root.offsetHeight - clientHeight;
+      options.onVisibilityChange(true, Math.min(chrome + scrollHeight, OVERLAY_PANEL_HEIGHT));
+    }
+
+    const overflows = scrollHeight > clientHeight + 1;
+    root.toggleAttribute("data-overflows", overflows);
+    root.toggleAttribute(
+      "data-at-end",
+      overflows && !hasMore && scrollTop + clientHeight >= scrollHeight - 1
+    );
+    if (selected !== 0 || scrollTop !== 0) {
+      scrollSelectedIntoView();
+    }
   }
 
   /**
@@ -541,14 +575,28 @@ export function mountSwitcher(options: SwitcherOptions) {
   }
 
   /** One selected row, and the pointer moves it — see the note on `select` in action-panel.ts. */
-  function select(index: number, options: { scroll?: boolean } = {}): void {
-    if (index === selected && !options.scroll) return;
+  function select(index: number, selectOpts: { scroll?: boolean } = {}): void {
+    if (index === selected && !selectOpts.scroll) return;
+    const prevRow = list.querySelector<HTMLElement>(`.switcher__row[data-index="${selected}"]`);
+    const nextRow = list.querySelector<HTMLElement>(`.switcher__row[data-index="${index}"]`);
+    const actionsEl = prevRow?.querySelector<HTMLElement>(".switcher__actions");
+    if (prevRow && prevRow !== nextRow) {
+      prevRow.setAttribute("aria-selected", "false");
+    }
     selected = index;
     selectedFilename = rows[selected]?.filename ?? null;
-    list.querySelectorAll<HTMLElement>(".switcher__row").forEach((row) => {
-      row.setAttribute("aria-selected", String(Number(row.dataset.index) === selected));
-    });
-    if (options.scroll) scrollSelectedIntoView();
+    if (nextRow) {
+      nextRow.setAttribute("aria-selected", "true");
+      const top = nextRow.querySelector<HTMLElement>(".switcher__row-top");
+      if (top && !top.querySelector(".switcher__actions")) {
+        if (actionsEl) {
+          top.appendChild(actionsEl);
+        } else {
+          top.insertAdjacentHTML("beforeend", actionsHtml());
+        }
+      }
+    }
+    if (selectOpts.scroll) scrollSelectedIntoView();
   }
 
   function activate(): void {
@@ -594,7 +642,7 @@ export function mountSwitcher(options: SwitcherOptions) {
       loadingMore = false;
       if (benchPaintEnabled) {
         paintSeq += 1;
-        pendingPaint = { seq: paintSeq, generation: queryGeneration, query: value, startedAt };
+        pendingPaint = { seq: paintSeq, generation: queryGeneration, query: value, isOpen: false, startedAt };
       }
       options.onQuery(value, queryGeneration, false);
     }

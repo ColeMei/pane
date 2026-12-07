@@ -51,6 +51,10 @@ public enum BuildProfile: Sendable, Equatable {
         }
     }
 
+    /// The folder under `~/Library/Caches` for disposable index caches (PLAN-0.8.0 D1).
+    /// Separate per profile so a debug run never shares or perturbs the daily build's cache.
+    public var cachesDirectoryName: String { supportDirectoryName }
+
     /// Where a fresh install puts the vault. Only ever a *default* — once `settings.json` exists it
     /// carries the answer, and the Storage tab can move it (decision 30).
     public var defaultVaultPath: String {

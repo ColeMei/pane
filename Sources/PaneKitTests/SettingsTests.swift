@@ -126,4 +126,16 @@ func runSettingsTests() {
             Check.equal(Set(labels).count, labels.count)
         }
     }
+
+    Check.suite("Disk index setting (D1)") {
+        Check.test("defaults to true and round-trips false") {
+            let missing = try? JSONDecoder().decode(Settings.self, from: Data(#"{"textSize": 15}"#.utf8))
+            Check.equal(missing?.useDiskIndex, true)
+
+            var disabled = Settings()
+            disabled.useDiskIndex = false
+            let data = try! JSONEncoder().encode(disabled)
+            Check.equal(try! JSONDecoder().decode(Settings.self, from: data).useDiskIndex, false)
+        }
+    }
 }

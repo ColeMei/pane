@@ -147,6 +147,14 @@
   gap: 2px;
   padding: var(--switcher-row-padding);
   cursor: default;
+  contain: layout style;
+}
+
+/* On large pages, rows well below the fold stay in the real DOM while skipping off-screen
+ * layout/paint until scrolled near the viewport. */
+.switcher__row--deferred {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 51px;
 }
 
 /* No `:hover` fill here either — the pointer moves the selection instead, so exactly one row is
@@ -160,9 +168,13 @@
   align-items: center;
   gap: 8px;
   min-width: 0;
+  /* Matches the 22px action buttons so unselected rows (which omit `.switcher__actions` until
+   * selected) stay the exact same height as the selected row — zero reflow on navigation. */
+  min-height: 22px;
 }
 
 .switcher__title {
+  min-width: 0;
   font-size: var(--size-title);
   font-weight: 500;
   color: var(--text-primary);
@@ -187,14 +199,11 @@
   color: var(--accent);
 }
 
-.switcher__row-spacer {
-  flex: 1;
-}
-
-/* Pin and delete, revealed on hover. Hidden rather than absent so the row never changes height. */
+/* Pin and delete, attached only to the selected row and pushed to the right edge. */
 .switcher__actions {
   display: flex;
   flex: none;
+  margin-left: auto;
   gap: 2px;
   color: var(--text-quaternary);
   visibility: hidden;
@@ -241,15 +250,16 @@
 }
 
 .switcher__preview {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
 /* Searching: the snippet leads and the time sits against the right edge. See the note in
  * switcher.ts for why the row reorders rather than keeping `time · snippet`. */
-.switcher__meta-spacer {
-  flex: 1;
-  min-width: 8px;
+.switcher__meta--search .switcher__time {
+  margin-left: auto;
+  padding-left: 8px;
 }
 
 /* A body match replaces the preview with the matched snippet, highlighted in place. */

@@ -35,11 +35,13 @@ func runBuildProfileTests() {
         Check.test("every location a profile names differs between the two") {
             let release: [(String, String)] = [
                 ("support directory", BuildProfile.release.supportDirectoryName),
+                ("caches directory", BuildProfile.release.cachesDirectoryName),
                 ("default vault", BuildProfile.release.defaultVaultPath),
                 ("iCloud vault", BuildProfile.release.iCloudVaultPath),
             ]
             let scratch: [(String, String)] = [
                 ("support directory", BuildProfile.scratch.supportDirectoryName),
+                ("caches directory", BuildProfile.scratch.cachesDirectoryName),
                 ("default vault", BuildProfile.scratch.defaultVaultPath),
                 ("iCloud vault", BuildProfile.scratch.iCloudVaultPath),
             ]

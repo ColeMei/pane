@@ -1140,7 +1140,7 @@ final class PaneController: NSObject {
             } else {
                 editor.callJSON(
                     "showNotes",
-                    ["[]", "0", "\"\"", String(activeSwitcherGeneration), "0", "false"]
+                    ["[]", "0", "\"\"", String(activeSwitcherGeneration), "0", "false", "0"]
                 )
             }
         }
@@ -1301,8 +1301,10 @@ final class PaneController: NSObject {
     // MARK: - External changes
 
     /// Reacts to the vault changing underneath us. Called on the main thread by the watcher.
-    func vaultChanged(filenames: [String]) {
-        refreshSwitcherIfOpen(refreshDisk: true)
+    func vaultChanged(filenames: [String], refreshSwitcherNow: Bool = true) {
+        if refreshSwitcherNow {
+            refreshSwitcherIfOpen(refreshDisk: true)
+        }
 
         guard let current = currentFilename else { return }
         guard filenames.contains(current) else {
@@ -1558,6 +1560,22 @@ final class PaneController: NSObject {
     private var activeSwitcherGeneration = 0
     /// Query generation WebContent has finished rendering; row actions and page fetches must match.
     private var renderedSwitcherGeneration = 0
+    /// Throttle live ⌘P refreshes while first-launch background indexing advances (PLAN-0.8.0 D5).
+    private var lastReconcileSwitcherRefresh: TimeInterval = 0
+
+    func reconcileProgress(indexed: Int, total: Int) {
+        guard switcherIsOpen, !switcherShowsDeleted else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if indexed < total, now - lastReconcileSwitcherRefresh < 0.25 {
+            return
+        }
+        lastReconcileSwitcherRefresh = now
+        refreshSwitcherIfOpen(refreshDisk: false)
+    }
+
+    func refreshSwitcherForIndexUpdate() {
+        refreshSwitcherIfOpen(refreshDisk: false)
+    }
 
     private func refreshSwitcherIfOpen(refreshDisk: Bool = false) {
         guard switcherIsOpen, !switcherShowsDeleted else { return }
@@ -1594,17 +1612,33 @@ final class PaneController: NSObject {
                   !self.switcherShowsDeleted,
                   page.generation == self.activeSwitcherGeneration
             else { return }
+            // Body-match rows render `match` instead of `preview`; strip the unused preview on the
+            // wire to keep IPC payloads small without altering `SwitcherRow` parity in PaneKit.
+            let wireRows: [SwitcherRow] = page.rows.map { row in
+                guard row.match != nil, !row.preview.isEmpty else { return row }
+                return SwitcherRow(
+                    filename: row.filename,
+                    title: row.title,
+                    time: row.time,
+                    preview: "",
+                    band: row.band,
+                    pinned: row.pinned,
+                    current: row.current,
+                    match: row.match
+                )
+            }
             // Arm `switcherSessionID` and `renderedSwitcherGeneration` only after WebContent has
             // finished rendering these rows so stale clicks/actions are dropped (222, 225).
             self.editor.callJSON(
                 "showNotes",
                 [
-                    EditorWebView.encode(page.rows),
+                    EditorWebView.encode(wireRows),
                     String(page.totalNotes),
                     EditorWebView.encode(page.query),
                     String(page.generation),
                     String(page.totalMatches),
                     page.hasMore ? "true" : "false",
+                    String(page.indexedNotes),
                 ]
             ) { [weak self] in
                 guard let self,
@@ -1999,10 +2033,11 @@ extension PaneController: EditorWebViewDelegate {
             // a re-opened switcher from collapsing the pane for a frame.
             if !open {
                 switcherPaneHeight = 0
+                applyContentHeight(heightWanted)
             } else if height > 0 {
                 switcherPaneHeight = PanelGeometry.paneHeight(forOverlay: height)
+                applyContentHeight(heightWanted)
             }
-            applyContentHeight(heightWanted)
 
         case .actionsOpen(let open, let height):
             actionsIsOpen = open
@@ -2119,11 +2154,16 @@ extension PaneController: EditorWebViewDelegate {
             showHeadingMenu(below: button, current: level)
 
         case .benchSwitcherPaint(
-            let seq, let query, let renderMs, let raf1Ms, let paintMs, let rows, let total
+            let seq, let query, let isOpen, let renderMs, let raf1Ms, let paintMs, let rows, let total
         ):
             recordBenchSwitcherPaint(
-                seq: seq, query: query, renderMs: renderMs, raf1Ms: raf1Ms,
+                seq: seq, query: query, isOpen: isOpen, renderMs: renderMs, raf1Ms: raf1Ms,
                 paintMs: paintMs, rows: rows, total: total
+            )
+
+        case .benchEditorKey(let seq, let renderMs, let raf1Ms, let paintMs, let docLength):
+            recordBenchEditorKey(
+                seq: seq, renderMs: renderMs, raf1Ms: raf1Ms, paintMs: paintMs, docLength: docLength
             )
         }
     }
@@ -2170,22 +2210,45 @@ extension PaneController: EditorWebViewDelegate {
     private func recordBenchSwitcherPaint(
         seq: Int,
         query: String,
+        isOpen: Bool,
         renderMs: Double,
         raf1Ms: Double,
         paintMs: Double,
         rows: Int,
         total: Int
     ) {
-        guard BuildProfile.current == .scratch, let url = benchPaintLogURL else { return }
-        let payload: [String: Any] = [
+        appendBenchPayload([
+            "kind": "switcher",
             "seq": seq,
             "query": query,
+            "isOpen": isOpen,
             "renderMs": renderMs,
             "raf1Ms": raf1Ms,
             "paintMs": paintMs,
             "rows": rows,
             "total": total,
-        ]
+        ])
+    }
+
+    private func recordBenchEditorKey(
+        seq: Int,
+        renderMs: Double,
+        raf1Ms: Double,
+        paintMs: Double,
+        docLength: Int
+    ) {
+        appendBenchPayload([
+            "kind": "editor_key",
+            "seq": seq,
+            "renderMs": renderMs,
+            "raf1Ms": raf1Ms,
+            "paintMs": paintMs,
+            "docLength": docLength,
+        ])
+    }
+
+    private func appendBenchPayload(_ payload: [String: Any]) {
+        guard BuildProfile.current == .scratch, let url = benchPaintLogURL else { return }
         guard var data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) else {
             return
         }

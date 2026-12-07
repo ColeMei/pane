@@ -117,11 +117,20 @@ type OutboundMessage =
       type: "benchSwitcherPaint";
       seq: number;
       query: string;
+      isOpen: boolean;
       renderMs: number;
       raf1Ms: number;
       paintMs: number;
       rows: number;
       total: number;
+    }
+  | {
+      type: "benchEditorKey";
+      seq: number;
+      renderMs: number;
+      raf1Ms: number;
+      paintMs: number;
+      docLength: number;
     };
 
 interface Rect {
@@ -341,6 +350,10 @@ function reportDragRegions(): void {
   });
 }
 
+let benchKeyTimerEnabled = false;
+let benchKeySeq = 0;
+let pendingEditorKey: { seq: number; startedAt: number } | null = null;
+
 const updateListener = EditorView.updateListener.of((update) => {
   if (update.docChanged && !applyingRemoteEdit) {
     notifyEdited(update.view);
@@ -358,6 +371,28 @@ const updateListener = EditorView.updateListener.of((update) => {
   // Optional because CodeMirror can fire an update during its own construction, before the bar
   // below has been mounted.
   if (update.docChanged || update.selectionSet) formatBar?.refresh();
+
+  if (benchKeyTimerEnabled && update.docChanged && !applyingRemoteEdit && pendingEditorKey) {
+    const { seq, startedAt } = pendingEditorKey;
+    pendingEditorKey = null;
+    // Force layout so `renderMs` reflects keystroke -> DOM updated and laid out (PLAN-0.8.0 §7).
+    void update.view.contentDOM.offsetHeight;
+    const renderMs = performance.now() - startedAt;
+    const docLength = update.state.doc.length;
+    requestAnimationFrame(() => {
+      const raf1Ms = performance.now() - startedAt;
+      requestAnimationFrame(() => {
+        send({
+          type: "benchEditorKey",
+          seq,
+          renderMs,
+          raf1Ms,
+          paintMs: performance.now() - startedAt,
+          docLength,
+        });
+      });
+    });
+  }
 });
 
 let formatBar: ReturnType<typeof mountFormatBar> | undefined;
@@ -881,6 +916,20 @@ const view = new EditorView({
   parent: editorHost,
 });
 
+// Scratch-only in-page keystroke timing for the 1 MiB typing bench (PLAN-0.8.0 §7).
+// Inactive unless `setBenchPaintEnabled(true)` is called by the bench harness.
+view.contentDOM.addEventListener(
+  "keydown",
+  (event) => {
+    if (!benchKeyTimerEnabled || event.isComposing) return;
+    if (event.metaKey || event.ctrlKey || event.altKey) return;
+    if (event.key.length !== 1) return;
+    benchKeySeq += 1;
+    pendingEditorKey = { seq: benchKeySeq, startedAt: performance.now() };
+  },
+  true
+);
+
 // ---------------------------------------------------------------------------------------------
 // Chrome
 // ---------------------------------------------------------------------------------------------
@@ -1252,18 +1301,21 @@ const host = {
     query: string,
     generation?: number,
     totalMatches?: number,
-    hasMore?: boolean
+    hasMore?: boolean,
+    indexedNotes?: number
   ): void {
-    switcher.render(notes, total, query, generation, totalMatches, hasMore);
+    switcher.render(notes, total, query, generation, totalMatches, hasMore, indexedNotes);
   },
 
   appendNotes(notes: NoteSummary[], generation: number, hasMore: boolean): void {
     switcher.append(notes, generation, hasMore);
   },
 
-  /** Scratch-only bench hook: arms in-page ⌘P paint timing (input → 2nd rAF). */
+  /** Scratch-only bench hook: arms in-page ⌘P and editor keystroke timing. */
   setBenchPaintEnabled(enabled: boolean): void {
     switcher.setBenchPaintEnabled(enabled);
+    benchKeyTimerEnabled = enabled;
+    if (!enabled) pendingEditorKey = null;
   },
 
   /** Recently Deleted's rows (decision 20). Same shape, same list, different verb on ⏎. */

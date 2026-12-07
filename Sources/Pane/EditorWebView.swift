@@ -68,9 +68,13 @@ enum PaneMessage {
     /// The format bar's heading button was pressed. Carries the button's rect (CSS pixels, top-left
     /// origin) and the caret's current heading level, so the menu can tick it.
     case headingMenu(button: CGRect, level: Int?)
-    /// Scratch-only bench probe: in-page ⌘P timing from input event to 2nd rAF (PLAN-0.8.0 §7).
+    /// Scratch-only bench probe: in-page ⌘P timing from input/open to DOM render and 2nd rAF (PLAN-0.8.0 §7).
     case benchSwitcherPaint(
-        seq: Int, query: String, renderMs: Double, raf1Ms: Double, paintMs: Double, rows: Int, total: Int
+        seq: Int, query: String, isOpen: Bool, renderMs: Double, raf1Ms: Double, paintMs: Double, rows: Int, total: Int
+    )
+    /// Scratch-only bench probe: in-page editor keystroke timing (keystroke -> rendered and 2nd rAF).
+    case benchEditorKey(
+        seq: Int, renderMs: Double, raf1Ms: Double, paintMs: Double, docLength: Int
     )
 
     init?(body: Any) {
@@ -169,11 +173,21 @@ enum PaneMessage {
             self = .benchSwitcherPaint(
                 seq: Int(number("seq")),
                 query: string("query"),
+                isOpen: dict["isOpen"] as? Bool ?? false,
                 renderMs: number("renderMs"),
                 raf1Ms: number("raf1Ms"),
                 paintMs: number("paintMs"),
                 rows: Int(number("rows")),
                 total: Int(number("total"))
+            )
+        case "benchEditorKey":
+            guard BuildProfile.current == .scratch else { return nil }
+            self = .benchEditorKey(
+                seq: Int(number("seq")),
+                renderMs: number("renderMs"),
+                raf1Ms: number("raf1Ms"),
+                paintMs: number("paintMs"),
+                docLength: Int(number("docLength"))
             )
         default:
             return nil

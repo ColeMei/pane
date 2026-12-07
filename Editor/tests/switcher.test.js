@@ -810,6 +810,26 @@ export function run(view, bar, doc) {
       footerText.includes("250 of 1000 notes match")
     );
 
+    // D5: partial first-launch background index reports "Searched X of Y" on both hits and misses.
+    window.paneHost.showNotes(notes(5), 10000, "alpha", queryReq.generation, 5, false, 3200);
+    const partialHitFooter = doc.getElementById("switcher-footer").textContent ?? "";
+    check(
+      "(D5) partial-index search footer prints 'Searched 3,200 of 10,000' on hits",
+      "Searched 3,200 of 10,000",
+      partialHitFooter,
+      partialHitFooter.includes("Searched 3,200 of 10,000")
+    );
+
+    window.paneHost.showNotes([], 10000, "alpha", queryReq.generation, 0, false, 3200);
+    const partialMissFooter = doc.getElementById("switcher-footer").textContent ?? "";
+    check(
+      "(D5) partial-index search footer stays visible on 0 hits so a miss reads honestly",
+      "Searched 3,200 of 10,000",
+      partialMissFooter,
+      getComputedStyle(doc.getElementById("switcher-footer")).display !== "none" &&
+        partialMissFooter.includes("Searched 3,200 of 10,000")
+    );
+
     if (real) handlers.pane = real;
     else delete handlers.pane;
     press("Escape");

@@ -46,13 +46,32 @@ public final class VaultService: @unchecked Sendable {
 
     /// Owned exclusively by `indexQueue`.
     private let index = NoteIndex()
-    /// Session whose entries `index` currently holds; touched only on `indexQueue`.
+    /// Disposable SQLite cache (PLAN-0.8.0 D1–D3); nil when disabled, unconfigured, or fell back.
+    private var diskIndex: SQLiteNoteIndex?
+    private var diskIndexOpened = false
+    private var useDiskIndexFlag: Bool
+    /// Session whose entries `index`/`diskIndex` currently hold; touched only on `indexQueue`.
     private var indexSessionID: UUID
     /// Whether `index.refresh` has completed at least once for `indexSessionID`; touched only on `indexQueue`.
     private var indexHasRefreshed = false
+    /// Monotonic token fencing cooperative background reconcile batches on `indexQueue`.
+    private var activeReconcileToken: UInt64 = 0
+    private var activeReconcilePlan: SQLiteNoteIndex.ReconcilePlan?
+    private var isReconcileInFlight = false
+    private var lastReconcileCompletedAt: Date?
+
+    private struct DiskIndexStatus: Sendable {
+        var active: Bool = false
+        var url: URL? = nil
+    }
+    private let diskIndexStatus = OSAllocatedUnfairLock(initialState: DiskIndexStatus())
+    /// Bumped immediately from `shutdown()` / `setVault()` so queued reconcile batches stop early.
+    private let reconcileCancelEpoch = OSAllocatedUnfairLock(initialState: UInt64(0))
 
     /// Resolved once at init so both `writeQueue` and `indexQueue` read an immutable value.
     private let deletedStore: URL?
+    private let cacheDirectory: URL?
+    private let reconcileBatchSize: Int
     private let availabilityOf: @Sendable (URL) -> NoteAvailability
     private let materialize: @Sendable (URL) throws -> Void
 
@@ -89,6 +108,9 @@ public final class VaultService: @unchecked Sendable {
     public init(
         vault: URL,
         deletedStore: URL? = try? RecentlyDeleted.standardStore(),
+        cacheDirectory: URL? = nil,
+        useDiskIndex: Bool = true,
+        reconcileBatchSize: Int = 50,
         availabilityOf: @escaping @Sendable (URL) -> NoteAvailability = VaultIO.availability(of:),
         materialize: @escaping @Sendable (URL) throws -> Void = { try VaultIO.materialize($0) }
     ) {
@@ -97,8 +119,142 @@ public final class VaultService: @unchecked Sendable {
         self.queryFence = OSAllocatedUnfairLock(initialState: QueryFence(sessionID: initial.id))
         self.indexSessionID = initial.id
         self.deletedStore = deletedStore
+        self.cacheDirectory = cacheDirectory
+        self.useDiskIndexFlag = useDiskIndex
+        self.reconcileBatchSize = max(1, reconcileBatchSize)
         self.availabilityOf = availabilityOf
         self.materialize = materialize
+    }
+
+    public var isUsingDiskIndex: Bool {
+        diskIndexStatus.withLock { $0.active }
+    }
+
+    public var indexCacheURL: URL? {
+        diskIndexStatus.withLock { $0.url }
+    }
+
+    /// Switches between SQLite cache and in-memory fallback at runtime when `"useDiskIndex"` is
+    /// edited in `settings.json` (PLAN-0.8.0 D1).
+    public func setUseDiskIndex(_ enabled: Bool) {
+        let session = currentSession
+        reconcileCancelEpoch.withLock { $0 &+= 1 }
+        indexQueue.async {
+            guard self.isCurrent(session) else { return }
+            guard self.useDiskIndexFlag != enabled else { return }
+            self.useDiskIndexFlag = enabled
+            self.diskIndex?.close()
+            self.diskIndex = nil
+            self.diskIndexOpened = false
+            self.index.reset()
+            self.indexHasRefreshed = false
+            self.activeReconcilePlan = nil
+            self.isReconcileInFlight = false
+            self.lastReconcileCompletedAt = nil
+            self.diskIndexStatus.withLock {
+                $0.active = false
+                $0.url = nil
+            }
+            self.syncIndexSession(session)
+        }
+    }
+
+    /// Runs a cooperative background reconcile off the main thread (PLAN-0.8.0 D3 layer 3, D5).
+    ///
+    /// Lists the vault directory immediately so ⌘P can open and browse right away, then indexes
+    /// changed/new bodies in small batches that yield between turns so interactive ⌘P queries and
+    /// Layer 1 writes never stall behind a large build.
+    public func startBackgroundReconcile(
+        onProgress: (@MainActor (Int, Int) -> Void)? = nil,
+        completion: (@MainActor (Bool) -> Void)? = nil
+    ) {
+        let session = currentSession
+        let cancelEpoch = reconcileCancelEpoch.withLock { $0 }
+        indexQueue.async {
+            self.beginReconcileOnIndexQueue(
+                session: session,
+                cancelEpoch: cancelEpoch,
+                onProgress: onProgress,
+                completion: completion
+            )
+        }
+    }
+
+    /// Runs a background reconcile on summon only if the last completed reconcile is older than
+    /// `maxAge` (default ~10 minutes — PLAN-0.8.0 D3 layer 3).
+    public func reconcileIfStale(
+        maxAge: TimeInterval = 600,
+        onProgress: (@MainActor (Int, Int) -> Void)? = nil,
+        completion: (@MainActor (Bool) -> Void)? = nil
+    ) {
+        let session = currentSession
+        let cancelEpoch = reconcileCancelEpoch.withLock { $0 }
+        indexQueue.async {
+            guard self.isCurrent(session) else { return }
+            self.syncIndexSession(session)
+            if self.isReconcileInFlight {
+                self.deliverOnMain(session: session) { completion?(true) }
+                return
+            }
+            if let last = self.lastReconcileCompletedAt, Date().timeIntervalSince(last) < maxAge {
+                self.deliverOnMain(session: session) { completion?(true) }
+                return
+            }
+            self.beginReconcileOnIndexQueue(
+                session: session,
+                cancelEpoch: cancelEpoch,
+                onProgress: onProgress,
+                completion: completion
+            )
+        }
+    }
+
+    /// Re-checks specific paths on disk after an FSEvents callback, never reading meaning into
+    /// event flags and never materialising evicted notes (PLAN-0.8.0 D3 layer 2).
+    public func reconcilePaths(
+        _ filenames: [String],
+        completion: (@MainActor () -> Void)? = nil
+    ) {
+        let session = currentSession
+        indexQueue.async {
+            guard self.isCurrent(session) else { return }
+            self.syncIndexSession(session)
+            if let disk = self.diskIndex {
+                for name in filenames {
+                    guard self.isCurrent(session) else { return }
+                    _ = try? disk.reconcilePath(name, in: session.url, availabilityOf: self.availabilityOf)
+                }
+            } else {
+                if (try? self.index.refresh(vault: session.url, availabilityOf: self.availabilityOf)) != nil {
+                    self.indexHasRefreshed = true
+                }
+            }
+            self.deliverOnMain(session: session) { completion?() }
+        }
+    }
+
+    /// Drains pending saves, cancels background indexing, and closes the SQLite cache cleanly
+    /// (purging deleted text and checkpointing WAL — PLAN-0.8.0 §7 item 6c).
+    public func shutdown(timeout: TimeInterval = 2.0) {
+        let deadline = Date().addingTimeInterval(max(0, timeout))
+        _ = drain(timeout: timeout)
+        reconcileCancelEpoch.withLock { $0 &+= 1 }
+        let remaining = max(0.05, deadline.timeIntervalSinceNow)
+        let closed = DispatchSemaphore(value: 0)
+        indexQueue.async {
+            self.activeReconcileToken &+= 1
+            self.activeReconcilePlan = nil
+            self.isReconcileInFlight = false
+            self.diskIndex?.close()
+            self.diskIndex = nil
+            self.diskIndexOpened = false
+            self.diskIndexStatus.withLock {
+                $0.active = false
+                $0.url = nil
+            }
+            closed.signal()
+        }
+        _ = closed.wait(timeout: .now() + remaining)
     }
 
     public var currentSession: VaultSession {
@@ -126,6 +282,7 @@ public final class VaultService: @unchecked Sendable {
         pendingWriteReplies.withLock { state in
             state.entries.removeAll { $0.session.id != next.id }
         }
+        reconcileCancelEpoch.withLock { $0 &+= 1 }
         indexQueue.async {
             guard self.isCurrent(next) else { return }
             self.syncIndexSession(next)
@@ -135,13 +292,161 @@ public final class VaultService: @unchecked Sendable {
 
     // MARK: - Delivery and index helpers
 
-    /// Must be called on `indexQueue`. Resets `NoteIndex` the first time `indexQueue` serves a new
-    /// session so entries from a previous vault can never leak into `titles()` or `rows()`.
+    /// Must be called on `indexQueue`. Resets/reopens the index the first time `indexQueue` serves
+    /// a session so entries from a previous vault can never leak into `titles()` or `queryNotes()`.
     private func syncIndexSession(_ session: VaultSession) {
         if indexSessionID != session.id {
+            diskIndex?.close()
+            diskIndex = nil
+            diskIndexOpened = false
             index.reset()
             indexSessionID = session.id
             indexHasRefreshed = false
+            activeReconcileToken &+= 1
+            activeReconcilePlan = nil
+            isReconcileInFlight = false
+            lastReconcileCompletedAt = nil
+            diskIndexStatus.withLock {
+                $0.active = false
+                $0.url = nil
+            }
+        }
+        if !diskIndexOpened {
+            diskIndexOpened = true
+            if useDiskIndexFlag, let dir = cacheDirectory {
+                do {
+                    let opened = try SQLiteNoteIndex(vault: session.url, cacheDirectory: dir)
+                    let dbURL = opened.dbURL
+                    diskIndex = opened
+                    diskIndexStatus.withLock {
+                        $0.active = true
+                        $0.url = dbURL
+                    }
+                } catch {
+                    // D1 / §7 item 5: if SQLite cache cannot be created, fall back to in-memory.
+                    diskIndex = nil
+                    diskIndexStatus.withLock {
+                        $0.active = false
+                        $0.url = nil
+                    }
+                }
+            }
+        }
+    }
+
+    /// Must be called on `indexQueue`.
+    private func beginReconcileOnIndexQueue(
+        session: VaultSession,
+        cancelEpoch: UInt64,
+        onProgress: (@MainActor (Int, Int) -> Void)?,
+        completion: (@MainActor (Bool) -> Void)?
+    ) {
+        guard isCurrent(session), reconcileCancelEpoch.withLock({ $0 }) == cancelEpoch else {
+            deliverOnMain(session: session) { completion?(false) }
+            return
+        }
+        syncIndexSession(session)
+        activeReconcileToken &+= 1
+        activeReconcilePlan = nil
+        let token = activeReconcileToken
+
+        guard let disk = diskIndex else {
+            let ok = (try? index.refresh(vault: session.url, availabilityOf: availabilityOf)) != nil
+            if ok {
+                indexHasRefreshed = true
+                lastReconcileCompletedAt = Date()
+            }
+            deliverOnMain(session: session) { completion?(ok) }
+            return
+        }
+
+        guard let initialPlan = try? disk.beginReconcile(vault: session.url) else {
+            deliverOnMain(session: session) { completion?(false) }
+            return
+        }
+
+        if initialPlan.isComplete {
+            isReconcileInFlight = false
+            lastReconcileCompletedAt = Date()
+            let indexed = disk.indexedNotes
+            let total = disk.totalNotes
+            deliverOnMain(session: session) {
+                onProgress?(indexed, total)
+                completion?(true)
+            }
+            return
+        }
+
+        activeReconcilePlan = initialPlan
+        isReconcileInFlight = true
+        if disk.indexedNotes < disk.totalNotes {
+            let indexed = disk.indexedNotes
+            let total = disk.totalNotes
+            deliverOnMain(session: session) { onProgress?(indexed, total) }
+        }
+
+        scheduleReconcileStep(
+            session: session,
+            token: token,
+            cancelEpoch: cancelEpoch,
+            onProgress: onProgress,
+            completion: completion
+        )
+    }
+
+    private func scheduleReconcileStep(
+        session: VaultSession,
+        token: UInt64,
+        cancelEpoch: UInt64,
+        onProgress: (@MainActor (Int, Int) -> Void)?,
+        completion: (@MainActor (Bool) -> Void)?
+    ) {
+        indexQueue.async {
+            guard self.isCurrent(session),
+                  self.activeReconcileToken == token,
+                  self.reconcileCancelEpoch.withLock({ $0 }) == cancelEpoch,
+                  let disk = self.diskIndex,
+                  var plan = self.activeReconcilePlan else {
+                if self.activeReconcileToken == token {
+                    self.activeReconcilePlan = nil
+                    self.isReconcileInFlight = false
+                }
+                self.deliverOnMain(session: session) { completion?(false) }
+                return
+            }
+            do {
+                let status = try disk.stepReconcile(
+                    &plan,
+                    vault: session.url,
+                    batchSize: self.reconcileBatchSize,
+                    availabilityOf: self.availabilityOf
+                )
+                if status.done {
+                    self.activeReconcilePlan = nil
+                    self.isReconcileInFlight = false
+                    self.lastReconcileCompletedAt = Date()
+                    self.deliverOnMain(session: session) {
+                        onProgress?(status.indexed, status.total)
+                        completion?(true)
+                    }
+                } else {
+                    self.activeReconcilePlan = plan
+                    self.deliverOnMain(session: session) {
+                        onProgress?(status.indexed, status.total)
+                    }
+                    self.scheduleReconcileStep(
+                        session: session,
+                        token: token,
+                        cancelEpoch: cancelEpoch,
+                        onProgress: onProgress,
+                        completion: completion
+                    )
+                }
+            } catch {
+                self.activeReconcilePlan = nil
+                self.isReconcileInFlight = false
+                self.deliverOnMain(session: session) { completion?(false) }
+            }
         }
     }
 
@@ -157,11 +462,23 @@ public final class VaultService: @unchecked Sendable {
         queryFence.withLock { $0.epoch &+= 1 }
     }
 
-    private func enqueueIndexUpdate(session: VaultSession, filename: String, text: String, modified: Date) {
+    private func enqueueIndexUpdate(
+        session: VaultSession,
+        filename: String,
+        text: String,
+        modified: Date,
+        fileMeta: VaultIO.FileMetadata? = nil
+    ) {
+        let size = fileMeta?.size ?? Int64(text.utf8.count)
+        let mtimeNs = fileMeta?.mtimeNs ?? Int64(modified.timeIntervalSince1970 * 1_000_000_000.0)
         indexQueue.async {
             guard self.isCurrent(session) else { return }
             self.syncIndexSession(session)
-            self.index.update(filename: filename, text: text, modified: modified)
+            if let disk = self.diskIndex {
+                _ = try? disk.upsertFromWrite(filename: filename, text: text, size: size, mtimeNs: mtimeNs)
+            } else {
+                self.index.update(filename: filename, text: text, modified: fileMeta?.modified ?? modified)
+            }
         }
     }
 
@@ -169,18 +486,33 @@ public final class VaultService: @unchecked Sendable {
         indexQueue.async {
             guard self.isCurrent(session) else { return }
             self.syncIndexSession(session)
-            self.index.forget(filename)
+            if let disk = self.diskIndex {
+                _ = try? disk.forget(filename)
+            } else {
+                self.index.forget(filename)
+            }
         }
     }
 
     private func enqueueIndexRename(
-        session: VaultSession, from oldName: String, to newName: String, text: String, modified: Date
+        session: VaultSession,
+        from oldName: String,
+        to newName: String,
+        text: String,
+        modified: Date,
+        fileMeta: VaultIO.FileMetadata? = nil
     ) {
+        let size = fileMeta?.size ?? Int64(text.utf8.count)
+        let mtimeNs = fileMeta?.mtimeNs ?? Int64(modified.timeIntervalSince1970 * 1_000_000_000.0)
         indexQueue.async {
             guard self.isCurrent(session) else { return }
             self.syncIndexSession(session)
-            self.index.forget(oldName)
-            self.index.update(filename: newName, text: text, modified: modified)
+            if let disk = self.diskIndex {
+                _ = try? disk.rename(from: oldName, to: newName, text: text, size: size, mtimeNs: mtimeNs)
+            } else {
+                self.index.forget(oldName)
+                self.index.update(filename: newName, text: text, modified: fileMeta?.modified ?? modified)
+            }
         }
     }
 
@@ -277,21 +609,50 @@ public final class VaultService: @unchecked Sendable {
         indexQueue.async {
             guard self.isQueryActive(session: session, generation: generation, epoch: epoch) else { return }
             self.syncIndexSession(session)
-            if refresh || !self.indexHasRefreshed {
-                if (try? self.index.refresh(vault: session.url, availabilityOf: self.availabilityOf)) != nil {
-                    self.indexHasRefreshed = true
+
+            let page: NoteIndex.Page?
+            if let disk = self.diskIndex {
+                // D3 + §7: with the SQLite index active, ⌘P never runs a blocking full-vault
+                // refresh on open. If ⌘P opens before launch reconcile has even listed a brand-new
+                // vault, kick off background reconcile now (its directory listing populates titles
+                // immediately and indexes bodies in batches off-main).
+                if disk.totalNotes == 0 && !self.isReconcileInFlight && self.lastReconcileCompletedAt == nil {
+                    let cancelEpoch = self.reconcileCancelEpoch.withLock { $0 }
+                    self.beginReconcileOnIndexQueue(
+                        session: session,
+                        cancelEpoch: cancelEpoch,
+                        onProgress: nil,
+                        completion: nil
+                    )
                 }
+                guard self.isQueryActive(session: session, generation: generation, epoch: epoch) else { return }
+                page = disk.beginQuery(
+                    query: query,
+                    generation: generation,
+                    state: state,
+                    current: current,
+                    order: order,
+                    pageSize: pageSize,
+                    shouldCancel: { !self.isQueryActive(session: session, generation: generation, epoch: epoch) }
+                )
+            } else {
+                if refresh || !self.indexHasRefreshed {
+                    if (try? self.index.refresh(vault: session.url, availabilityOf: self.availabilityOf)) != nil {
+                        self.indexHasRefreshed = true
+                    }
+                }
+                guard self.isQueryActive(session: session, generation: generation, epoch: epoch) else { return }
+                page = self.index.beginQuery(
+                    query: query,
+                    generation: generation,
+                    state: state,
+                    current: current,
+                    order: order,
+                    pageSize: pageSize,
+                    shouldCancel: { !self.isQueryActive(session: session, generation: generation, epoch: epoch) }
+                )
             }
-            guard self.isQueryActive(session: session, generation: generation, epoch: epoch) else { return }
-            guard let page = self.index.beginQuery(
-                query: query,
-                generation: generation,
-                state: state,
-                current: current,
-                order: order,
-                pageSize: pageSize,
-                shouldCancel: { !self.isQueryActive(session: session, generation: generation, epoch: epoch) }
-            ) else { return }
+            guard let page else { return }
             guard self.isQueryActive(session: session, generation: generation, epoch: epoch) else { return }
             self.deliverOnMain(session: session) {
                 guard self.isQueryActive(session: session, generation: generation, epoch: epoch) else { return }
@@ -317,9 +678,13 @@ public final class VaultService: @unchecked Sendable {
         indexQueue.async {
             guard self.isQueryActive(session: session, generation: generation, epoch: activeEpoch) else { return }
             self.syncIndexSession(session)
-            guard let page = self.index.nextPage(
-                generation: generation, offset: offset, pageSize: pageSize
-            ) else { return }
+            let page: NoteIndex.Page?
+            if let disk = self.diskIndex {
+                page = disk.nextPage(generation: generation, offset: offset, pageSize: pageSize)
+            } else {
+                page = self.index.nextPage(generation: generation, offset: offset, pageSize: pageSize)
+            }
+            guard let page else { return }
             self.deliverOnMain(session: session) {
                 guard self.isQueryActive(session: session, generation: generation, epoch: activeEpoch) else { return }
                 completion(page)
@@ -341,6 +706,27 @@ public final class VaultService: @unchecked Sendable {
         indexQueue.async {
             guard self.isCurrent(session) else { return }
             self.syncIndexSession(session)
+            if let disk = self.diskIndex {
+                if refresh {
+                    _ = try? disk.reconcileAll(vault: session.url, availabilityOf: self.availabilityOf)
+                    self.lastReconcileCompletedAt = Date()
+                }
+                guard self.isCurrent(session) else { return }
+                let page = disk.beginQuery(
+                    query: query,
+                    generation: 0,
+                    state: state,
+                    current: current,
+                    order: order,
+                    pageSize: max(1, disk.totalNotes)
+                )
+                let rows = page?.rows ?? []
+                let total = disk.totalNotes
+                self.deliverOnMain(session: session) {
+                    completion(Snapshot(rows: rows, total: total, query: query))
+                }
+                return
+            }
             if refresh {
                 if (try? self.index.refresh(vault: session.url, availabilityOf: self.availabilityOf)) != nil {
                     self.indexHasRefreshed = true
@@ -440,7 +826,10 @@ public final class VaultService: @unchecked Sendable {
             case .available:
                 do {
                     let (text, hash) = try VaultIO.loadText(url)
-                    self.enqueueIndexUpdate(session: session, filename: filename, text: text, modified: Date())
+                    let meta = VaultIO.fileMetadata(of: url)
+                    self.enqueueIndexUpdate(
+                        session: session, filename: filename, text: text, modified: Date(), fileMeta: meta
+                    )
                     result = .loaded(text: text, hash: hash)
                 } catch {
                     result = .failed(String(describing: error))
@@ -512,11 +901,13 @@ public final class VaultService: @unchecked Sendable {
                 let now = Date()
                 for siblingURL in writtenURLs {
                     if let loaded = try? VaultIO.loadText(siblingURL) {
+                        let meta = VaultIO.fileMetadata(of: siblingURL)
                         self.enqueueIndexUpdate(
                             session: session,
                             filename: siblingURL.lastPathComponent,
                             text: loaded.text,
-                            modified: now
+                            modified: now,
+                            fileMeta: meta
                         )
                     } else {
                         needsRefresh = true
@@ -526,7 +917,15 @@ public final class VaultService: @unchecked Sendable {
                     self.indexQueue.async {
                         guard self.isCurrent(session) else { return }
                         self.syncIndexSession(session)
-                        _ = try? self.index.refresh(vault: session.url, availabilityOf: self.availabilityOf)
+                        if let disk = self.diskIndex {
+                            for siblingURL in writtenURLs {
+                                _ = try? disk.reconcilePath(
+                                    siblingURL.lastPathComponent, in: session.url, availabilityOf: self.availabilityOf
+                                )
+                            }
+                        } else {
+                            _ = try? self.index.refresh(vault: session.url, availabilityOf: self.availabilityOf)
+                        }
                     }
                 }
             }
@@ -555,11 +954,19 @@ public final class VaultService: @unchecked Sendable {
             do {
                 switch try VaultIO.write(text: text, to: url, expectedHash: expectedHash) {
                 case .written(let hash):
-                    self.enqueueIndexUpdate(session: session, filename: filename, text: text, modified: Date())
+                    let meta = VaultIO.fileMetadata(of: url)
+                    self.enqueueIndexUpdate(
+                        session: session, filename: filename, text: text, modified: Date(), fileMeta: meta
+                    )
                     result = .written(hash: hash)
                 case .conflicted(let sibling, let hash):
+                    let meta = VaultIO.fileMetadata(of: sibling)
                     self.enqueueIndexUpdate(
-                        session: session, filename: sibling.lastPathComponent, text: text, modified: Date()
+                        session: session,
+                        filename: sibling.lastPathComponent,
+                        text: text,
+                        modified: Date(),
+                        fileMeta: meta
                     )
                     result = .conflicted(sibling: sibling.lastPathComponent, hash: hash)
                 }
@@ -597,8 +1004,9 @@ public final class VaultService: @unchecked Sendable {
             let result: Result<(filename: String, hash: String), any Error>
             do {
                 let created = try VaultIO.createExclusive(text: text, in: session.url)
+                let meta = VaultIO.fileMetadata(of: session.url.appendingPathComponent(created.filename))
                 self.enqueueIndexUpdate(
-                    session: session, filename: created.filename, text: text, modified: Date()
+                    session: session, filename: created.filename, text: text, modified: Date(), fileMeta: meta
                 )
                 result = .success(created)
             } catch {
@@ -680,8 +1088,14 @@ public final class VaultService: @unchecked Sendable {
                 coordinator.item(at: from, willMoveTo: to)
                 try FileManager.default.moveItem(at: from, to: to)
                 coordinator.item(at: from, didMoveTo: to)
+                let meta = VaultIO.fileMetadata(of: destination)
                 self.enqueueIndexRename(
-                    session: session, from: filename, to: newName, text: text, modified: Date()
+                    session: session,
+                    from: filename,
+                    to: newName,
+                    text: text,
+                    modified: Date(),
+                    fileMeta: meta
                 )
                 result = .renamed(to: newName)
             } catch {
@@ -796,7 +1210,11 @@ public final class VaultService: @unchecked Sendable {
         indexQueue.async {
             guard self.isCurrent(session) else { return }
             self.syncIndexSession(session)
-            self.index.forget(filename)
+            if let disk = self.diskIndex {
+                _ = try? disk.forget(filename)
+            } else {
+                self.index.forget(filename)
+            }
             self.deliverOnMain(session: session) { completion() }
         }
     }
@@ -850,12 +1268,21 @@ public final class VaultService: @unchecked Sendable {
             if let restored {
                 let url = session.url.appendingPathComponent(restored)
                 if self.availabilityOf(url) == .available, let loaded = try? VaultIO.loadText(url) {
-                    self.enqueueIndexUpdate(session: session, filename: restored, text: loaded.text, modified: Date())
+                    let meta = VaultIO.fileMetadata(of: url)
+                    self.enqueueIndexUpdate(
+                        session: session, filename: restored, text: loaded.text, modified: Date(), fileMeta: meta
+                    )
                 } else {
                     self.indexQueue.async {
                         guard self.isCurrent(session) else { return }
                         self.syncIndexSession(session)
-                        _ = try? self.index.refresh(vault: session.url, availabilityOf: self.availabilityOf)
+                        if let disk = self.diskIndex {
+                            _ = try? disk.reconcilePath(
+                                restored, in: session.url, availabilityOf: self.availabilityOf
+                            )
+                        } else {
+                            _ = try? self.index.refresh(vault: session.url, availabilityOf: self.availabilityOf)
+                        }
                     }
                 }
             }
@@ -906,9 +1333,16 @@ public final class VaultService: @unchecked Sendable {
             map.reserveCapacity(filenames.count)
             for name in filenames {
                 guard self.isCurrent(session) else { return }
-                if !refreshing.contains(name), let cached = self.index.record(name) {
-                    map[name] = cached.title
-                    continue
+                if !refreshing.contains(name) {
+                    if let disk = self.diskIndex,
+                       disk.hasIndexedEntry(for: name),
+                       let title = disk.title(for: name) {
+                        map[name] = title
+                        continue
+                    } else if self.diskIndex == nil, let cached = self.index.record(name) {
+                        map[name] = cached.title
+                        continue
+                    }
                 }
                 let url = session.url.appendingPathComponent(name)
                 switch self.availabilityOf(url) {
