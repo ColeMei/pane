@@ -643,6 +643,51 @@ func runDiskIndexTests() {
             }
         }
 
+        Check.test("both search indexes use small blocks across real edits (232)") {
+            let vault = makeDiskTestDir("pane-blocks-vault")
+            let cache = makeDiskTestDir("pane-blocks-cache")
+            let index = try! SQLiteNoteIndex(vault: vault, cacheDirectory: cache)
+            let name = "2026-12-13-1200-blocks.md"
+            // Enough distinct trigrams and short tokens to span several blocks in each table.
+            let body = String((0..<500).map { Character(UnicodeScalar(0x4E00 + $0)!) })
+            for edit in 1...3 {
+                let text = "# Note\n\n\(body)\nrevision\(edit) 雪\(edit)\n"
+                try! index.upsertFromWrite(
+                    filename: name, text: text, size: Int64(text.utf8.count), mtimeNs: Int64(edit)
+                )
+            }
+            index.close()
+            let reopened = try! SQLiteNoteIndex(vault: vault, cacheDirectory: cache)
+            defer { reopened.close() }
+            let queries = [("revision3", 1), ("雪3", 1), ("revision2", 0), ("雪2", 0)]
+            for (generation, test) in queries.enumerated() {
+                let (query, hits) = test
+                let page = reopened.beginQuery(query: query, generation: generation, state: AppState(), current: nil)
+                Check.equal(page?.totalMatches, hits, "after reopen: \(query)")
+            }
+
+            // Measure stored blocks rather than timing a commit on the CI runner.
+            var handle: OpaquePointer?
+            guard sqlite3_open_v2(reopened.dbURL.path, &handle, SQLITE_OPEN_READONLY, nil) == SQLITE_OK,
+                  let db = handle else {
+                Check.expect(false, "open index for block measurement")
+                return
+            }
+            defer { sqlite3_close_v2(db) }
+            for table in ["notes_fts", "notes_short_fts"] {
+                var stmt: OpaquePointer?
+                defer { sqlite3_finalize(stmt) }
+                let sql = "SELECT max(length(block)) FROM \(table)_data"
+                guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK,
+                      sqlite3_step(stmt) == SQLITE_ROW else {
+                    Check.expect(false, "read \(table) blocks")
+                    continue
+                }
+                let bytes = sqlite3_column_int(stmt, 0)
+                Check.expect(bytes > 0 && bytes <= 512, "\(table) largest block was \(bytes) bytes")
+            }
+        }
+
         // Regression (2026-12-07): querying mid-build must never pin an active SQLite read statement
         // that blocks WAL checkpointing (previously caused a 915 MiB -wal while .sqlite stayed 0 B).
         Check.test("queries do not pin WAL checkpoints during or after a bulk build") {

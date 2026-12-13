@@ -36,6 +36,8 @@ public final class SQLiteNoteIndex {
 
     private static let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
     private static let exactBodyScoreThreshold = 256
+    // Smaller FTS blocks shorten the secure-delete commit on each edit (232).
+    private static let ftsBlockSize = 480
 
     // MARK: - Cache path helpers (D1)
 
@@ -354,6 +356,8 @@ public final class SQLiteNoteIndex {
             );
             INSERT INTO notes_fts(notes_fts, rank) VALUES('secure-delete', 1);
             INSERT INTO notes_short_fts(notes_short_fts, rank) VALUES('secure-delete', 1);
+            INSERT INTO notes_fts(notes_fts, rank) VALUES('pgsz', \(Self.ftsBlockSize));
+            INSERT INTO notes_short_fts(notes_short_fts, rank) VALUES('pgsz', \(Self.ftsBlockSize));
             PRAGMA user_version = \(Self.schemaVersion);
             """)
     }
