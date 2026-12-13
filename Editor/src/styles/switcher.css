@@ -142,9 +142,12 @@
 /* ---- Row ----------------------------------------------------------------------------------------- */
 
 .switcher__row {
+  --switcher-action-size: 22px;
+  --switcher-row-gap: 2px;
+  font-size: var(--size-meta); /* 1lh below measures the same font as the meta line (230). */
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: var(--switcher-row-gap);
   padding: var(--switcher-row-padding);
   cursor: default;
   contain: layout style;
@@ -154,7 +157,8 @@
  * layout/paint until scrolled near the viewport. */
 .switcher__row--deferred {
   content-visibility: auto;
-  contain-intrinsic-size: auto 51px;
+  /* WebKit adds the row padding itself (230). Reserve the title, gap and one meta line. */
+  contain-intrinsic-block-size: auto calc(var(--switcher-action-size) + var(--switcher-row-gap) + 1lh);
 }
 
 /* No `:hover` fill here either — the pointer moves the selection instead, so exactly one row is
@@ -168,9 +172,8 @@
   align-items: center;
   gap: 8px;
   min-width: 0;
-  /* Matches the 22px action buttons so unselected rows (which omit `.switcher__actions` until
-   * selected) stay the exact same height as the selected row — zero reflow on navigation. */
-  min-height: 22px;
+  /* Only the selected row has actions. Leave the same room for them on every row. */
+  min-height: var(--switcher-action-size);
 }
 
 .switcher__title {
@@ -185,6 +188,7 @@
 
 .switcher__pin {
   flex: none;
+  font-size: 1rem; /* Keep the inline SVG on its original baseline. */
   color: var(--accent);
 }
 
@@ -217,8 +221,8 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 22px;
-  height: 22px;
+  width: var(--switcher-action-size);
+  height: var(--switcher-action-size);
   padding: 0;
   border: 0;
   border-radius: 5px;
@@ -238,7 +242,6 @@
   display: flex;
   gap: 6px;
   min-width: 0;
-  font-size: var(--size-meta);
   color: var(--text-quaternary);
   white-space: nowrap;
   overflow: hidden;

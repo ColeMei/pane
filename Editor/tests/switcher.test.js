@@ -237,6 +237,40 @@ export function run(view, bar, doc) {
     );
   }
 
+  // The first screen and the skipped rows must reserve the same space (230). Reading every
+  // descendant can force WebKit to lay out the very rows we want to catch before first scroll.
+  {
+    press("Escape");
+    doc.getElementById("browse").click();
+    const flat = notes(100).map((note, i) => ({
+      ...note,
+      band: undefined,
+      preview: i % 2 ? "中文笔记 👩‍💻" : note.preview,
+    }));
+    window.paneHost.showNotes(flat, flat.length, "");
+    const height = list.querySelector(".switcher__row").getBoundingClientRect().height;
+    const expected = height * flat.length;
+    const before = list.scrollHeight;
+    check(
+      "(230) a long flat list reserves exactly one visible row per note before scrolling",
+      `${expected}px`,
+      `${before}px`,
+      height > 0 && Math.abs(before - expected) <= 1
+    );
+    // Force the whole page into layout, including rows that a jump to the end would skip.
+    for (const row of list.querySelectorAll(".switcher__row")) row.style.contentVisibility = "visible";
+    list.scrollTop = list.scrollHeight;
+    const last = list.querySelector(`.switcher__row[data-index="${flat.length - 1}"]`);
+    const gap = list.getBoundingClientRect().bottom - last.getBoundingClientRect().bottom;
+    check(
+      "(230) the last row reaches the bottom without changing the scroll range",
+      "last row flush, unchanged height",
+      `gap ${gap}px, height ${before} → ${list.scrollHeight}px`,
+      Math.abs(gap) <= 1 && Math.abs(list.scrollHeight - before) <= 1
+    );
+    press("Escape");
+  }
+
   // ---- The two overlays are one rectangle ---------------------------------------------------------
   //
   // The pane grows to hold whichever panel is open (decision 45), so a panel's height is a window
