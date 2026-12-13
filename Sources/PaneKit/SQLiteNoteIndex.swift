@@ -1534,9 +1534,18 @@ public final class SQLiteNoteIndex {
         let key = canonicalKey(for: filename)
         var replaced = false
         if let slot = slotByCanonical[key], entries[slot].id > 0, entries[slot].hasBody {
-            let rowID = entries[slot].id
+            let existing = entries[slot]
+            let rowID = existing.id
             let oldBody = selectSingleText(stmtSelectBody, id: rowID)
             if corrupted { throw IndexError.corrupt(SQLITE_CORRUPT, "corrupt body read") }
+            // Opening an unchanged note needs no FTS rewrite (231). A matching timestamp
+            // can hide an edit, and Swift String equality can hide a change of spelling.
+            if existing.indexed, existing.availability == .available,
+               existing.size == size, existing.mtimeNs == mtimeNs,
+               existing.filename.utf8.elementsEqual(filename.utf8),
+               let oldBody, oldBody.utf8.elementsEqual(text.utf8) {
+                return false
+            }
             try inTransaction(db) {
                 if let oldBody {
                     try deleteFTSLocked(rowID: rowID, oldBody: oldBody)

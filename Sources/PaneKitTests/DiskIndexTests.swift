@@ -83,6 +83,67 @@ private func setExactMtime(_ url: URL, sec: Int, nsec: Int) {
 func runDiskIndexTests() {
     Check.suite("Disk index (D1-D3, D5)") {
 
+        Check.test("opening an unchanged note leaves the index untouched (231)") {
+            let vault = makeDiskTestDir("pane-unchanged-vault")
+            let cache = makeDiskTestDir("pane-unchanged-cache")
+            let name = "2026-12-13-1200-unchanged.md"
+            let note = vault.appendingPathComponent(name)
+            let original = "# Test\n\nbefore\0oldtoken 中文 x\u{300}\u{315}\n"
+            try! original.write(to: note, atomically: true, encoding: .utf8)
+            let seed = try! SQLiteNoteIndex(vault: vault, cacheDirectory: cache)
+            try! seed.reconcileAll(vault: vault)
+            seed.close()
+            let index = try! SQLiteNoteIndex(vault: vault, cacheDirectory: cache)
+            defer { index.close() }
+
+            // A second connection's data_version changes when the writer commits, even
+            // if deleting and reinserting identical terms leaves search results unchanged.
+            var handle: OpaquePointer?
+            guard sqlite3_open_v2(index.dbURL.path, &handle, SQLITE_OPEN_READONLY, nil) == SQLITE_OK,
+                  let observer = handle else {
+                Check.expect(false, "open independent SQLite reader")
+                return
+            }
+            defer { sqlite3_close_v2(observer) }
+            func version() -> Int32 {
+                var stmt: OpaquePointer?
+                defer { sqlite3_finalize(stmt) }
+                guard sqlite3_prepare_v2(observer, "PRAGMA data_version", -1, &stmt, nil) == SQLITE_OK,
+                      sqlite3_step(stmt) == SQLITE_ROW else {
+                    Check.expect(false, "read data_version")
+                    return -1
+                }
+                return sqlite3_column_int(stmt, 0)
+            }
+
+            let meta = VaultIO.fileMetadata(of: note)!
+            let loaded = try! VaultIO.loadText(note).text
+            func submit(_ text: String, mtime: Int64) {
+                try! index.upsertFromWrite(filename: name, text: text, size: meta.size, mtimeNs: mtime)
+            }
+            let before = version()
+            submit(loaded, mtime: meta.mtimeNs)
+            Check.equal(version(), before, "identical load makes no SQLite commit")
+
+            let edited = loaded.replacingOccurrences(of: "oldtoken", with: "newtoken")
+            submit(edited, mtime: meta.mtimeNs)
+            let afterEdit = version()
+            Check.expect(afterEdit != before, "same size and mtime still accept a change after NUL")
+            let newHit = index.beginQuery(query: "newtoken", generation: 1, state: AppState(), current: nil)
+            let oldHit = index.beginQuery(query: "oldtoken", generation: 2, state: AppState(), current: nil)
+            Check.equal(newHit?.totalMatches, 1, "new body searchable immediately")
+            Check.equal(oldHit?.totalMatches, 0, "old body removed immediately")
+
+            let reordered = edited.replacingOccurrences(of: "x\u{300}\u{315}", with: "x\u{315}\u{300}")
+            Check.equal(reordered, edited, "canonically equivalent spellings")
+            submit(reordered, mtime: meta.mtimeNs)
+            let afterReorder = version()
+            Check.notEqual(afterReorder, afterEdit, "different UTF-8 still updates the stored text")
+
+            submit(reordered, mtime: meta.mtimeNs + 1)
+            Check.notEqual(version(), afterReorder, "metadata changes even when the body matches")
+        }
+
         // §7 item 6a
         Check.test("killed between save and index update, relaunched, finds the new text") {
             MainActor.assumeIsolated {
