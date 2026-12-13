@@ -406,6 +406,10 @@ final class PaneController: NSObject {
         unsettledName = nil
         rememberFrame()
         panel.dismiss()
+        // Parking offscreen can skip mouseleave. End hover even if the window keeps focus (229).
+        isHovered = false
+        editor.call("setHover", [false])
+        refreshCloseHover()
         editor.call("setFocused", [false])
         stopTrackingResizeEdge()
 

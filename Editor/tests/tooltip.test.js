@@ -318,5 +318,49 @@ export async function run(view, bar, doc) {
     }
   }
 
+  // (229) Observe timer ownership without waiting on a background WebKit timer.
+  // Drive one tick explicitly to model a missed leave at the native drag strip.
+  {
+    const start = window.setInterval;
+    const stop = window.clearInterval;
+    const ticks = new Map();
+    window.setInterval = (callback, delay, ...args) => {
+      const id = start.call(window, callback, delay, ...args);
+      ticks.set(id, callback);
+      return id;
+    };
+    window.clearInterval = (id) => {
+      ticks.delete(id);
+      stop.call(window, id);
+    };
+    const watching = (label, count) =>
+      check("(229) " + label, String(count), String(ticks.size), ticks.size === count);
+    try {
+      enter(first);
+      watching("one watchdog while waiting", 1);
+      away();
+      watching("cancelled hover releases the watchdog", 0);
+      first.dispatchEvent(new FocusEvent("focus"));
+      check("(229) focus names immediately", "shown", text(), shown());
+      watching("focus alone starts the watchdog", 1);
+      const query = doc.querySelector;
+      doc.querySelector = (s) => s === ":hover" ? doc.body : query.call(doc, s);
+      for (const tick of ticks.values()) tick();
+      check("(229) a missed leave clears the bubble", "hidden", text(), !shown());
+      watching("a missed leave stops polling", 0);
+      enter(second);
+      window.paneHost.setHover(false);
+      watching("parking cancels a pending hover", 0);
+      second.dispatchEvent(new FocusEvent("focus"));
+      window.paneHost.setHover(false);
+      watching("parking stops a visible bubble's watchdog", 0);
+    } finally {
+      delete doc.querySelector;
+      window.setInterval = start;
+      window.clearInterval = stop;
+      away();
+    }
+  }
+
   return { checked, failures };
 }

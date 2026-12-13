@@ -38,11 +38,30 @@ let named: HTMLElement | null = null;
 /** The control the pointer is resting on, waiting out `SHOW_DELAY_MS`. */
 let pendingEl: HTMLElement | null = null;
 let pendingTimer = 0;
+let watchdog = 0;
+
+// Poll only while a missed leave could strand a pending or visible bubble (118, 120, 229).
+function syncWatchdog(): void {
+  if (pendingEl || named) {
+    if (!watchdog) watchdog = window.setInterval(checkHover, 250);
+  } else if (watchdog) {
+    window.clearInterval(watchdog);
+    watchdog = 0;
+  }
+}
+
+function checkHover(): void {
+  // Swift can be our only pointer source. No :hover anywhere gives us no evidence of a leave.
+  if (!document.querySelector(":hover")) return;
+  if (named && !named.matches(":hover")) hideTooltip();
+  if (pendingEl && !pendingEl.matches(":hover")) cancelPending();
+}
 
 function cancelPending(): void {
   if (pendingTimer) window.clearTimeout(pendingTimer);
   pendingTimer = 0;
   pendingEl = null;
+  syncWatchdog();
 }
 
 /**
@@ -59,6 +78,7 @@ function scheduleFor(button: HTMLElement, text: string): void {
   if (!text) return;
 
   pendingEl = button;
+  syncWatchdog();
   pendingTimer = window.setTimeout(() => {
     pendingTimer = 0;
     pendingEl = null;
@@ -142,34 +162,8 @@ export function mountTooltips(paneEl: HTMLElement): void {
     if (!(event as MouseEvent).relatedTarget) hideTooltip();
   });
   window.addEventListener("blur", hideTooltip);
-
-  /*
-   * And a watchdog, because none of the above is guaranteed to arrive.
-   *
-   * The pane is a window with a transparent AppKit view over its title bar (the drag regions), so a
-   * pointer moving off a title-bar button into the strip beside it stops producing events in the
-   * page entirely — the web layer's last word on the subject is "still hovering", and the bubble
-   * stayed up until something else happened to move. `:hover` is the engine's own answer rather than
-   * our record of it, and the engine is told by AppKit even when no event reaches the page.
-   */
-  window.setInterval(() => {
-    // "The engine has no opinion" is not "the engine says no". With the pointer outside the window
-    // nothing in the document matches `:hover` at all, and reading that as "the pointer left the
-    // button" makes this poll fire constantly against a state it cannot see. The pointer genuinely
-    // leaving the pane is already covered — `mouseleave` on the pane, and Swift's `setHover(false)`,
-    // which exists because the pane is a window and not a page.
-    // Nothing matches `:hover` when the page gets no mouse events, which is Pane's normal state
-    // (decision 120) — and reading that as "the pointer left" would tear down every bubble Swift
-    // raises, a quarter-second after it appears. The pointer genuinely leaving is covered by
-    // `setPointer` finding no control under it, by `mouseleave` on the pane, and by `setHover(false)`.
-    if (!document.querySelector(":hover")) return;
-    if (named && !named.matches(":hover")) hideTooltip();
-    if (pendingEl && !pendingEl.matches(":hover")) cancelPending();
-  }, 250);
 }
 
-/** Takes the bubble down. Also called from Swift's `setHover(false)` — the pointer can leave the
- *  pane without the page hearing about it, because the pane is a window and not a page. */
 /**
  * Where Swift says the pointer is, in page coordinates — the only reliable answer there is.
  *
@@ -220,10 +214,10 @@ export function setPointer(x: number, y: number): void {
 }
 
 export function hideTooltip(): void {
+  named = null;
   cancelPending();
   // The bubble and the lit control come and go together — both answer "what is under the pointer".
   light(null);
-  named = null;
   if (tip) tip.hidden = true;
 }
 
@@ -231,6 +225,7 @@ export function hideTooltip(): void {
 function showFor(button: HTMLElement, text: string): void {
   if (!tip || !pane || !text) return;
   named = button;
+  syncWatchdog();
   const { name, keys } = parse(text);
   tip.innerHTML = keys ? `${escapeHtml(name)}<kbd>${escapeHtml(keys)}</kbd>` : escapeHtml(name);
   tip.hidden = false;
