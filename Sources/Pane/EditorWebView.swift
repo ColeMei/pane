@@ -212,9 +212,8 @@ protocol EditorWebViewDelegate: AnyObject {
 
 /// The pane's web view, and the Swift half of decision 4's bridge.
 ///
-/// One `WKScriptMessageHandler` inbound, `evaluateJavaScript` outbound. No Node, no server, no custom
-/// scheme — the whole editor is a single self-contained HTML file, which is also why it can be loaded
-/// straight off disk with no network entitlement and no loading state to design.
+/// One WKScriptMessageHandler inbound. Outbound row batches travel as data (228).
+/// The editor is one self-contained HTML file.
 @MainActor
 final class EditorWebView: NSView {
 
@@ -232,8 +231,13 @@ final class EditorWebView: NSView {
     private var closeButtonTopLeft: CGRect = .zero
     private let bridge = MessageBridge()
 
+    private enum Invocation {
+        case script(String)
+        case rows(method: String, payload: String)
+    }
+
     private struct PendingCall {
-        let script: String
+        let invocation: Invocation
         let completion: (@MainActor () -> Void)?
     }
 
@@ -353,7 +357,7 @@ final class EditorWebView: NSView {
         isReady = true
         let queued = pendingCalls
         pendingCalls.removeAll()
-        for call in queued { evaluate(call.script, completion: call.completion) }
+        for call in queued { evaluate(call) }
     }
 
     /// Calls `window.paneHost.<method>(...)`.
@@ -370,40 +374,49 @@ final class EditorWebView: NSView {
         // bare reference to a main-actor static here. Newer compilers accept both (reported in #6).
         let encoded = arguments.map { Self.json($0) }.joined(separator: ", ")
         let script = "window.paneHost && window.paneHost.\(method)(\(encoded)); true"
-        enqueueOrEvaluate(script, completion: completion)
+        enqueueOrEvaluate(.script(script), completion: completion)
     }
 
-    /// Calls `window.paneHost.<method>(...)` with arguments that are already JSON.
-    ///
-    /// The switcher's rows go through here: they are `Codable` structs encoded once, rather than
-    /// being converted to `[String: Any]` first so that `call` can convert them straight back.
+    /// Send pre-encoded switcher arguments as data. Large, distinct scripts retained memory
+    /// in the host process after every query (228).
     func callJSON(
         _ method: String,
         _ jsonArguments: [String],
         completion: (@MainActor () -> Void)? = nil
     ) {
-        let script = "window.paneHost && window.paneHost.\(method)(\(jsonArguments.joined(separator: ", "))); true"
-        enqueueOrEvaluate(script, completion: completion)
+        let payload = "[" + jsonArguments.joined(separator: ",") + "]"
+        enqueueOrEvaluate(.rows(method: method, payload: payload), completion: completion)
     }
 
-    private func enqueueOrEvaluate(_ script: String, completion: (@MainActor () -> Void)?) {
+    private func enqueueOrEvaluate(_ invocation: Invocation, completion: (@MainActor () -> Void)?) {
+        let call = PendingCall(invocation: invocation, completion: completion)
         guard isReady else {
-            pendingCalls.append(PendingCall(script: script, completion: completion))
+            pendingCalls.append(call)
             return
         }
-        evaluate(script, completion: completion)
+        evaluate(call)
     }
 
-    private func evaluate(_ script: String, completion: (@MainActor () -> Void)?) {
-        guard let completion else {
-            webView.evaluateJavaScript(script, completionHandler: nil)
-            return
-        }
-        // Scripts end with `; true` so WKWebView does not return `javaScriptResultTypeIsUnsupported`
-        // for void functions; the reply arrives strictly after any prior WebContent `postMessage` (222).
-        webView.evaluateJavaScript(script) { _, error in
-            guard error == nil else { return }
-            completion()
+    private func evaluate(_ call: PendingCall) {
+        // Acknowledge only successful execution in the page. A failed call must never arm
+        // actions on a replacement vault's rows (222, 225, 228).
+        let completion = call.completion
+        switch call.invocation {
+        case .rows(let method, let payload):
+            webView.callAsyncJavaScript(
+                "window.paneHost[method](...JSON.parse(payload)); return true",
+                arguments: ["method": method, "payload": payload], in: nil, in: .page
+            ) { result in
+                if case .success = result { completion?() }
+            }
+        case .script(let script):
+            guard let completion else {
+                webView.evaluateJavaScript(script, completionHandler: nil)
+                return
+            }
+            webView.evaluateJavaScript(script) { _, error in
+                if error == nil { completion() }
+            }
         }
     }
 

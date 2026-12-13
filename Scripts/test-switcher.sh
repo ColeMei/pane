@@ -13,6 +13,17 @@ if [[ "${1:-}" != "--skip-editor" ]]; then
 	(cd Editor && node build.mjs >/dev/null)
 fi
 
+echo "==> Testing the Swift → WebKit switcher bridge"
+# EditorWebView needs only BuildProfile from PaneKit. Keep this independent of SwiftPM's
+# build directory layout, which differs between Xcode and the command line tools.
+bridge=.build/switcher-bridge
+mkdir -p "$bridge"
+swiftc -swift-version 6 -parse-as-library -module-name PaneKit -emit-module -emit-object \
+    -emit-module-path "$bridge/PaneKit.swiftmodule" Sources/PaneKit/BuildProfile.swift -o "$bridge/profile.o"
+swiftc -swift-version 6 -parse-as-library -I "$bridge" "$bridge/profile.o" \
+    Sources/Pane/EditorWebView.swift Scripts/switcher-bridge.swift -o "$bridge/probe"
+"$bridge/probe"
+
 echo "==> Running the switcher suite"
 swift Scripts/editor-probe.swift "$PWD/Editor/dist/index.html" "$PWD/Editor/tests/switcher.test.js"
 
