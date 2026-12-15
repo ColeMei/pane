@@ -207,6 +207,7 @@ enum PaneMessage {
 
 @MainActor
 protocol EditorWebViewDelegate: AnyObject {
+    func editorProcessDidTerminate(_ editor: EditorWebView)
     func editor(_ editor: EditorWebView, didReceive message: PaneMessage)
 }
 
@@ -215,11 +216,11 @@ protocol EditorWebViewDelegate: AnyObject {
 /// One WKScriptMessageHandler inbound. Outbound row batches travel as data (228).
 /// The editor is one self-contained HTML file.
 @MainActor
-final class EditorWebView: NSView {
+final class EditorWebView: NSView, WKNavigationDelegate {
 
     weak var delegate: (any EditorWebViewDelegate)?
 
-    let webView: WKWebView
+    private(set) var webView: WKWebView
     private let material = NSVisualEffectView()
     private let dragOverlay = DragOverlayView()
 
@@ -229,7 +230,6 @@ final class EditorWebView: NSView {
     /// is delivered asynchronously, so a pane that resized between the web layer measuring and Swift
     /// applying would flip against the wrong height. Flip at read time, against the bounds in force.
     private var closeButtonTopLeft: CGRect = .zero
-    private let bridge = MessageBridge()
 
     private enum Invocation {
         case script(String)
@@ -247,33 +247,8 @@ final class EditorWebView: NSView {
     private var isReady = false
 
     override init(frame frameRect: NSRect) {
-        let configuration = WKWebViewConfiguration()
-
-        // Nothing to persist: no cookies, no localStorage, no cache. All state lives in state.json
-        // and the vault, and an ephemeral store keeps the footprint honest against the 150 MB bar.
-        configuration.websiteDataStore = .nonPersistent()
-        configuration.suppressesIncrementalRendering = false
-
-        webView = ClickThroughWebView(frame: frameRect, configuration: configuration)
+        webView = Self.makeWebView(frame: frameRect)
         super.init(frame: frameRect)
-
-        configuration.userContentController.add(bridge, name: "pane")
-        bridge.onMessage = { [weak self] message in
-            guard let self else { return }
-            self.delegate?.editor(self, didReceive: message)
-        }
-
-        // The window is a transparent hole; the material is CSS. Without both of these the web view
-        // paints an opaque white rectangle over the panel's rounded corners.
-        webView.setValue(false, forKey: "drawsBackground")
-        webView.underPageBackgroundColor = .clear
-
-        webView.allowsMagnification = false
-        webView.allowsBackForwardNavigationGestures = false
-
-        #if DEBUG
-        webView.isInspectable = true
-        #endif
 
         // The real material, underneath everything.
         //
@@ -294,10 +269,59 @@ final class EditorWebView: NSView {
         material.layer?.masksToBounds = true
         addSubview(material)
 
-        addSubview(webView)
+        installWebView()
         // Above the web view, and transparent to every click except the ones in the title bar's
         // empty space.
         addSubview(dragOverlay)
+    }
+
+    private static func makeWebView(frame: CGRect) -> WKWebView {
+        let configuration = WKWebViewConfiguration()
+
+        // Nothing to persist: no cookies, no localStorage, no cache. All state lives in state.json
+        // and the vault, and an ephemeral store keeps the footprint honest against the 150 MB bar.
+        configuration.websiteDataStore = .nonPersistent()
+        configuration.suppressesIncrementalRendering = false
+
+        return ClickThroughWebView(frame: frame, configuration: configuration)
+    }
+
+    private func installWebView() {
+        webView.navigationDelegate = self
+        let bridge = MessageBridge()
+
+        webView.configuration.userContentController.add(bridge, name: "pane")
+        bridge.onMessage = { [weak self, weak webView] message in
+            guard let self, self.webView === webView else { return }
+            self.delegate?.editor(self, didReceive: message)
+        }
+
+        // The window is a transparent hole; the material is CSS. Without both of these the web view
+        // paints an opaque white rectangle over the panel's rounded corners.
+        webView.setValue(false, forKey: "drawsBackground")
+        webView.underPageBackgroundColor = .clear
+
+        webView.allowsMagnification = false
+        webView.allowsBackForwardNavigationGestures = false
+
+        #if DEBUG
+        webView.isInspectable = true
+        #endif
+
+        addSubview(webView, positioned: .above, relativeTo: material)
+    }
+
+    // A new view gives messages and asynchronous acknowledgements a page identity (233).
+    func webViewWebContentProcessDidTerminate(_ terminated: WKWebView) {
+        guard terminated === webView else { return }
+        isReady = false
+        pendingCalls.removeAll()
+        terminated.navigationDelegate = nil
+        webView = Self.makeWebView(frame: bounds)
+        terminated.removeFromSuperview()
+        installWebView()
+        delegate?.editorProcessDidTerminate(self)
+        load()
     }
 
     /// Matches `--radius-panel` in `tokens.css`. The web layer still draws the hairline border and
@@ -400,7 +424,12 @@ final class EditorWebView: NSView {
     private func evaluate(_ call: PendingCall) {
         // Acknowledge only successful execution in the page. A failed call must never arm
         // actions on a replacement vault's rows (222, 225, 228).
-        let completion = call.completion
+        let completion = call.completion.map { callback in
+            { @MainActor [weak self, weak webView] in
+                guard let self, self.webView === webView else { return }
+                callback()
+            }
+        }
         switch call.invocation {
         case .rows(let method, let payload):
             webView.callAsyncJavaScript(
@@ -440,8 +469,8 @@ final class EditorWebView: NSView {
         DispatchQueue.main.asyncAfter(deadline: .now() + timeout) {
             MainActor.assumeIsolated { finish(false) }
         }
-        webView.evaluateJavaScript("true") { _, error in
-            finish(error == nil)
+        webView.evaluateJavaScript("true") { [weak self, weak webView] _, error in
+            finish(error == nil && webView != nil && self?.webView === webView)
         }
     }
 

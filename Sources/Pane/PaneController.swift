@@ -138,6 +138,7 @@ final class PaneController: NSObject {
     /// Vault session whose document WebContent has finished loading in the editor; nil across a
     /// vault switch until `resetForVaultSwitch`'s clearing `loadNote` completes (222).
     private var editorSessionID: UUID?
+    private var recoveringEditor = false
 
     /// One mid-session download at a time (decision 105a). FSEvents bursts arrive in twos.
     private var isDownloadingCurrent = false
@@ -1588,8 +1589,8 @@ final class PaneController: NSObject {
 
     private func sendDeletedRows() {
         let session = vault.currentSession
-        vault.deletedRows { [weak self] rows in
-            guard let self, self.vault.isCurrent(session) else { return }
+        vault.deletedRows { [weak self, weak page = editor.webView] rows in
+            guard let self, self.editor.webView === page, self.vault.isCurrent(session) else { return }
             self.editor.callJSON("showDeleted", [EditorWebView.encode(rows)]) { [weak self] in
                 guard let self, self.vault.isCurrent(session) else { return }
                 self.deletedListSessionID = session.id
@@ -1609,8 +1610,8 @@ final class PaneController: NSObject {
             current: currentFilename,
             order: settings.value.noteOrder,
             refresh: refresh
-        ) { [weak self] page in
-            guard let self,
+        ) { [weak self, weak source = editor.webView] page in
+            guard let self, self.editor.webView === source,
                   self.vault.isCurrent(session),
                   self.switcherIsOpen,
                   !self.switcherShowsDeleted,
@@ -1663,8 +1664,8 @@ final class PaneController: NSObject {
               generation == renderedSwitcherGeneration
         else { return }
         let session = vault.currentSession
-        vault.nextNotesPage(generation: generation, offset: offset) { [weak self] page in
-            guard let self,
+        vault.nextNotesPage(generation: generation, offset: offset) { [weak self, weak source = editor.webView] page in
+            guard let self, self.editor.webView === source,
                   self.vault.isCurrent(session),
                   self.switcherIsOpen,
                   !self.switcherShowsDeleted,
@@ -1932,6 +1933,35 @@ final class PaneController: NSObject {
 
 extension PaneController: EditorWebViewDelegate {
 
+    // Drop page-local overlay state. The write timer, draft and vault session survive (233).
+    func editorProcessDidTerminate(_ editor: EditorWebView) {
+        recoveringEditor = true
+        switcherIsOpen = false
+        switcherShowsDeleted = false
+        actionsIsOpen = false
+        switcherPaneHeight = 0
+        actionsPaneHeight = 0
+        switcherSessionID = nil
+        deletedListSessionID = nil
+        activeSwitcherGeneration = 0
+        renderedSwitcherGeneration = 0
+        lastQuery = ""
+        vault.resetEditorQueries()
+    }
+
+    private func restoreEditor() {
+        let caret = currentFilename.map { state.value.note($0).caretOffset } ?? lastReportedCaret
+        let session = vault.currentSession
+        editor.call("loadNote", [currentFilename ?? "", bufferText, caret, isPinned]) { [weak self] in
+            guard let self, self.vault.isCurrent(session) else { return }
+            self.editorSessionID = session.id
+        }
+        editor.call("setHover", [isHovered])
+        editor.call("setFocused", [panel.isKeyWindow])
+        applyContentHeight(heightWanted)
+        if panel.isKeyWindow { restoreFocusIfVisible() }
+    }
+
     func editor(_ editor: EditorWebView, didReceive message: PaneMessage) {
         switch message {
         case .ready:
@@ -1940,7 +1970,12 @@ extension PaneController: EditorWebViewDelegate {
             if benchPaintLogURL != nil {
                 editor.call("setBenchPaintEnabled", [true])
             }
-            if currentFilename == nil, !isDraft { openLastUsedNote() }
+            if recoveringEditor && (currentFilename != nil || isDraft) {
+                restoreEditor()
+            } else if currentFilename == nil, !isDraft {
+                openLastUsedNote()
+            }
+            recoveringEditor = false
 
         case .edited(let text, let caret):
             guard editorSessionID == vault.currentSession.id else { return }

@@ -1,0 +1,134 @@
+import AppKit
+import WebKit
+import PaneKit
+
+// Exercise the production controller, save timer and editor without a global hotkey (233).
+@main @MainActor
+struct EditorRecovery {
+    static func require(_ ok: Bool, _ label: String) {
+        if !ok {
+            FileHandle.standardError.write(Data("FAIL (233) \(label)\n".utf8))
+            exit(1)
+        }
+    }
+
+    static func main() {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.prohibited)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 35) { require(false, "timeout") }
+        Task {
+            do {
+                try await run()
+                print("✓ (233) WebContent recovery, caret and pending save")
+                exit(0)
+            } catch {
+                require(false, String(describing: error))
+            }
+        }
+        app.run()
+    }
+
+    static func waitFor(_ label: String, _ check: () async throws -> Bool) async throws {
+        for _ in 0..<300 {
+            if try await check() { return }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        require(false, label)
+    }
+
+    static func run() async throws {
+        let root = URL(fileURLWithPath: CommandLine.arguments[1]).resolvingSymlinksInPath()
+        let support = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                                 appropriateFor: nil, create: false)
+        require(root.lastPathComponent.hasPrefix("pane-recovery-") &&
+                support.resolvingSymlinksInPath().path.hasPrefix(root.path + "/"), "isolated HOME")
+        let folder = root.appendingPathComponent("vault")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let name = "2026-12-15-1200-recovery.md"
+        let file = folder.appendingPathComponent(name)
+        let original = "one two\n"
+        let changed = "one 中文📝two\n"
+        let caret = "one 中文📝".utf16.count
+        try Data(original.utf8).write(to: file)
+        let vault = VaultService(vault: folder, deletedStore: nil, useDiskIndex: false)
+        defer { vault.shutdown() }
+        let state = StateStore()
+        state.update {
+            $0.recordOpen(name, at: Date())
+            _ = $0.togglePin(name)
+        }
+        let pane = PaneController(vault: vault, state: state, settings: SettingsStore())
+        let old = pane.editor.webView
+        let view = "document.querySelector('.cm-content')?.cmTile?.root.view"
+        try await waitFor("initial note") {
+            try await old.evaluateJavaScript("\(view)?.state.doc.toString() === 'one two\\n'") as? Bool == true
+        }
+        // The next page will start its own query sequence back at one.
+        pane.editor(pane.editor, didReceive: .requestNotes(query: "", generation: 42, refresh: true))
+        _ = try await old.evaluateJavaScript("""
+            \(view).dispatch({changes:{from:4,insert:"中文📝"}, selection:{anchor:\(caret)}}); true
+            """)
+        try await waitFor("Swift received edit") { state.value.note(name).caretOffset == caret }
+        require(try Data(contentsOf: file) == Data(original.utf8), "edit still pending")
+        var acknowledged = false
+        pane.editor.call("setPinned", [false]) { acknowledged = true }
+        old.navigationDelegate?.webViewWebContentProcessDidTerminate?(old)
+        try await waitFor("debounced save") { try Data(contentsOf: file) == Data(changed.utf8) }
+        print("✓ (233) pending edit saved to disk")
+        try await waitFor("replacement web view") { pane.editor.webView !== old }
+        let fresh = pane.editor.webView
+        try await waitFor("text and UTF-16 caret") {
+            try await fresh.evaluateJavaScript("""
+                \(view)?.state.doc.toString() === 'one 中文📝two\\n' &&
+                \(view).state.selection.main.head === \(caret)
+                """) as? Bool == true
+        }
+        require(!acknowledged, "discarded retired page acknowledgement")
+        let pinned = try await fresh.evaluateJavaScript("document.getElementById('pin').getAttribute('aria-pressed')")
+        require(pinned as? String == "true", "restored pin")
+        require(!pane.isVisible, "hidden pane stayed hidden")
+
+        // Keep the detached page alive to exercise late messages and duplicate termination.
+        _ = try await old.evaluateJavaScript("""
+            window.webkit.messageHandlers.pane.postMessage({type:'edited', text:'stale', caret:0}); true
+            """)
+        pane.editor.webViewWebContentProcessDidTerminate(old)
+        require(pane.editor.webView === fresh, "ignored duplicate termination")
+        pane.flush(trigger: .lostFocus)
+        require(vault.drain(timeout: 2), "drain after late message")
+        require(try Data(contentsOf: file) == Data(changed.utf8), "ignored stale edit")
+        _ = try await fresh.evaluateJavaScript("window.paneHost.openSwitcher(); true")
+        try await waitFor("new page can search from generation one") {
+            try await fresh.evaluateJavaScript("!!document.querySelector('.switcher__row')") as? Bool == true
+        }
+        print("✓ (233) stale messages and fresh search generations")
+
+        // Restart again before a draft has a filename, with the switcher still open.
+        pane.createNote(title: "")
+        _ = try await fresh.evaluateJavaScript("""
+            \(view).dispatch({changes:{from:0,insert:'draft'}, selection:{anchor:2}}); true
+            """)
+        let delivered = await withCheckedContinuation { done in
+            pane.editor.flushPendingMessages { done.resume(returning: $0) }
+        }
+        require(delivered && pane.currentFilename == nil, "draft still pending")
+        fresh.navigationDelegate?.webViewWebContentProcessDidTerminate?(fresh)
+        try await waitFor("draft saved and adopted") { pane.currentFilename != nil }
+        try await waitFor("draft recovered with caret") {
+            try await pane.editor.webView.evaluateJavaScript("""
+                \(view)?.state.doc.toString() === 'draft' && \(view).state.selection.main.head === 2
+                """) as? Bool == true
+        }
+        let names = try FileManager.default.contentsOfDirectory(atPath: folder.path).filter { $0.hasSuffix(".md") }
+        require(names.count == 2, "exactly one new note")
+        let draft = folder.appendingPathComponent(pane.currentFilename!)
+        require(try Data(contentsOf: draft) == Data("draft\n".utf8), "new note bytes")
+        _ = try await pane.editor.webView.evaluateJavaScript("""
+            \(view).dispatch({changes:{from:5,insert:'!'}}); true
+            """)
+        try await waitFor("continued editing after recovery") {
+            try Data(contentsOf: draft) == Data("draft!\n".utf8)
+        }
+        print("✓ (233) draft adopted once and editable after recovery")
+    }
+}

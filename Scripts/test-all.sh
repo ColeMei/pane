@@ -14,6 +14,7 @@ step "Editor bundle"      bash -c 'cd Editor && node build.mjs >/dev/null'
 step "Command matrix"     Scripts/test-editor.sh --skip-editor
 step "Markdown"           Scripts/test-markdown.sh --skip-editor
 step "Switcher"           Scripts/test-switcher.sh --skip-editor
+step "Editor recovery"    Scripts/test-recovery.sh --skip-editor
 step "Tooltip"            Scripts/test-tooltip.sh --skip-editor
 step "Gesture replay"     Scripts/test-gestures.sh --skip-editor
 

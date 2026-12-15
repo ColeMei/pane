@@ -574,6 +574,14 @@ public final class VaultService: @unchecked Sendable {
         queryFence.withLock { $0.epoch &+= 1 }
     }
 
+    /// A replacement editor restarts its query numbers. Fence out the retired page first (233).
+    public func resetEditorQueries() {
+        queryFence.withLock { fence in
+            fence.epoch &+= 1
+            fence.generation = 0
+        }
+    }
+
     private func enqueueIndexUpdate(
         session: VaultSession,
         filename: String,
