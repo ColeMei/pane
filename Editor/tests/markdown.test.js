@@ -779,6 +779,41 @@ export function runTypedLists(view, doc) {
   r.check("a soft break inside a nested item keeps the item's indent",
     "- one\n  - two\n    continued", d.text(), "nested, ⇧⏎ continued");
 
+  d.press("Enter");
+  r.check("(237) nested continuation makes a nested sibling",
+    "- one\n  - two\n    continued\n  - ", d.text());
+
+  for (const viaMarker of [false, true]) {
+    d.reset();
+    d.type("1. first");
+    if (viaMarker) {
+      d.press("Enter"); d.press("Tab"); d.press("Backspace");
+    } else {
+      d.press("Enter", { shiftKey: true });
+    }
+    d.type("second");
+    d.press("Enter");
+    d.type("third");
+    r.check("(237) resume numbering after " + (viaMarker ? "removing the child marker" : "soft return"),
+      "1. first\n   second\n2. third", d.text());
+  }
+
+  d.reset();
+  d.type("[] first");
+  d.press("Enter", { shiftKey: true }); d.type("second");
+  d.press("Enter", { shiftKey: true }); d.type("third");
+  d.press("Enter");
+  r.check("(237) two task continuations then a new task", "- [ ] first\n  second\n  third\n- [ ] ", d.text());
+
+  d.reset();
+  d.type("1. first");
+  d.press("Enter"); d.type("last");
+  d.at("first", 5);
+  d.press("Enter", { shiftKey: true }); d.type("continued");
+  d.press("Enter"); d.type("middle");
+  r.check("(237) insertion after a continuation renumbers the following sibling",
+    "1. first\n   continued\n2. middle\n3. last", d.text());
+
   // --- Backspace at the front of an item ---------------------------------------------------------
 
   d.reset();

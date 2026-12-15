@@ -17,6 +17,12 @@ export const press = (doc: string): string => {
 };
 
 export const cases: Case[] = [
+  { name: "(237) resume numbering", doc: "exits:1. first\n   second|", want: "1. first\n   second\n2. |" },
+  { name: "(237) keep nested delimiter and depth", doc: "exits:- a\n  1) b\n     c|", want: "- a\n  1) b\n     c\n  2) |" },
+  { name: "(237) deep mixed list", doc: "exits:1. a\n   - b\n     + c\n       d|", want: "1. a\n   - b\n     + c\n       d\n     + |" },
+  { name: "(237) reset checked tasks", doc: "exits:- [x] a\n  b|", want: "- [x] a\n  b\n- [ ] |" },
+  { name: "(237) retain bullet style when splitting", doc: "exits:* a\n  b|c", want: "* a\n  b\n* |c" },
+  { name: "(237) code in an item stays code", doc: "exits:```\n- a\n  b|\n```", want: FALLTHROUGH },
   // 1. An empty quote level comes off (43)
   { name: "empty `> ` line inside a quote leaves it, keeping one blank line", doc: "exits:> q\n> |\nafter", want: "> q\n\n|\nafter" },
   { name: "…adding no blank line when one is there already", doc: "exits:> q\n> |\n\nafter", want: "> q\n\n|\nafter" },

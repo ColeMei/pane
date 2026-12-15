@@ -1,7 +1,8 @@
 /*
  * ⏎, as a table — with one CodeMirror command in the middle of it.
  *
- * Order: leave an empty quote level, close an open fence, leave an empty top-level item, then
+ * Order: leave an empty quote level, close an open fence, leave an empty top-level item,
+ * resume a list after continuation text (237), then
  * CodeMirror's `insertNewlineContinueMarkup` carries a list or quote forward, and what it declines
  * — prose — starts a new paragraph. The CodeMirror link stays a link because its decline depends on
  * things only it computes; the rows either side of it are pure.
@@ -97,6 +98,22 @@ export function pushHeadingDown(ctx: LineContext): KeyEdit | null {
   };
 }
 
-export const enterExits = rows(exitEmptyBlockquote, closeOpenFence, exitListToParagraph, pushHeadingDown);
+/** Enter after continuation text resumes the owning list. Only ⇧⏎ extends it (237). */
+function resumeList(ctx: LineContext): KeyEdit | null {
+  if (!ctx.selectionEmpty || !ctx.continuationPrefix || ctx.head < ctx.line.from + ctx.indent ||
+      ctx.caret.inBlockquote || ctx.caret.codeBlock || ctx.inCode) return null;
+  const prefix = ctx.continuationPrefix
+    .replace(/\d+(?=[.)])/, digits => String(Number(digits) + 1))
+    .replace(/\[[xX]\]/, "[ ]");
+  const insert = "\n" + prefix;
+  return {
+    changes: [{ from: ctx.head, insert }],
+    anchor: ctx.head + insert.length,
+    userEvent: INPUT,
+    scrollIntoView: true,
+  };
+}
+
+export const enterExits = rows(exitEmptyBlockquote, closeOpenFence, exitListToParagraph, pushHeadingDown, resumeList);
 
 export const enterKey = chain(keyCommand(enterExits), continueMarkup, keyCommand(newParagraph));

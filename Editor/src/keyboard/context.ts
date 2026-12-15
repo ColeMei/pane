@@ -68,6 +68,8 @@ export interface LineContext {
   typedMarkerOnly: boolean;
   /** The leading list marker, when the line starts with one. */
   listMarker: ListMarker | null;
+  /** Prefix of the item owning this continuation, including indent and task box (237). */
+  continuationPrefix: string | null;
   /** The line starts with a quote mark. */
   startsQuote: boolean;
   /** The line is an opening fence — ``` or ~~~ with at most an info string — and this is the fence string. */
@@ -153,6 +155,10 @@ export function lineContext(state: EditorState): LineContext {
 
   // The tree ends an item before the whitespace-only line ⇧⏎ leaves; the line is still the item's (144).
   const item = enclosing(state, line.from + indent, "ListItem", 1) ?? softBreakOwner(state, line.number);
+  const owner = item && state.doc.lineAt(item.from);
+  const continuationPrefix = owner && owner.number < line.number && !markerMatch && line.text.trim()
+    ? LIST_MARKER.exec(owner.text)?.[0] ?? null
+    : null;
   let nestedItem = false;
   for (let node = item?.parent ?? null; node; node = node.parent) {
     if (node.name === "ListItem") { nestedItem = true; break; }
@@ -189,6 +195,7 @@ export function lineContext(state: EditorState): LineContext {
     emptyItem: EMPTY_LIST_ITEM.test(line.text),
     typedMarkerOnly: TYPED_MARKER_ONLY.test(line.text) && line.text.trim() !== "",
     listMarker,
+    continuationPrefix,
     startsQuote: QUOTE_CONTINUED.test(line.text),
     fenceOpening: fenceMatch ? fenceMatch[1]! : null,
     inCode: ancestorNamed(state, head, CODE, 1) !== null,
