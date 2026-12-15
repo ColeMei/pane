@@ -1649,6 +1649,10 @@ final class PaneController: NSObject {
                     match: row.match
                 )
             }
+            // If only one more page exists, deliver it after the first acknowledgement
+            // so the scroll thumb settles before navigation. Keep larger vaults lazy (236).
+            let prefetch = page.query.isEmpty && page.hasMore && page.totalNotes - wireRows.count <= wireRows.count
+            let offset = wireRows.count
             // Arm `switcherSessionID` and `renderedSwitcherGeneration` only after WebContent has
             // finished rendering these rows so stale clicks/actions are dropped (222, 225).
             self.editor.callJSON(
@@ -1661,6 +1665,7 @@ final class PaneController: NSObject {
                     String(page.totalMatches),
                     page.hasMore ? "true" : "false",
                     String(page.indexedNotes),
+                    prefetch ? "true" : "false",
                 ]
             ) { [weak self] in
                 guard let self,
@@ -1669,6 +1674,9 @@ final class PaneController: NSObject {
                 else { return }
                 self.switcherSessionID = session.id
                 self.renderedSwitcherGeneration = page.generation
+                if prefetch {
+                    self.sendNextRowsPage(generation: page.generation, offset: offset)
+                }
             }
         }
     }

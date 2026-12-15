@@ -50,6 +50,11 @@ struct EditorRecovery {
         let changed = "one 中文📝two\n"
         let caret = "one 中文📝".utf16.count
         try Data(original.utf8).write(to: file)
+        // (236) Exercise the real showNotes acknowledgement and second page.
+        let initialCount = 196
+        for index in 1..<initialCount {
+            try Data("fixture \(index)\n".utf8).write(to: folder.appendingPathComponent("fixture-\(index).md"))
+        }
         let vault = VaultService(vault: folder, deletedStore: nil, useDiskIndex: false)
         defer { vault.shutdown() }
         let state = StateStore()
@@ -101,6 +106,10 @@ struct EditorRecovery {
         try await waitFor("new page can search from generation one") {
             try await fresh.evaluateJavaScript("!!document.querySelector('.switcher__row')") as? Bool == true
         }
+        try await waitFor("second page before scrolling") {
+            try await fresh.evaluateJavaScript("document.querySelectorAll('.switcher__row').length === \(initialCount)") as? Bool == true
+        }
+        print("✓ (236) both pages delivered before scrolling")
         print("✓ (233) stale messages and fresh search generations")
 
         // Restart again before a draft has a filename, with the switcher still open.
@@ -120,7 +129,7 @@ struct EditorRecovery {
                 """) as? Bool == true
         }
         let names = try FileManager.default.contentsOfDirectory(atPath: folder.path).filter { $0.hasSuffix(".md") }
-        require(names.count == 2, "exactly one new note")
+        require(names.count == initialCount + 1, "exactly one new note")
         let draft = folder.appendingPathComponent(pane.currentFilename!)
         require(try Data(contentsOf: draft) == Data("draft\n".utf8), "new note bytes")
         _ = try await pane.editor.webView.evaluateJavaScript("""

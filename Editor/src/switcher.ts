@@ -247,7 +247,8 @@ export function mountSwitcher(options: SwitcherOptions) {
     generation?: number,
     matchCount?: number,
     more?: boolean,
-    indexed?: number
+    indexed?: number,
+    prefetch = false
   ): void {
     // A `requestNotes` already in flight when Recently Deleted opened would otherwise land here and
     // replace the deleted list with the vault's — the two share one panel and one round trip.
@@ -265,7 +266,7 @@ export function mountSwitcher(options: SwitcherOptions) {
     totalNotes = total;
     indexedNotes = indexed ?? total;
     hasMore = Boolean(more);
-    loadingMore = false;
+    loadingMore = prefetch; // Swift owns the final page until append (236).
     lastRenderedBand = undefined;
 
     if (preserveSelection && selectedFilename) {

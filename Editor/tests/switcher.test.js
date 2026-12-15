@@ -748,6 +748,20 @@ export function run(view, bar, doc) {
     );
 
     const openGen = openReq.generation;
+    sent.length = 0;
+    const twoPages = notes(196);
+    window.paneHost.showNotes(twoPages.slice(0, 100), 196, "", openGen, 196, true, 196, true);
+    for (let i = 0; i < 90; i++) press("ArrowDown");
+    check("(236) no duplicate request during native prefetch", 0, sent.length,
+      !sent.some(m => m.type === "requestMoreNotes"));
+    window.paneHost.appendNotes(twoPages.slice(100), openGen, false);
+    for (let i = 0; i < 90; i++) press("ArrowUp");
+    const fullHeight = list.scrollHeight;
+    for (let i = 0; i < 90; i++) press("ArrowDown");
+    check("(236) crossing row 86 retains the full scroll range", fullHeight, list.scrollHeight,
+      list.querySelectorAll(".switcher__row").length === 196 && list.scrollHeight === fullHeight);
+    for (let i = 0; i < 90; i++) press("ArrowUp");
+    sent.length = 0;
     const page1 = notes(25);
     const page2 = Array.from({ length: 10 }, (_, i) => ({
       filename: `2026-07-${String(20 - i).padStart(2, "0")}-1200-extra-${i}.md`,
@@ -759,6 +773,7 @@ export function run(view, bar, doc) {
     }));
 
     window.paneHost.showNotes(page1, 35, "", openGen, 35, true);
+    check("(236) without native prefetch, wait for navigation", 0, sent.length, !sent.some(m => m.type === "requestMoreNotes"));
     check(
       "(225) fade stays visible while more pages remain",
       "shown",
