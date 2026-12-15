@@ -172,9 +172,24 @@ final class PaneController: NSObject {
     private var mouseMonitors: [Any] = []
     private var isHovered = false
     private var isCloseHovered = false
-    private var switcherIsOpen = false
+    private var switcherIsOpen = false { didSet { updateMouseDelivery() } }
     private var switcherShowsDeleted = false
-    private var actionsIsOpen = false
+    private var actionsIsOpen = false { didSet { updateMouseDelivery() } }
+    private var previousMouseCoalescing: Bool?
+
+    // AppKit can leave either overlay without motion for over 100 ms (234).
+    // Coalescing is process-wide, so restore the prior value even on dismiss or recovery.
+    private func updateMouseDelivery() {
+        if panel.isSummoned && (switcherIsOpen || actionsIsOpen) {
+            guard previousMouseCoalescing == nil else { return }
+            previousMouseCoalescing = NSEvent.isMouseCoalescingEnabled
+            NSEvent.isMouseCoalescingEnabled = false
+        } else if let previousMouseCoalescing {
+            NSEvent.isMouseCoalescingEnabled = previousMouseCoalescing
+            self.previousMouseCoalescing = nil
+        }
+    }
+
     private var actionsPaneHeight: CGFloat = 0
 
     /// Pane height while the switcher is open, measured by the panel rather than assumed here.
@@ -353,6 +368,7 @@ final class PaneController: NSObject {
         )
 
         panel.summon(at: frame)
+        updateMouseDelivery()
         // Decision 41: the chrome follows the cursor, and summoning moves the pane rather than the
         // cursor — so a pane that opens under a stationary pointer gets no `mouseenter` and would
         // sit dimmed until the mouse moved. Only Swift knows the new frame and the pointer at once.
@@ -407,6 +423,7 @@ final class PaneController: NSObject {
         unsettledName = nil
         rememberFrame()
         panel.dismiss()
+        updateMouseDelivery()
         // Parking offscreen can skip mouseleave. End hover even if the window keeps focus (229).
         isHovered = false
         editor.call("setHover", [false])

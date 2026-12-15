@@ -130,5 +130,26 @@ struct EditorRecovery {
             try Data(contentsOf: draft) == Data("draft!\n".utf8)
         }
         print("✓ (233) draft adopted once and editable after recovery")
+
+        // (234) A parked pane must never change delivery for other windows.
+        let originalCoalescing = NSEvent.isMouseCoalescingEnabled
+        defer { NSEvent.isMouseCoalescingEnabled = originalCoalescing }
+        for initial in [true, false] {
+            NSEvent.isMouseCoalescingEnabled = initial
+            pane.editor(pane.editor, didReceive: .actionsOpen(open: true, height: 0))
+            require(NSEvent.isMouseCoalescingEnabled == initial, "parked overlay")
+            pane.summon()
+            require(!NSEvent.isMouseCoalescingEnabled, "visible actions receive motion")
+            pane.editor(pane.editor, didReceive: .switcherOpen(open: true, height: 0))
+            pane.editor(pane.editor, didReceive: .actionsOpen(open: false, height: 0))
+            require(!NSEvent.isMouseCoalescingEnabled, "switcher retains motion")
+            pane.editor(pane.editor, didReceive: .switcherOpen(open: false, height: 0))
+            require(NSEvent.isMouseCoalescingEnabled == initial, "last overlay closed")
+            pane.editor(pane.editor, didReceive: .switcherOpen(open: true, height: 0))
+            pane.dismiss()
+            require(NSEvent.isMouseCoalescingEnabled == initial, "dismiss restores delivery")
+            pane.editor(pane.editor, didReceive: .switcherOpen(open: false, height: 0))
+        }
+        print("✓ (234) overlay mouse delivery and restoration")
     }
 }
