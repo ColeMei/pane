@@ -45,6 +45,7 @@ let caretArrivedByEdit = false;
 const livePreviewPlugin = ViewPlugin.fromClass(
   class {
     decorations: DecorationSet;
+    private pendingChild?: number;
     /** The decorations the caret may not stand inside: all of them but the text styles (168). */
     atoms: DecorationSet;
     wasComposing = false;
@@ -66,6 +67,19 @@ const livePreviewPlugin = ViewPlugin.fromClass(
       const restored = update.transactions.some(
         (tr) => tr.annotation(Transaction.addToHistory) === false
       );
+      // Only the first nested backspace starts a replacement (235). An ordinary
+      // soft return has identical bytes and must keep its tighter spacing.
+      if (restored || !update.state.selection.main.empty) {
+        this.pendingChild = undefined;
+      } else if (update.transactions.some(tr => tr.isUserEvent("delete.backward.nestedMarker"))) {
+        this.pendingChild = update.state.doc.lineAt(update.state.selection.main.head).number;
+      } else if (this.pendingChild !== undefined && (update.docChanged || update.selectionSet)) {
+        const line = update.state.doc.lineAt(update.state.selection.main.head);
+        if (line.number !== this.pendingChild || line.to !== update.state.selection.main.head ||
+            !/^[ \t]+(?:[-+*]|\d{1,9}[.)]?|\[\]?)?$/.test(line.text)) {
+          this.pendingChild = undefined;
+        }
+      }
       caretArrivedByEdit = arrivedByEditAfter(
         { restored, docChanged: update.docChanged, selectionSet: update.selectionSet },
         caretArrivedByEdit
@@ -103,7 +117,7 @@ const livePreviewPlugin = ViewPlugin.fromClass(
         // A drag held the reveal still (207); its release lets it catch up.
         update.transactions.some((tr) => tr.effects.some((effect) => effect.is(released) || effect.is(compositionEnded)))
       ) {
-        this.decorations = buildDecorations(update.view, revealPolicy(update.state, update.view.hasFocus, caretArrivedByEdit, heldReveal()));
+        this.decorations = buildDecorations(update.view, revealPolicy(update.state, update.view.hasFocus, caretArrivedByEdit, heldReveal()), this.pendingChild);
         this.atoms = atomsOf(this.decorations);
       }
     }

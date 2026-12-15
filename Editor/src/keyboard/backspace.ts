@@ -42,7 +42,7 @@ function undoMarkerBreak(ctx: LineContext): KeyEdit | null {
   // user can type `- `, `* `, `1. ` or `[] ` in place; a second ⌫ hits `undoSoftBreak` (220).
   if (!quote && ctx.nestedItem && ctx.indent > 0 && !ctx.startsQuote) {
     const keepTo = ctx.line.from + ctx.indent;
-    return { changes: [{ from: keepTo, to: ctx.line.to }], anchor: keepTo, userEvent: DELETE };
+    return { changes: [{ from: keepTo, to: ctx.line.to }], anchor: keepTo, userEvent: DELETE + ".nestedMarker" };
   }
   const aboveEnd = ctx.line.from - 1;
   return { changes: [{ from: aboveEnd, to: ctx.line.to }], anchor: aboveEnd, userEvent: DELETE };

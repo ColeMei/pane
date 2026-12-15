@@ -658,7 +658,7 @@ function linePass(w: Walk): void {
   }
 }
 
-export function buildDecorations(view: EditorView, reveal: Reveal): DecorationSet {
+export function buildDecorations(view: EditorView, reveal: Reveal, pendingChild?: number): DecorationSet {
   const decorations: Range<Decoration>[] = [];
   const doc = view.state.doc;
   const tree = syntaxTree(view.state);
@@ -677,6 +677,7 @@ export function buildDecorations(view: EditorView, reveal: Reveal): DecorationSe
   /// amount of walking *up* from there reaches the paragraph inside the item, which is the block that
   /// actually starts there. The traversal below passes through every one of them anyway.
   const blockStarts = new Set<number>();
+  if (pendingChild !== undefined) blockStarts.add(pendingChild); // (235) replacing a nested marker
 
   /* The space after a marker goes with the marker: `ListMark` and `QuoteMark` exclude it, and rendered
    * it pushed the first line's text ~3px right of its own continuation (decisions 108, 122). */

@@ -578,9 +578,16 @@ export function runTypedLists(view, doc) {
   // the indent so typing `- ` / `1. ` / `[] ` starts the new kind at level 2; 2nd ⌫ exits to parent.
   d.reset();
   d.type("1. alpha");
-  d.press("Enter"); d.press("Tab"); d.press("Backspace");
+  d.press("Enter"); d.press("Tab");
+  const childHeight = () => i.lineEl(2).getBoundingClientRect().height;
+  const nestedHeight = childHeight();
+  d.press("Backspace");
+  r.check("(235) marker change holds child height", nestedHeight, childHeight());
   r.check("(220) 1st ⌫ on empty nested number keeps the indent", "1. alpha\n   ", d.text());
-  d.type("- beta");
+  d.type("-");
+  r.check("(235) partial replacement holds child height", nestedHeight, childHeight());
+  d.type(" beta");
+  r.check("(235) completed bullet keeps child height", nestedHeight, childHeight());
   r.check("(220) typing `- ` after ⌫ makes a level-2 bullet", "1. alpha\n   - beta", d.text());
   r.check("(220) …rendered at level 2 with a ring bullet", true,
     i.lineEl(2).classList.contains("pane-line-li-2") && i.lineEl(2).querySelectorAll(".pane-bullet-2").length === 1);
@@ -588,6 +595,11 @@ export function runTypedLists(view, doc) {
   d.type("1. alpha");
   d.press("Enter"); d.press("Tab"); d.press("Backspace"); d.press("Backspace");
   r.check("(220) 2nd ⌫ deletes the indented line back to parent", "1. alpha", d.text());
+
+  d.reset();
+  d.type("1. alpha");
+  d.press("Enter", { shiftKey: true });
+  r.check("(235) soft return still has no block gap", "0px", getComputedStyle(i.lineEl(2)).paddingTop);
 
   // --- a marker typed into an item is text (decisions 135, 158) ----------------------------------
   //
