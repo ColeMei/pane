@@ -1244,6 +1244,9 @@ const host = {
 
   /** Puts the caret in the editor without changing anything — what a summon does. */
   focusEditor(): void {
+    // Not from under ⌘P or ⌘K: opened from the menu bar with the pane hidden, the panel is up before
+    // the summon asks for this, and what was typed to search went into the note (252).
+    if (paneEl.hasAttribute("data-switcher") || paneEl.hasAttribute("data-actions")) return;
     view.focus();
   },
 

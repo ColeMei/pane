@@ -900,5 +900,16 @@ export function run(view, bar, doc) {
     press("Escape");
   }
 
+  // (252) Browse Notes… and Actions… from the menu bar summon a hidden pane and open the panel in
+  // one go, and the summon's own focus call lands after the panel took it.
+  for (const [name, open, close, field] of [["⌘P", "openSwitcher", "openSwitcher", search], ["⌘K", "openActions", "openActions", doc.querySelector(".actions__search")]]) {
+    window.paneHost[open]();
+    window.paneHost.focusEditor();
+    check(`(252) a late summon does not take the keyboard from ${name}`, true, doc.activeElement === field, doc.activeElement === field);
+    window.paneHost[close]();
+    window.paneHost.focusEditor();
+    check(`(252) …and with ${name} closed it reaches the note`, true, view.contentDOM === doc.activeElement, view.contentDOM === doc.activeElement);
+  }
+
   return { checked, failures };
 }
