@@ -140,6 +140,23 @@ func runNoteIndexTests() {
             Check.equal(latinHit?.snippet?.post, String(repeating: "b", count: 48) + "…")
         }
 
+        Check.test("a title match says which letters matched (249)") {
+            func lit(_ title: String, _ query: String) -> [String] {
+                let hits = NoteSearch.titleHits(in: title, query: query) ?? []
+                return stride(from: 0, to: hits.count, by: 2).map {
+                    (title as NSString).substring(with: NSRange(location: hits[$0], length: hits[$0 + 1] - hits[$0]))
+                }
+            }
+            Check.equal(lit("new notes", "note"), ["note"], "the word as typed, not the n of new")
+            Check.equal(lit("Weekly notes", "wknotes"), ["W", "k", "notes"])
+            Check.equal(lit("Weekly notes", "weekly note"), ["Weekly note"])
+            Check.equal(lit("📝 Café plan", "plan"), ["plan"], "offsets are UTF-16")
+            Check.equal(lit("📝 a b", "ab"), ["a", "b"], "in a loose match too")
+            Check.equal(lit("冬天的雪", "雪"), ["雪"])
+            Check.equal(lit("Groceries", "milk"), [], "no match, nothing lit")
+            Check.equal(NoteSearch.titleHits(in: "\u{0130}x y", query: "xy") == nil, false, "one letter stays one letter")
+        }
+
         Check.test("fast matcher matches the original reference algorithm across ASCII, CJK, and Unicode (224)") {
             // Exact copy of pre-224 Character-array matcher as an independent differential oracle.
             func refDisplayWidth(_ c: Character) -> Int {

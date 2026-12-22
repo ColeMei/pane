@@ -1377,7 +1377,8 @@ public final class SQLiteNoteIndex {
                 band: nil,
                 pinned: item.pinned ? true : nil,
                 current: entry.filename == current ? true : nil,
-                match: match
+                match: match,
+                titleHits: match == nil ? NoteSearch.titleHits(in: entry.title, query: trimmed) : nil
             )
         }
 

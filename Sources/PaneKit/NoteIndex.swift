@@ -55,6 +55,8 @@ public struct SwitcherRow: Codable, Equatable, Sendable {
     public var pinned: Bool?
     public var current: Bool?
     public var match: Match?
+    /// Where the query matched the title, as UTF-16 `from, to` pairs in one flat list (249).
+    public var titleHits: [Int]?
 
     /// Public because the Recently Deleted list is built in the app target rather than here — it is
     /// the same row drawn by the same switcher, just sourced from the holding folder (decision 20).
@@ -67,7 +69,8 @@ public struct SwitcherRow: Codable, Equatable, Sendable {
         band: String? = nil,
         pinned: Bool? = nil,
         current: Bool? = nil,
-        match: Match? = nil
+        match: Match? = nil,
+        titleHits: [Int]? = nil
     ) {
         self.filename = filename
         self.title = title
@@ -77,6 +80,7 @@ public struct SwitcherRow: Codable, Equatable, Sendable {
         self.pinned = pinned
         self.current = current
         self.match = match
+        self.titleHits = titleHits
     }
 }
 
@@ -411,7 +415,8 @@ public final class NoteIndex {
                 band: nil,
                 pinned: item.pinned ? true : nil,
                 current: item.record.filename == current ? true : nil,
-                match: match
+                match: match,
+                titleHits: match == nil ? NoteSearch.titleHits(in: item.record.title, query: trimmed) : nil
             ))
         }
 
@@ -577,7 +582,8 @@ public final class NoteIndex {
                 band: band,
                 pinned: item.pinned ? true : nil,
                 current: item.record.filename == current ? true : nil,
-                match: match
+                match: match,
+                titleHits: match == nil ? NoteSearch.titleHits(in: item.record.title, query: trimmed) : nil
             )
         }
     }
@@ -876,6 +882,34 @@ public enum NoteSearch {
 
         // A short title that matched is a better answer than a long one that also did.
         return score + max(0, 20 - haystack.count / 4)
+    }
+
+    /// The part of a title a query matched, as UTF-16 `from, to` pairs, or nil when it did not (249).
+    ///
+    /// The query as typed wins when the title contains it. Otherwise these are the letters
+    /// `fuzzyScore` used, joined into runs. Only called for the rows of a page.
+    public static func titleHits(in title: String, query: String) -> [Int]? {
+        guard !query.isEmpty else { return nil }
+        if let whole = title.range(of: query, options: .caseInsensitive) {
+            let range = NSRange(whole, in: title)
+            return [range.location, range.location + range.length]
+        }
+        let needle = Array(query.lowercased().filter { !$0.isWhitespace })
+        let lowered = Array(title.lowercased())
+        // A letter that changes length in lowercase would put every offset after it wrong.
+        guard !needle.isEmpty, lowered.count == title.count else { return nil }
+        var hits: [Int] = []
+        var next = 0
+        var offset = 0
+        for (character, low) in zip(title, lowered) {
+            let end = offset + character.utf16.count
+            if next < needle.count, low == needle[next] {
+                next += 1
+                if hits.last == offset { hits[hits.count - 1] = end } else { hits += [offset, end] }
+            }
+            offset = end
+        }
+        return next == needle.count ? hits : nil
     }
 
     // MARK: - Body matching

@@ -884,5 +884,21 @@ export function run(view, bar, doc) {
     press("Escape");
   }
 
+  // (249) The letters that matched are marked in the title, and the title stays text.
+  {
+    if (!doc.querySelector(".pane").hasAttribute("data-switcher")) doc.getElementById("browse").click();
+    search.value = "note"; search.dispatchEvent(new Event("input", { bubbles: true }));
+    window.paneHost.showNotes([
+      { filename: "t.md", title: "new <b>notes</b>", time: "1:00", preview: "x", titleHits: [7, 11] },
+      { filename: "u.md", title: "Plain", time: "1:00", preview: "x" },
+    ], 2, "note");
+    const titles = [...doc.querySelectorAll(".switcher__title")];
+    const marked = titles.map((t) => [...t.querySelectorAll(".switcher__match")].map((m) => m.textContent).join("|"));
+    check("(249) the matched letters are marked", "note,", marked.join(","), marked.join(",") === "note,");
+    check("(249) and the title is still what it was", "new <b>notes</b>", titles[0].textContent, titles[0].textContent === "new <b>notes</b>");
+    search.value = ""; search.dispatchEvent(new Event("input", { bubbles: true }));
+    press("Escape");
+  }
+
   return { checked, failures };
 }

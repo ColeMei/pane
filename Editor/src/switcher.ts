@@ -21,6 +21,8 @@ export interface NoteSummary {
   current?: boolean;
   /** Set when the query matched the body: the snippet replaces the preview, highlighted. */
   match?: { pre: string; hit: string; post: string };
+  /** Where the query matched the title: UTF-16 `from, to` pairs in one flat list (249). */
+  titleHits?: number[];
 }
 
 export interface SwitcherPaintSample {
@@ -233,6 +235,20 @@ export function mountSwitcher(options: SwitcherOptions) {
     true
   );
 
+  /** The title with the matched letters marked, as a body match marks its snippet (249). */
+  function titleHtml(note: NoteSummary): string {
+    if (!note.title) return "Untitled";
+    let html = "";
+    let at = 0;
+    const hits = note.titleHits ?? [];
+    for (let i = 0; i + 1 < hits.length; i += 2) {
+      html += escapeHtml(note.title.slice(at, hits[i]));
+      html += `<span class="switcher__match">${escapeHtml(note.title.slice(hits[i], hits[i + 1]))}</span>`;
+      at = hits[i + 1]!;
+    }
+    return html + escapeHtml(note.title.slice(at));
+  }
+
   function escapeHtml(text: string): string {
     return text.replace(
       /[&<>"']/g,
@@ -366,7 +382,13 @@ export function mountSwitcher(options: SwitcherOptions) {
   function applyQuery(): void {
     const needle = query.toLowerCase().trim();
     rows = needle
-      ? deleted.filter((n) => n.title.toLowerCase().includes(needle))
+      ? deleted
+          .filter((n) => n.title.toLowerCase().includes(needle))
+          .map((n) => {
+            const at = n.title.toLowerCase().indexOf(needle);
+            const sameLength = n.title.toLowerCase().length === n.title.length;
+            return sameLength ? { ...n, titleHits: [at, at + needle.length] } : n;
+          })
       : deleted.slice();
 
     if (selected >= rows.length) selected = Math.max(0, rows.length - 1);
@@ -477,7 +499,7 @@ export function mountSwitcher(options: SwitcherOptions) {
       // off-screen layout/paint via `content-visibility: auto` while staying in the real DOM (227).
       const deferOffscreen = rows.length > 35 && index >= 16;
       const rowClass = deferOffscreen ? "switcher__row switcher__row--deferred" : "switcher__row";
-      html += `<div class="${rowClass}" role="option" data-index="${index}" aria-selected="${isSelected}"><div class="switcher__row-top"><span class="switcher__title">${escapeHtml(note.title || "Untitled")}</span>${note.pinned ? `<span class="switcher__pin">${PIN_SVG}</span>` : ""}${note.current ? `<span class="switcher__badge">CURRENT</span>` : ""}${isSelected ? actions : ""}</div><div class="switcher__meta${query ? " switcher__meta--search" : ""}">${meta}</div></div>`;
+      html += `<div class="${rowClass}" role="option" data-index="${index}" aria-selected="${isSelected}"><div class="switcher__row-top"><span class="switcher__title">${titleHtml(note)}</span>${note.pinned ? `<span class="switcher__pin">${PIN_SVG}</span>` : ""}${note.current ? `<span class="switcher__badge">CURRENT</span>` : ""}${isSelected ? actions : ""}</div><div class="switcher__meta${query ? " switcher__meta--search" : ""}">${meta}</div></div>`;
     }
     return html;
   }
