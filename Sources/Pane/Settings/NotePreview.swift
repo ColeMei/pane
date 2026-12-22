@@ -1,22 +1,5 @@
 import AppKit
-
-/// Where the page put each piece of its sample note, and in what colour (258, `preview-style.ts`).
-struct NotePreviewStyle: Decodable {
-    struct Text: Decodable {
-        let text: String
-        let x, y, size, weight, kern: CGFloat
-        let italic, strike: Bool
-        let families: [String]
-        let color: [CGFloat]
-    }
-    struct Shape: Decodable {
-        let x, y, w, h, radius, line: CGFloat
-        let color: [CGFloat]
-    }
-    let background: [CGFloat]
-    let texts: [Text]
-    let shapes: [Shape]
-}
+import PaneKit
 
 /// The note at the top of Appearance. Drawn here from the page's own numbers, so no second web view.
 final class NotePreview: NSView {
