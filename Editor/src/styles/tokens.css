@@ -240,7 +240,8 @@
   --item-gap: 4px;
   --after-gap: 14px;
 
-  --size-h1: 25px;
+  /* Against the text, so ⌘+ grows both: at a fixed 25px a heading was smaller than its note (259). */
+  --size-h1: calc(var(--text-size) * 25 / 15);
   --size-title: 13.5px;   /* switcher row title */
   --size-meta: 12.5px;    /* switcher meta line */
   --size-footer: 12px;
