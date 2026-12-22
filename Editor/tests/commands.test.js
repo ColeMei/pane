@@ -1310,7 +1310,7 @@ export async function run(view, bar, doc) {
 
   for (const suite of [runUndo, runRenumber, runLayout, runBackspace, runTooltips, runListKinds,
                        runFooterCount, runLinkOpening, runPasteLink, runContextMenu, runMarkerSelection, runFindSurvives,
-                       runCaretToggles, runSpelling]) {
+                       runCaretToggles, runSpelling, runPasteHTML]) {
     const result = await suite(view, doc, bar);
     checked += result.checked;
     failures.push(...result.failures);
@@ -1843,6 +1843,128 @@ export function runLinkOpening(view, doc) {
   }
 
   handlers.pane = real;
+  return { checked, failures };
+}
+
+/** Decision 257: formatting copied from another app arrives as markdown. */
+export function runPasteHTML(view) {
+  const failures = [];
+  let checked = 0;
+  const check = (name, want, got) => {
+    checked += 1;
+    if (got !== want) failures.push({ case: `paste-html · ${name}`, want: JSON.stringify(want), got: JSON.stringify(got) });
+  };
+  /** `|` in `note` is the caret; two are a selection. `false` means it was left to paste as plain text. */
+  const paste = (note, html, plain) => {
+    const from = note.indexOf("|");
+    const rest = note.replace("|", "");
+    const to = rest.indexOf("|") < 0 ? from : rest.indexOf("|");
+    view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: rest.replace("|", "") }, selection: { anchor: from, head: to } });
+    const before = view.state.doc.toString();
+    const text = plain ?? new DOMParser().parseFromString(html.replace(/<(\/?(p|li|h\d|tr|pre|td|th|br|hr|div)\b)/g, " <$1"), "text/html").body.textContent;
+    const event = new Event("paste", { bubbles: true, cancelable: true });
+    let asked = false;
+    Object.defineProperty(event, "clipboardData", { value: { getData: (type) => {
+      if (type === "text/html") asked = true;
+      return type === "text/plain" ? text : type === "text/html" ? html : "";
+    } } });
+    // Seen on its way back up: a paste this declined is CodeMirror's own, which is not what is measured.
+    let handled = view.state.doc.toString();
+    view.contentDOM.dispatchEvent(event);
+    handled = view.state.doc.toString();
+    const { head } = view.state.selection.main;
+    return { doc: handled, shown: handled.slice(0, head) + "|" + handled.slice(head), before, plain: handled === before.slice(0, from) + text + before.slice(to), asked };
+  };
+  const gives = (name, html, want, note = "|") => check(name, want, paste(note, html).shown);
+  const undo = () => view.contentDOM.dispatchEvent(new KeyboardEvent("keydown", { key: "z", code: "KeyZ", metaKey: true, keyCode: 90, bubbles: true, cancelable: true }));
+
+  const sp = '<span class="Apple-converted-space">\u00a0</span>';
+  gives("heading, bold, link and nested list, as WebKit hands them over",
+    `<head><meta charset="UTF-8"></head><h2 style="font-style: normal; white-space: normal;">Kyoto guide</h2><p style="font-weight: 400;">Take the${sp}<strong>Haruka</strong>${sp}<em>express</em>${sp}from${sp}<a href="https://example.com/haruka">Kansai Airport</a>.</p><ul><li>Buy an${sp}<code>ICOCA</code>${sp}card</li><li>Pack light<ul><li>One bag</li></ul></li></ul>`,
+    "## Kyoto guide\n\nTake the **Haruka** *express* from [Kansai Airport](https://example.com/haruka).\n\n- Buy an `ICOCA` card\n- Pack light\n  - One bag|");
+  gives("numbered list, nested under its own text", "<ol start=3><li>Land<ul><li>Bags</li></ul></li><li>Train</li></ol>", "3. Land\n   - Bags\n4. Train|");
+  gives("task list", '<ul><li><input type="checkbox" checked> done</li><li><input type="checkbox"> open</li></ul>', "- [x] done\n- [ ] open|");
+  gives("quote with two paragraphs and a list", "<blockquote><p>One</p><p>Two</p><ul><li>a</li><li>b</li></ul></blockquote>", "> One\n>\n> Two\n>\n> - a\n> - b|");
+  gives("a table", "<table><thead><tr><th>Day</th><th>Plan</th></tr></thead><tbody><tr><td>Fri</td><td><b>Fly</b></td></tr></tbody></table>", "| Day | Plan |\n| --- | --- |\n| Fri | **Fly** ||");
+  gives("a table with a bar in a cell keeps its rows and writes no backslash", "<table><tr><td>a|b</td><td>c</td></tr><tr><td>d</td><td>e</td></tr></table>", "a|b\tc\nd\te|");
+  gives("a table used for layout is its contents", "<table><tr><td><h1>T</h1><p>x</p></td></tr></table>", "# T\n\nx|");
+  gives("a code block between text, the caret under it", "<p>Run <b>this</b></p><pre><code>a  b\n  c\n</code></pre>", "Run **this**\n\n```\na  b\n  c\n```\n|");
+  gives("a code block holding a fence gets a longer one", "<p>x</p><pre>```\ny\n```</pre>", "x\n\n````\n```\ny\n```\n````\n|");
+  gives("code in a list comes out after its item, and the count goes on", "<ol><li>one<pre>c</pre></li><li>two</li></ol>", "1. one\n\n```\nc\n```\n\n2. two|");
+  gives("a rule between paragraphs", "<p>a</p><hr><p>b</p>", "a\n\n---\n\nb|");
+  gives("never a rule first (159)", "<hr><h1>b</h1>", "# b|");
+  gives("strike, highlight and underline", "<p><s>a</s> <mark>b</mark> <u>c</u></p>", "~~a~~ ==b== <u>c</u>|");
+  gives("a line break is a line break", "<p><b>a</b><br>b</p>", "**a**\nb|");
+  gives("two line breaks part paragraphs", "<b>a</b><br><br>b", "**a**\n\nb|");
+  gives("bold in a heading is the heading", "<h1><b>Big</b> <i>word</i></h1>", "# Big *word*|");
+  gives("a heading's own ¶ link is dropped", '<h2>Install<a href="https://e.com/#i">¶</a></h2>', "## Install|");
+  gives("marks inside marks", "<p><b>a <i>b</i> c</b> <a href='https://e.com'>x <b>y</b></a></p>", "**a *b* c** [x **y**](https://e.com)|");
+  gives("spaces at the edge of bold go outside it", "<p>a<b> b </b>c</p>", "a **b** c|");
+  gives("bold that would not read as bold leaves no stars", "<p><b>foo:</b>bar <i>x</i></p>", "foo:bar *x*|");
+  gives("…nor in Chinese", "<p><b>你好。</b>世界 <i>x</i></p>", "你好。世界 *x*|");
+  gives("bold in Chinese that does", "<p><b>你好</b>世界</p>", "**你好**世界|");
+  gives("a link that is its own address is written bare", '<p><b>a</b> <a href="https://e.com/">https://e.com</a></p>', "**a** https://e.com|");
+  gives("a link with an odd address", '<p><a href="https://e.com/a b(c">odd</a></p>', "[odd](https://e.com/a%20b%28c)|");
+  gives("a link Pane would not open keeps its words", '<p><b>a</b> <a href="javascript:alert(1)">bad</a> <a>none</a></p>', "**a** bad none|");
+  gives("an emoji picture stays, another goes", '<p><b>a</b> <img alt="😀" src="x"> <img alt="A chart" src="y">b</p>', "**a** 😀 b|");
+
+  gives("Google Docs: the bold wrapper is not bold, split bold is one",
+    `<b style="font-weight: normal;"><h2><span style="font-weight: 400;">Plan</span></h2><p><span style="font-weight: 400;">Meet${sp}</span><span style="font-weight: 700;">An</span><span style="font-weight: 700;">na${sp}</span><span style="font-style: italic; font-weight: 400;">today</span></p><br><ul><li><p><span>one</span></p></li><ul><li><p>two</p></li></ul></ul></b><span></span>`,
+    "## Plan\n\nMeet **Anna** *today*\n\n- one\n  - two|");
+  gives("rich text: a nested list beside its item, the link's own underline ignored",
+    '<p><b>Kyoto</b></p>\n<ul>\n<li><span>Buy</span></li>\n<ul>\n<li><a href="https://e.com"><span style="text-decoration: underline ;">bag</span></a></li>\n</ul>\n</ul>',
+    "**Kyoto**\n\n- Buy\n  - [bag](https://e.com)|");
+  gives("Word: list paragraphs are a list",
+    '<p class="MsoListParagraph" style="mso-list:l0 level1 lfo1"><span style="mso-list:Ignore">·  </span>one</p><p style="mso-list:l0 level2 lfo1"><span style="mso-list:Ignore">o  </span>two</p><p style="mso-list:l0 level1 lfo1"><span style="mso-list:Ignore">·  </span>three</p>',
+    "- one\n  - two\n- three|");
+
+  // Where it lands.
+  const list = "<ul><li>a</li><li>b</li></ul>";
+  gives("one paragraph goes in at the caret", "<p>big <b>red</b></p>", "a big **red**| dog", "a | dog");
+  gives("over a selection", "<b>red</b>", "a **red**| dog", "a |blue| dog");
+  gives("a list after words starts its own block", list, "words\n\n- a\n- b|", "words|");
+  gives("…and what followed stays apart", list, "one\n\n- a\n- b\n\n|two", "one|two");
+  gives("a line above and a line below", `<h2>H</h2>${list}`, "one\n\n## H\n\n- a\n- b\n\n|two", "one\n\n|two");
+  gives("…from the end of the line above", list, "one\n\n- a\n- b|\n\ntwo", "one|\n\ntwo");
+  gives("…and onto a line right against the next", list, "one\n\n- a\n- b|\n\n- c", "one|\n- c");
+  gives("a list in an empty item takes its place", list, "- x\n- a\n- b|", "- x\n- |");
+  gives("a list after an item's words is more items", list, "- x\n- a\n- b|", "- x|");
+  gives("…at the depth it was pasted", list, "- x\n  - y\n  - a\n  - b|", "- x\n  - y|");
+  gives("a heading and text in an item are its text", "<h2>H</h2><p>t</p>", "- H\n  t|", "- |");
+  gives("in a quote every line is quoted", `<p>p</p>${list}`, "> x p\n>\n> - a\n> - b|", "> x |");
+  gives("a heading over an empty heading", "<h2>H</h2><p>t</p>", "## H\n\nt|", "# |");
+
+  // Left alone.
+  const alone = (name, note, html, plain) => check(`${name} is pasted plain`, true, paste(note, html, plain).plain);
+  alone("VS Code", "|", '<div style="font-family: Menlo, Monaco, monospace; font-weight: normal; white-space: pre;"><div><span style="font-weight: bold;">const</span><span> x</span></div></div>', "const x");
+  alone("JetBrains", "|", '<pre style="font-family:\'JetBrains Mono\',monospace;"><b>val</b> x</pre>', "val x");
+  alone("text with no formatting", "|", "<p>one</p><p>two</p>", "one\n\ntwo");
+  alone("formatting inside a code block", "```\n|\n```", "<b>x</b>", "x");
+  alone("…inside inline code", "a `b|c` d", "<b>x</b>", "x");
+  alone("…inside bold", "**b|c**", "<b>x</b>", "x");
+  alone("…inside front matter", "---\ntitle: |\n---\n", "<b>x</b>", "x");
+  alone("a copy with no formatting on it", "|", "", "# as it was\n");
+  alone("html that lost some of the words", "|", "<b>one</b>", "one two three four five six");
+  alone("html nested past reason", "|", "<div>".repeat(400) + "<b>x</b>", "x");
+  gives("broken html is read as a browser would", "<p><b>a<p>b", "**a**\n\n**b**|");
+
+  // One step, and nothing in it runs.
+  view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: "" } });
+  view.dispatch({ changes: { from: 0, insert: "typed" }, selection: { anchor: 5 }, userEvent: "input.type" });
+  const event = new Event("paste", { bubbles: true, cancelable: true });
+  Object.defineProperty(event, "clipboardData", { value: { getData: (t) => (t === "text/html" ? list : "a b") } });
+  view.contentDOM.dispatchEvent(event);
+  check("pasted straight after typing", "typed\n\n- a\n- b", view.state.doc.toString());
+  undo();
+  check("one ⌘Z takes back the paste and not the typing", "typed", view.state.doc.toString());
+
+  delete window.pwned;
+  const loads = performance.getEntriesByType("resource").length;
+  paste("|", '<p><b>x</b><img src="https://example.invalid/x.png" onerror="window.pwned=1"><script>window.pwned=2</script></p>', "x");
+  check("a script or a picture in it does nothing", "undefined 0", `${typeof window.pwned} ${performance.getEntriesByType("resource").length - loads}`);
+  const odd = "# not a heading, 5 * 3, 1986. A year, <div>, a_b_c";
+  check("no backslash is ever written", `**b** ${odd}`, paste("|", `<p><b>b</b> ${odd.replace("<", "&lt;")}</p>`).doc);
+
   return { checked, failures };
 }
 

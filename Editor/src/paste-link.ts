@@ -11,7 +11,9 @@ import { syntaxTree } from "@codemirror/language";
 import type { EditorState, Extension } from "@codemirror/state";
 import type { SyntaxNode } from "@lezer/common";
 import { EditorView } from "@codemirror/view";
+import { isolateHistory } from "@codemirror/commands";
 import { markerSpanEnd } from "./blocks";
+import { htmlInsertion } from "./paste-html";
 
 const SKIP_NODES = new Set(["FencedCode", "CodeBlock", "InlineCode", "Link", "Autolink", "URL", "Image"]);
 
@@ -69,10 +71,22 @@ export function pasteLinkExtension(): Extension {
       const state = view.state;
       if (state.selection.ranges.length !== 1) return false;
       const range = state.selection.main;
-      if (range.empty) return false;
-
       const raw = event.clipboardData?.getData("text/plain")?.trim() ?? "";
-      if (!isHttpUrl(raw)) return false;
+      if (!isHttpUrl(raw)) {
+        // Formatting from another app, as markdown (257). Null is a plain paste, as before.
+        const made = htmlInsertion(state, event.clipboardData?.getData("text/html") ?? "", raw);
+        if (!made) return false;
+        view.dispatch({
+          changes: { from: made.from, to: made.to, insert: made.insert },
+          selection: { anchor: made.caret },
+          userEvent: "input.paste",
+          annotations: isolateHistory.of("full"),
+          scrollIntoView: true,
+        });
+        event.preventDefault();
+        return true;
+      }
+      if (range.empty) return false;
 
       const span = trimmedSingleLine(state, range.from, range.to);
       if (!span) return false;

@@ -1,0 +1,555 @@
+import { syntaxTree } from "@codemirror/language";
+import type { EditorState } from "@codemirror/state";
+import type { SyntaxNode } from "@lezer/common";
+import { markerSpanEnd } from "./blocks";
+import { isAllowedLinkTarget } from "./link-target";
+
+/**
+ * Formatted text from another app, written as markdown (257).
+ *
+ * `null` anywhere means "paste the plain text instead", so a paste is never lost and what this does not
+ * understand is what it always was. No backslash is ever written (158): text that looks like markdown
+ * means what it would if it were typed.
+ */
+
+type Mark = "strong" | "em" | "strike" | "mark" | "under" | "code" | `link:${string}`;
+interface Run { text: string; marks: Mark[] }
+type Block =
+  | { kind: "text"; runs: Run[] }
+  | { kind: "heading"; level: number; runs: Run[] }
+  | { kind: "code"; text: string }
+  | { kind: "rule" }
+  | { kind: "quote"; blocks: Block[] }
+  | { kind: "list"; ordered: boolean; start: number; items: Item[] }
+  | { kind: "table"; rows: Run[][][] };
+interface Item { task: boolean | null; blocks: Block[] }
+type List = Extract<Block, { kind: "list" }>;
+
+const FENCES: Record<string, [string, string]> = {
+  strong: ["**", "**"], em: ["*", "*"], strike: ["~~", "~~"], mark: ["==", "=="], under: ["<u>", "</u>"],
+};
+const SKIP = new Set(["HEAD", "SCRIPT", "STYLE", "TEMPLATE", "NOSCRIPT", "BUTTON", "SVG", "IFRAME", "SELECT", "TEXTAREA", "OBJECT"]);
+const BLOCKS = new Set([
+  "ADDRESS", "ARTICLE", "ASIDE", "BODY", "CENTER", "DD", "DETAILS", "DIV", "DL", "DT", "FIGCAPTION", "FIGURE", "FOOTER",
+  "FORM", "HEADER", "HTML", "LI", "MAIN", "NAV", "P", "SECTION", "SUMMARY", "TBODY", "TD", "TH", "TR",
+]);
+const MONOSPACE = /mono|menlo|monaco|consolas|courier|"?sf mono|fira code|source code/i;
+const MAX_DEPTH = 150;
+const MAX_HTML = 2_000_000;
+
+// ---- reading ------------------------------------------------------------------------------------
+
+interface Context { marks: Mark[]; code: boolean; pre: boolean; heading: boolean; depth: number }
+
+class Reader {
+  /** Text that is not code. Without any, this came from a code editor and belongs as it is. */
+  prose = false;
+
+  blocks(parent: Node, context: Context): Block[] {
+    const out: Block[] = [];
+    let runs: Run[] = [];
+    const flush = () => {
+      for (const paragraph of paragraphs(runs)) out.push({ kind: "text", runs: paragraph });
+      runs = [];
+    };
+    const visit = (node: Node, from: Context): void => {
+      if (from.depth > MAX_DEPTH) throw new Error("too deep");
+      if (node.nodeType === Node.TEXT_NODE) {
+        let text = (node.nodeValue ?? "").replace(/\r\n?/g, "\n").replace(/\u00a0/g, " ");
+        if (!from.pre) text = text.replace(/[ \t\n\f]+/g, " ");
+        if (!from.code && /\S/.test(text)) this.prose = true;
+        if (text) runs.push({ text, marks: from.marks });
+        return;
+      }
+      if (!(node instanceof Element) || SKIP.has(node.tagName.toUpperCase())) return;
+      const el = node as HTMLElement;
+      const style = el.style;
+      if (el.hidden || el.getAttribute("aria-hidden") === "true" || style?.display === "none") return;
+      const tag = el.tagName;
+      if (tag === "BR") {
+        if (!el.classList.contains("Apple-interchange-newline")) runs.push({ text: "\n", marks: [] });
+        return;
+      }
+      if (tag === "IMG") {
+        // An emoji drawn as a picture is still that emoji. Any other image is dropped, as it was.
+        const alt = el.getAttribute("alt") ?? "";
+        if (alt.length <= 12 && /^\p{Extended_Pictographic}/u.test(alt)) runs.push({ text: alt, marks: from.marks });
+        return;
+      }
+      const inner = this.within(el, from);
+      const children = (context: Context) => el.childNodes.forEach((child) => visit(child, context));
+
+      const word = wordListItem(el);
+      if (word) {
+        flush();
+        const item: Item = { task: null, blocks: this.blocks(el, inner) };
+        let list = out.at(-1);
+        if (word.level === 1 || list?.kind !== "list") {
+          if (list?.kind !== "list" || list.ordered !== word.ordered) out.push((list = { kind: "list", ordered: word.ordered, start: 1, items: [] }));
+          list.items.push(item);
+        } else nest(list, word.level - 1, word.ordered, item);
+        return;
+      }
+      if (/^H[1-6]$/.test(tag)) {
+        flush();
+        const inside = this.blocks(el, { ...inner, heading: true });
+        const line = inside.flatMap((b, i) => (b.kind === "text" ? [...(i ? [{ text: " ", marks: [] }] : []), ...b.runs] : []));
+        // The ¶ or # some pages hang on a heading is a link to itself, not part of its words.
+        const words = line.filter((r) => !(/^\s*[#¶§]\s*$/.test(r.text) && r.marks.some((m) => m.startsWith("link:"))));
+        if (words.some((r) => /\S/.test(r.text))) out.push({ kind: "heading", level: Number(tag[1]), runs: words });
+      } else if (tag === "PRE") {
+        flush();
+        out.push({ kind: "code", text: preText(el).replace(/\r\n?/g, "\n").replace(/\n$/, "") });
+      } else if (tag === "HR") {
+        flush();
+        out.push({ kind: "rule" });
+      } else if (tag === "BLOCKQUOTE") {
+        flush();
+        const blocks = this.blocks(el, inner);
+        if (blocks.length) out.push({ kind: "quote", blocks });
+      } else if (tag === "UL" || tag === "OL" || tag === "MENU") {
+        flush();
+        const list = this.list(el, inner);
+        if (list.items.length) out.push(list);
+      } else if (tag === "TABLE") {
+        flush();
+        out.push(...this.table(el as HTMLTableElement, inner));
+      } else if (BLOCKS.has(tag)) {
+        flush();
+        children(inner);
+        flush();
+      } else {
+        children(inner);
+      }
+    };
+    parent.childNodes.forEach((child) => visit(child, context));
+    flush();
+    return out;
+  }
+
+  /** What an element adds to the text in it. A style beats the tag: Google Docs wraps all in a `<b>`. */
+  private within(el: HTMLElement, from: Context): Context {
+    const { tagName: tag, style } = el;
+    const marks = new Set(from.marks);
+    const set = (mark: Mark, on: boolean | null) => {
+      if (on) marks.add(mark);
+      else if (on === false) marks.delete(mark);
+    };
+    const link = [...marks].some((m) => m.startsWith("link:"));
+    if (!from.heading) {
+      const weight = style.fontWeight;
+      set("strong", weight ? /^bold/.test(weight) || Number(weight) >= 600 : tag === "B" || tag === "STRONG" ? true : null);
+    }
+    set("em", style.fontStyle ? /italic|oblique/.test(style.fontStyle) : tag === "I" || tag === "EM" ? true : null);
+    const line = `${style.textDecorationLine} ${style.textDecoration}`;
+    set("strike", tag === "S" || tag === "DEL" || tag === "STRIKE" || line.includes("line-through") || null);
+    set("mark", tag === "MARK" || null);
+    if (tag === "A") {
+      const href = linkTarget(el.getAttribute("href") ?? "");
+      marks.delete("under");
+      if (href && !link) marks.add(`link:${href}`);
+    } else set("under", (!link && (tag === "U" || line.includes("underline"))) || null);
+    const code = tag === "CODE" || tag === "KBD" || tag === "SAMP" || tag === "TT";
+    set("code", code || null);
+    const mono = MONOSPACE.test(style.fontFamily);
+    return {
+      marks: [...marks],
+      code: from.code || code || mono || tag === "PRE" || style.whiteSpace === "pre",
+      pre: /^(pre|pre-wrap|break-spaces)$/.test(style.whiteSpace) || tag === "PRE" || (from.pre && !style.whiteSpace),
+      heading: from.heading,
+      depth: from.depth + 1,
+    };
+  }
+
+  private list(el: HTMLElement, context: Context): List {
+    const ordered = el.tagName === "OL";
+    const start = Number.parseInt(el.getAttribute("start") ?? "1", 10);
+    const items: Item[] = [];
+    for (const child of el.childNodes) {
+      if (child instanceof HTMLLIElement) {
+        const box = child.querySelector<HTMLInputElement>("input[type=checkbox]");
+        const mine = box && box.closest("li") === child ? box.hasAttribute("checked") : null;
+        const blocks = this.blocks(child, this.within(child, context));
+        const [only] = blocks;
+        // An item that is only a deeper list is that list's items.
+        if (blocks.length === 1 && only!.kind === "list") items.push(...only!.items);
+        else if (blocks.length) items.push({ task: ordered ? null : mine, blocks });
+      } else {
+        // A list straight inside a list, as Google Docs and Notes write one, belongs to the item above.
+        const holder = document.implementation.createHTMLDocument("").createElement("div");
+        holder.append(child.cloneNode(true));
+        const blocks = this.blocks(holder, context);
+        if (blocks.length === 0) continue;
+        const last = items.at(-1);
+        if (last) last.blocks.push(...blocks);
+        else items.push(...blocks.flatMap((b) => (b.kind === "list" ? b.items : [{ task: null, blocks: [b] }])));
+      }
+    }
+    return { kind: "list", ordered, start: Number.isFinite(start) && start >= 0 ? start : 1, items };
+  }
+
+  private table(el: HTMLTableElement, context: Context): Block[] {
+    const rows = [...el.rows].map((row) => [...row.cells]);
+    const width = Math.max(0, ...rows.map((cells) => cells.length));
+    // One column, or a table in a table, is a page laid out with a table.
+    if (width < 2 || el.querySelector("table")) return rows.flat().flatMap((cell) => this.blocks(cell, this.within(cell, context)));
+    const read = rows.map((cells) =>
+      cells.flatMap((cell): Run[][] => {
+        const lines = this.blocks(cell, { ...this.within(cell, context), heading: cell.tagName === "TH" }).flatMap(textOf);
+        const runs = lines.flatMap((line, i) => (i ? [{ text: " ", marks: [] as Mark[] }, ...line] : line));
+        return [runs, ...Array.from({ length: Math.min(cell.colSpan, 50) - 1 }, () => [])];
+      })
+    ).filter((cells) => cells.some((runs) => runs.length));
+    return read.length ? [{ kind: "table", rows: read }] : [];
+  }
+}
+
+/** Every line of text in a block, for the places that can hold nothing else. */
+function textOf(block: Block): Run[][] {
+  switch (block.kind) {
+    case "text": case "heading": return [block.runs];
+    case "code": return block.text.split("\n").map((text) => [{ text, marks: [] }]);
+    case "rule": return [];
+    case "quote": return block.blocks.flatMap(textOf);
+    case "list": return block.items.flatMap((item) => item.blocks.flatMap(textOf));
+    case "table": return block.rows.map((cells) => cells.flatMap((runs, i) => (i ? [{ text: "\t", marks: [] as Mark[] }, ...runs] : runs)));
+  }
+}
+
+function preText(node: Node): string {
+  if (node.nodeType === Node.TEXT_NODE) return node.nodeValue ?? "";
+  if (node.nodeName === "BR") return "\n";
+  let out = "";
+  node.childNodes.forEach((child) => {
+    if (out && !out.endsWith("\n") && BLOCKS.has(child.nodeName)) out += "\n";
+    out += preText(child);
+  });
+  return out;
+}
+
+/** Word writes a list as paragraphs that carry their level in a style of its own. */
+function wordListItem(el: HTMLElement): { level: number; ordered: boolean } | null {
+  if (el.tagName !== "P") return null;
+  const level = /mso-list:[^;]*\blevel(\d)/.exec(el.getAttribute("style") ?? "");
+  if (!level) return null;
+  let ordered = false;
+  el.querySelectorAll<HTMLElement>("span").forEach((span) => {
+    if (!/mso-list:\s*ignore/i.test(span.getAttribute("style") ?? "")) return;
+    ordered = /^\s*[\da-z]+[.)]/i.test(span.textContent ?? "");
+    span.remove();
+  });
+  return { level: Number(level[1]), ordered };
+}
+
+function nest(list: List, levels: number, ordered: boolean, item: Item): void {
+  const last = list.items.at(-1);
+  if (!last) return void list.items.push(item);
+  let inner = last.blocks.at(-1);
+  if (inner?.kind !== "list") last.blocks.push((inner = { kind: "list", ordered, start: 1, items: [] }));
+  if (levels > 1) nest(inner, levels - 1, ordered, item);
+  else inner.items.push(item);
+}
+
+function linkTarget(raw: string): string | null {
+  let href = raw.trim().replace(/\s/g, "%20").replace(/</g, "%3C").replace(/>/g, "%3E");
+  let depth = 0;
+  let balanced = true;
+  for (const c of href) {
+    if (c === "(") depth++;
+    if (c === ")" && --depth < 0) balanced = false;
+  }
+  if (depth !== 0 || !balanced) href = href.replace(/\(/g, "%28").replace(/\)/g, "%29");
+  return isAllowedLinkTarget(href) ? href : null;
+}
+
+/** Runs cut at blank lines, neighbours with the same marks joined, spaces at line edges gone. */
+function paragraphs(runs: Run[]): Run[][] {
+  const out: Run[][] = [];
+  let current: Run[] = [];
+  let tail = "\n";
+  const end = () => {
+    while (current.length) {
+      const last = current.at(-1)!;
+      last.text = last.text.replace(/\s+$/, "");
+      if (last.text) break;
+      current.pop();
+    }
+    if (current.length) out.push(current);
+    current = [];
+    tail = "\n";
+  };
+  for (const run of runs) {
+    for (const piece of run.text.split(/(\n)/)) {
+      if (!piece) continue;
+      if (piece === "\n" && tail.endsWith("\n")) {
+        if (current.length) end();
+        continue;
+      }
+      let text = piece;
+      if (/\s$/.test(tail)) text = text.replace(/^[ \t]+/, "");
+      if (piece === "\n" && current.length) current.at(-1)!.text = current.at(-1)!.text.replace(/[ \t]+$/, "");
+      if (!text) continue;
+      const last = current.at(-1);
+      // A line break belongs to the marks around it, or bold over two lines would be two bolds.
+      const marks = piece === "\n" && last ? last.marks : run.marks;
+      if (last && same(last.marks, marks)) last.text += text;
+      else current.push({ text, marks: [...marks] });
+      tail = text;
+    }
+  }
+  end();
+  return out;
+}
+
+const same = (a: Mark[], b: Mark[]) => a.length === b.length && a.every((mark) => b.includes(mark));
+
+// ---- writing ------------------------------------------------------------------------------------
+
+const space = (c: string) => c === "" || /\s/.test(c);
+const punctuation = (c: string) => /[\p{P}\p{S}]/u.test(c);
+
+/** Whether CommonMark reads markers put here as markers. `**foo:**bar` it does not. */
+function reads(before: string, text: string, after: string): boolean {
+  const first = text[0] ?? "", last = text.at(-1) ?? "";
+  return !(punctuation(first) && !space(before) && !punctuation(before)) && !(punctuation(last) && !space(after) && !punctuation(after));
+}
+
+function inline(runs: Run[], done: Mark[] = [], before = "", after = ""): string {
+  let out = "";
+  for (let i = 0; i < runs.length; ) {
+    const open = runs[i]!.marks.filter((mark) => !done.includes(mark));
+    // The mark that reaches furthest goes outside; code is always innermost.
+    let best: Mark | null = null, reach = 0;
+    for (const mark of open) {
+      if (mark === "code" && open.length > 1) continue;
+      let to = i;
+      while (to < runs.length && runs[to]!.marks.includes(mark)) to++;
+      if (to - i > reach || (to - i === reach && mark.startsWith("link:"))) [best, reach] = [mark, to - i];
+    }
+    if (!best) {
+      out += runs[i++]!.text;
+      continue;
+    }
+    const group = runs.slice(i, i + reach);
+    i += reach;
+    out += wrap(best, group, [...done, best], out.at(-1) ?? before, runs[i]?.text[0] ?? after);
+  }
+  return out;
+}
+
+function wrap(mark: Mark, group: Run[], done: Mark[], before: string, after: string): string {
+  const plain = () => inline(group, done, before, after);
+  const raw = group.map((run) => run.text).join("");
+  const lead = /^\s*/.exec(raw)![0], tail = raw.trim() ? /\s*$/.exec(raw)![0] : "";
+  if (!raw.trim()) return raw;
+  if (mark === "code") {
+    const text = raw.trim().replace(/\s*\n\s*/g, " ");
+    const ticks = "`".repeat(longest(text) + 1);
+    const pad = text.startsWith("`") || text.endsWith("`") ? " " : "";
+    return lead + ticks + pad + text + pad + ticks + tail;
+  }
+  if (mark.startsWith("link:")) {
+    const url = mark.slice(5);
+    const label = inline(group, done, "[", "]").trim().replace(/\s*\n\s*/g, " ");
+    const bare = raw.trim();
+    if (bare === url || `mailto:${bare}` === url || `${bare}/` === url) return lead + bare + tail;
+    let depth = 0;
+    for (const c of label) if ((c === "[" && ++depth > 9) || (c === "]" && --depth < 0)) return plain();
+    return depth === 0 ? `${lead}[${label}](${url})${tail}` : plain();
+  }
+  const [open, close] = FENCES[mark]!;
+  // The same character already in the words could pair with the marker instead.
+  if (mark !== "under" && raw.includes(open[0]!)) return plain();
+  const text = inline(group, done, open.at(-1), close[0]).trim();
+  const written = mark === "under" || reads(lead ? " " : before, text, tail ? " " : after);
+  return written ? lead + open + text + close + tail : plain();
+}
+
+const longest = (text: string) => Math.max(0, ...(text.match(/`+/g) ?? []).map((ticks) => ticks.length));
+const oneLine = (runs: Run[]) => inline(runs).replace(/\s*\n\s*/g, " ").trim();
+
+function fence(text: string): string {
+  const ticks = "`".repeat(Math.max(3, longest(text) + 1));
+  return `${ticks}\n${text}${text ? "\n" : ""}${ticks}`;
+}
+
+/** What a list item or a quote can hold (158): text and lists. Code is handed back in `lifted`. */
+function held(blocks: Block[], quote: boolean, lifted: string[]): string[] {
+  const out: string[] = [];
+  for (const block of blocks) {
+    let lines: string[];
+    if (block.kind === "code") {
+      lifted.push(fence(block.text));
+      continue;
+    } else if (block.kind === "list") lines = listLines(block, block.start, lifted);
+    else if (block.kind === "quote" && quote) lines = held(block.blocks, true, lifted).map((line) => (line ? `> ${line}` : ">"));
+    else if (block.kind === "text") lines = inline(block.runs).split("\n");
+    else lines = textOf(block).map((runs) => oneLine(runs));
+    if (quote && out.length && lines.length) out.push("");
+    out.push(...lines);
+  }
+  return out;
+}
+
+function itemLines(item: Item, marker: string, lifted: string[]): string[] {
+  const box = item.task === null ? "" : item.task ? "[x] " : "[ ] ";
+  const lines = held(item.blocks, false, lifted);
+  if (item.blocks[0]?.kind === "list") lines.unshift("");
+  if (lines.length === 0) return [];
+  return lines.map((line, i) => (i ? " ".repeat(marker.length) + line : marker + box + line));
+}
+
+function listLines(list: List, start: number, lifted: string[]): string[] {
+  return list.items.flatMap((item, i) => itemLines(item, list.ordered ? `${start + i}. ` : "- ", lifted));
+}
+
+/** Blocks as they stand in a note, each to be parted from the next by a blank line. */
+function top(blocks: Block[]): string[] {
+  const out: string[] = [];
+  for (const block of blocks) {
+    switch (block.kind) {
+      case "text": out.push(inline(block.runs)); break;
+      case "heading": out.push(`${"#".repeat(block.level)} ${oneLine(block.runs)}`); break;
+      case "code": out.push(fence(block.text)); break;
+      case "rule": out.push("---"); break;
+      case "quote": {
+        const lifted: string[] = [];
+        const lines = held(block.blocks, true, lifted);
+        if (lines.length) out.push(lines.map((line) => (line ? `> ${line}` : ">")).join("\n"));
+        out.push(...lifted);
+        break;
+      }
+      case "list": {
+        // Code in an item comes out after it, and the list goes on at its next number.
+        let lines: string[] = [];
+        block.items.forEach((item, i) => {
+          const lifted: string[] = [];
+          lines.push(...itemLines(item, block.ordered ? `${block.start + i}. ` : "- ", lifted));
+          if (lifted.length === 0) return;
+          if (lines.length) out.push(lines.join("\n"));
+          out.push(...lifted);
+          lines = [];
+        });
+        if (lines.length) out.push(lines.join("\n"));
+        break;
+      }
+      case "table": out.push(table(block.rows)); break;
+    }
+  }
+  return out;
+}
+
+function table(rows: Run[][][]): string {
+  const cells = rows.map((row) => row.map(oneLine));
+  const width = Math.max(...cells.map((row) => row.length));
+  // A bar in a cell would need a backslash, so that table keeps its rows and gives up its bars.
+  if (cells.some((row) => row.some((cell) => cell.includes("|")))) return cells.map((row) => row.join("\t")).join("\n");
+  const lines = cells.map((row) => `| ${Array.from({ length: width }, (_, i) => row[i] ?? "").join(" | ")} |`);
+  lines.splice(1, 0, `|${" --- |".repeat(width)}`);
+  return lines.join("\n");
+}
+
+// ---- placing ------------------------------------------------------------------------------------
+
+export interface Insertion { from: number; to: number; insert: string; caret: number }
+
+const INSIDE = new Set([
+  "FencedCode", "CodeBlock", "InlineCode", "Link", "Autolink", "URL", "Image", "StrongEmphasis", "Emphasis", "Strikethrough",
+  "Highlight", "Underline", "HTMLBlock", "HTMLTag", "LinkReference",
+]);
+
+/** Whether `pos` is strictly inside something a paste would break: `**a|b**`, a fence, a link. */
+function insideConstruct(state: EditorState, pos: number): boolean {
+  for (const side of [-1, 1] as const) {
+    for (let node: SyntaxNode | null = syntaxTree(state).resolveInner(pos, side); node; node = node.parent) {
+      if (INSIDE.has(node.name) && node.from < pos && pos < node.to) return true;
+      if ((node.name === "FencedCode" || node.name === "CodeBlock") && node.from <= pos && pos <= node.to) return true;
+    }
+  }
+  const { doc } = state;
+  if (doc.line(1).text !== "---") return false;
+  for (let n = 2; n <= Math.min(doc.lines, 60); n++) if (doc.line(n).text === "---") return pos <= doc.line(n).to;
+  return false;
+}
+
+/** Every word of the plain text has to be in what is written, or the plain text is what is pasted. */
+function keepsEveryWord(plain: string, written: string): boolean {
+  const words = (text: string) => text.replace(/<\/?u>|[*~=`]/g, "").split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+  const have = new Set(words(written));
+  const wanted = words(plain);
+  const missing = wanted.filter((word) => !have.has(word) && !/^\d{1,3}$/.test(word)).length;
+  return missing <= Math.max(1, wanted.length * 0.02);
+}
+
+export function htmlInsertion(state: EditorState, html: string, plain: string): Insertion | null {
+  const { from, to } = state.selection.main;
+  if (!html || html.length > MAX_HTML || insideConstruct(state, from) || insideConstruct(state, to)) return null;
+  try {
+    // A document with no window: nothing in it runs or loads, and none of its nodes reach the page.
+    const reader = new Reader();
+    const blocks = reader.blocks(new DOMParser().parseFromString(html, "text/html").body, { marks: [], code: false, pre: false, heading: false, depth: 0 });
+    const formatted = blocks.some((b) => b.kind !== "text" || b.runs.some((run) => run.marks.length > 0));
+    if (!reader.prose || !formatted) return null;
+    const placed = place(state, from, to, blocks);
+    return placed && keepsEveryWord(plain, placed.insert) ? placed : null;
+  } catch {
+    return null;
+  }
+}
+
+function place(state: EditorState, from: number, to: number, blocks: Block[]): Insertion | null {
+  const { doc } = state;
+  const line = doc.lineAt(from), last = doc.lineAt(to);
+  const textStart = Math.max(line.from, Math.min(from, markerSpanEnd(state, line.number)));
+  const marker = doc.sliceString(line.from, textStart);
+  const before = doc.sliceString(textStart, from).trim(), after = doc.sliceString(to, last.to).trim();
+  const [first] = blocks;
+  const at = (start: number, body: string, suffix = "", extra = 0): Insertion =>
+    ({ from: start, to, insert: body + suffix, caret: start + body.length + extra });
+
+  if (blocks.length === 1 && first!.kind === "text" && !marker.trim()) return at(from, inline(first!.runs));
+
+  let list = false, quote = false;
+  for (let node: SyntaxNode | null = syntaxTree(state).resolveInner(line.to, -1); node; node = node.parent) {
+    if (node.name === "ListItem") list = true;
+    if (node.name === "Blockquote") quote = true;
+  }
+
+  if (list || quote) {
+    // Continuation lines stand under the item's text and keep the quote's own marks.
+    const continued = marker.replace(/\[[ xX]\] $/, "").replace(/[^>\s]/g, " ");
+    const lifted: string[] = [];
+    const flat = !list && quote ? blocks.flatMap((b) => (b.kind === "quote" ? b.blocks : [b])) : blocks;
+    const asSiblings = list && flat.every((b) => b.kind === "list");
+    const lines = held(flat, quote && !list, lifted);
+    if (lines.length === 0 || (after && (lifted.length > 0 || flat.at(-1)!.kind !== "text"))) return null;
+    const tail = lifted.length ? `\n\n${lifted.join("\n\n")}\n` : "";
+    if (asSiblings) {
+      // Items beside this one; an empty item gives its place to the first of them.
+      const outer = marker.replace(/(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?$/, "").replace(/[^>\s]/g, " ");
+      const body = lines.map((text, i) => (i || before ? outer : marker.slice(0, outer.length)) + text).join("\n");
+      return before ? at(from, `\n${body}${tail}`) : at(line.from, body + tail);
+    }
+    if (flat[0]!.kind === "list" && before) lines.unshift("");
+    return at(from, lines.map((text, i) => (i ? (text || !quote ? continued + text : continued.trimEnd()) : text)).join("\n") + tail);
+  }
+
+  const written = top(from === 0 && first!.kind === "rule" ? blocks.slice(1) : blocks);
+  if (written.length === 0) return null;
+  const body = written.join("\n\n");
+  let start = from, prefix = "";
+  if (first!.kind !== "text") {
+    if (before) prefix = "\n\n";
+    else {
+      start = line.from; // over an empty heading's hashes, or an indent
+      if (line.number > 1 && doc.line(line.number - 1).text.trim()) prefix = "\n";
+    }
+  }
+  const ending = blocks.at(-1)!.kind;
+  const next = last.number < doc.lines ? doc.line(last.number + 1).text.trim() : "";
+  // A caret cannot rest on a fence or a rule (151), so those leave a line under them.
+  const needsLine = ending === "code" || ending === "rule";
+  if (after) return ending === "text" ? at(start, prefix + body) : at(start, prefix + body, "\n\n", 2);
+  if (next) return at(start, prefix + body, "\n", needsLine ? 1 : 0);
+  return at(start, prefix + body, needsLine ? "\n" : "", needsLine ? 1 : 0);
+}
