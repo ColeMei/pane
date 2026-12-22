@@ -49,6 +49,7 @@ enum PaneMessage {
     /// contains the sentence.
     case duplicateNote(text: String)
     case requestDeleted
+    case undoDelete
     case restoreDeleted(storedName: String)
     /// Permanent removal from the holding folder, chosen per row. The one destructive action
     /// in Pane with no undo behind it, which is why it is asked for explicitly.
@@ -145,6 +146,8 @@ enum PaneMessage {
             self = .toggleFooterCount
         case "duplicateNote":
             self = .duplicateNote(text: string("text"))
+        case "undoDelete":
+            self = .undoDelete
         case "requestDeleted":
             self = .requestDeleted
         case "restoreDeleted":

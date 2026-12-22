@@ -1344,18 +1344,19 @@ public final class VaultService: @unchecked Sendable {
         }
     }
 
-    /// Moves a note into Recently Deleted rather than unlinking it (20, 35, 56).
-    public func delete(_ filename: String, completion: @escaping @MainActor (Bool) -> Void) {
+    /// Moves a note into Recently Deleted rather than unlinking it (20, 35, 56). Answers with the
+    /// name it is stored under there, which is what Undo restores (244), or nil if it did not move.
+    public func delete(_ filename: String, completion: @escaping @MainActor (String?) -> Void) {
         let session = currentSession
         writeQueue.async {
-            var ok = false
+            var stored: String?
             if let store = self.deletedStore {
                 self.deletedStoreLock.lock()
-                ok = (try? RecentlyDeleted.accept(filename, from: session.url, into: store)) != nil
+                stored = (try? RecentlyDeleted.accept(filename, from: session.url, into: store))?.storedName
                 self.deletedStoreLock.unlock()
             }
-            if ok { self.enqueueIndexForget(session: session, filename: filename) }
-            self.deliverWriteGateReply(session: session) { completion(ok) }
+            if stored != nil { self.enqueueIndexForget(session: session, filename: filename) }
+            self.deliverWriteGateReply(session: session) { [stored] in completion(stored) }
         }
     }
 

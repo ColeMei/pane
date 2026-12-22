@@ -55,7 +55,7 @@ struct EditorRecovery {
         for index in 1..<initialCount {
             try Data("fixture \(index)\n".utf8).write(to: folder.appendingPathComponent("fixture-\(index).md"))
         }
-        let vault = VaultService(vault: folder, deletedStore: nil, useDiskIndex: false)
+        let vault = VaultService(vault: folder, deletedStore: root.appendingPathComponent("deleted"), useDiskIndex: false)
         defer { vault.shutdown() }
         let state = StateStore()
         state.update {
@@ -185,6 +185,29 @@ struct EditorRecovery {
         pane.dismiss()
         pane.toggleAutoSizing()
         print("✓ (242) hiding closes ⌘P, ⌘K and Find")
+
+        // (244) Undo on the delete message puts the note back as it was, pin and last letters included.
+        pane.open(name)
+        try await waitFor("(244) the pinned note is open") {
+            try await shown.evaluateJavaScript("\(view).state.doc.toString() === 'one 中文📝two\\n'") as? Bool == true
+        }
+        _ = try await shown.evaluateJavaScript("""
+            \(view).dispatch({changes:{from:0,insert:"last "}}); true
+            """)
+        _ = await withCheckedContinuation { done in pane.editor.flushPendingMessages { done.resume(returning: $0) } }
+        pane.editor(pane.editor, didReceive: .deleteNote(filename: name, generation: nil))
+        try await waitFor("(244) deleted") { !FileManager.default.fileExists(atPath: file.path) && pane.currentFilename != name }
+        try await waitFor("(244) the message offers Undo") {
+            try await shown.evaluateJavaScript("document.querySelector('#toast button')?.textContent === 'Undo'") as? Bool == true
+        }
+        _ = try await shown.evaluateJavaScript("""
+            document.querySelector('#toast button').dispatchEvent(new MouseEvent('mousedown', {bubbles:true, cancelable:true})); true
+            """)
+        try await waitFor("(244) the note is back and open") {
+            pane.currentFilename == name && (try? Data(contentsOf: file)) == Data("last \(changed)".utf8)
+        }
+        require(state.value.note(name).isPinned, "(244) still pinned")
+        print("✓ (244) Undo on the delete message")
 
         // (234) A parked pane must never change delivery for other windows.
         let originalCoalescing = NSEvent.isMouseCoalescingEnabled

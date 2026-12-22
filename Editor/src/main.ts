@@ -108,6 +108,7 @@ type OutboundMessage =
   | { type: "toggleFooterCount" }
   | { type: "duplicateNote"; text: string }
   | { type: "requestDeleted" }
+  | { type: "undoDelete" }
   | { type: "restoreDeleted"; storedName: string }
   | { type: "forgetDeleted"; storedName: string }
   | { type: "textSize"; action: "in" | "out" | "reset" }
@@ -1412,8 +1413,21 @@ const host = {
    * failed. Never steals the caret and never blocks typing (decision 8).
    */
   /** A transient confirmation. Out of layout, so it never disturbs the reported height. */
-  showToast(text: string, dwell?: number): void {
+  showToast(text: string, dwell?: number, undo = false): void {
     toastEl.textContent = text;
+    // The delete message carries the one action a toast has (244).
+    if (undo) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = "Undo";
+      // `mousedown`, prevented: the caret, or the ⌘P field, keeps its place.
+      button.addEventListener("mousedown", (event) => {
+        event.preventDefault();
+        toastEl.hidden = true;
+        send({ type: "undoDelete" });
+      });
+      toastEl.append(button);
+    }
     toastEl.hidden = false;
     toastEl.removeAttribute("data-fading");
     if (toastTimer) clearTimeout(toastTimer);

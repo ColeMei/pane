@@ -851,6 +851,16 @@ body {
   transition: opacity 160ms ease-out;
 }
 
+.pane__toast button {
+  margin: 0 0 0 10px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  font-weight: 600;
+}
+
 .pane__toast[hidden] {
   display: none;
 }

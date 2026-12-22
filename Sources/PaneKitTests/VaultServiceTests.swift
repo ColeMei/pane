@@ -353,7 +353,7 @@ func runVaultServiceTests() {
             var renameResult: VaultService.RenameResult?
 
             service.write(text: "# Latest Before Delete\n", to: "del.md", expectedHash: nil) { _ in }
-            service.delete("del.md") { deleteOK = $0 }
+            service.delete("del.md") { deleteOK = $0 != nil }
 
             service.write(text: "# Latest Before Rename\n", to: "old.md", expectedHash: nil) { _ in }
             service.rename("old.md", to: "new.md", text: "# Latest Before Rename\n") { renameResult = $0 }
@@ -661,7 +661,7 @@ func runVaultServiceTests() {
                         guard case .written(let h2) = r2 else { return }
                         let s2 = gate.finishWrite(filename: target, currentFilename: target, outcome: .written(hash: h2))
                         if case .delete(let delTarget)? = s2.actions.first {
-                            service.delete(delTarget) { deleteOK = $0 }
+                            service.delete(delTarget) { deleteOK = $0 != nil }
                         }
                     }
                 }

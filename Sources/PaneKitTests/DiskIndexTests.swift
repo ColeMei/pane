@@ -261,8 +261,8 @@ func runDiskIndexTests() {
                 // Delete through VaultService.delete (moves to Recently Deleted + forgets from index).
                 var deleteOK = false
                 var deleteDone = false
-                s1.delete(victimName) { ok in
-                    deleteOK = ok
+                s1.delete(victimName) { stored in
+                    deleteOK = stored != nil
                     deleteDone = true
                 }
                 Check.expect(waitDiskMain(until: { deleteDone }), "delete completed")

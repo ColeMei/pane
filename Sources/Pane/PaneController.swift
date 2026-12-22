@@ -865,15 +865,42 @@ final class PaneController: NSObject {
         executeWriteGateActions([action], trigger: .noteSwitched)
     }
 
+    /// What the delete message's Undo needs to put a note back as it was (244).
+    private struct UndoableDelete {
+        let storedName: String
+        let entry: NoteState?
+        let wasOpen: Bool
+        let session: UUID
+    }
+
+    private var undoableDelete: UndoableDelete?
+
+    private func undoDelete() {
+        guard let last = undoableDelete, last.session == vault.currentSession.id else { return }
+        undoableDelete = nil
+        vault.restoreDeleted(last.storedName) { [weak self] restored in
+            guard let self, let restored else { return }
+            if let entry = last.entry { self.state.update { $0.notes[restored] = entry } }
+            self.onPinsChanged?()
+            // A note deleted from its row in ⌘P goes back to its row.
+            if last.wasOpen { self.open(restored) }
+            self.refreshSwitcherIfOpen()
+        }
+    }
+
     private func enqueueDelete(_ filename: String) {
-        vault.delete(filename) { [weak self] ok in
+        vault.delete(filename) { [weak self] stored in
             guard let self else { return }
             self.writes.finishDelete(filename: filename)
-            guard ok else { return }
+            guard let stored else { return }
+            self.undoableDelete = UndoableDelete(
+                storedName: stored, entry: self.state.value.notes[filename],
+                wasOpen: filename == self.currentFilename, session: self.vault.currentSession.id
+            )
             self.state.update { $0.notes.removeValue(forKey: filename) }
             self.onPinsChanged?()
 
-            self.editor.call("showToast", ["Moved to Recently Deleted"])
+            self.editor.call("showToast", ["Moved to Recently Deleted", Self.newsDwell, true])
 
             if filename == self.currentFilename {
                 self.currentFilename = nil
@@ -2197,6 +2224,9 @@ extension PaneController: EditorWebViewDelegate {
         case .duplicateNote(let text):
             guard editorSessionID == vault.currentSession.id else { return }
             duplicate(text: text)
+
+        case .undoDelete:
+            undoDelete()
 
         case .requestDeleted:
             switcherShowsDeleted = true
