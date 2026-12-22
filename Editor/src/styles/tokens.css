@@ -23,6 +23,7 @@
   --accent-text-light: var(--accent);
   --accent-text-dark: var(--accent);
   --accent-text: var(--accent-text-light);
+  --spelling: var(--accent);
 
   /* ---- Material -----------------------------------------------------------------------------
    * Vibrancy on by default. Turning it off swaps blur for a flat opaque background, exactly as the

@@ -98,6 +98,13 @@ func runStateTests() {
             Check.equal(s.accent, "#c98a1f")
             Check.equal(s.markdownTheme, "")
             Check.expect(s.translucentPanes)
+            Check.expect(s.checkSpelling, "on for everyone who upgrades (255)")
+        }
+
+        Check.test("turning spelling off is kept (255)") {
+            let off = try? JSONDecoder().decode(Settings.self, from: Data(#"{"checkSpelling": false}"#.utf8))
+            Check.equal(off?.checkSpelling, false)
+            Check.equal(off.flatMap { try? JSONEncoder().encode($0) }.flatMap { try? JSONDecoder().decode(Settings.self, from: $0) }?.checkSpelling, false)
         }
 
         Check.test("expands the tilde when resolving the vault") {

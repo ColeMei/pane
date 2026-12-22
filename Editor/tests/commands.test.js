@@ -1310,7 +1310,7 @@ export async function run(view, bar, doc) {
 
   for (const suite of [runUndo, runRenumber, runLayout, runBackspace, runTooltips, runListKinds,
                        runFooterCount, runLinkOpening, runPasteLink, runContextMenu, runMarkerSelection, runFindSurvives,
-                       runCaretToggles]) {
+                       runCaretToggles, runSpelling]) {
     const result = await suite(view, doc, bar);
     checked += result.checked;
     failures.push(...result.failures);
@@ -1545,6 +1545,119 @@ export function runFindSurvives(view, doc) {
   replaceWith("X", true);
   check("(239) nor Replace all", "\u0130\u0130 X bar\n", text());
   closeFind();
+
+  handlers.pane = real;
+  return { checked, failures };
+}
+
+/** Decisions 255 and 256: which text is sent to be checked, and what is drawn of the answer. */
+export async function runSpelling(view, doc) {
+  const failures = [];
+  let checked = 0;
+  const check = (name, want, got) => {
+    checked += 1;
+    if (JSON.stringify(got) !== JSON.stringify(want)) failures.push({ case: `spelling · ${name}`, want: JSON.stringify(want), got: JSON.stringify(got) });
+  };
+  const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+  const sent = [];
+  const handlers = ((window.webkit ?? (window.webkit = {})).messageHandlers ??= {});
+  const real = handlers.pane;
+  handlers.pane = { postMessage: (m) => { sent.push(m); real?.postMessage?.(m); } };
+  const asks = () => sent.filter((m) => m.type === "spellCheck");
+  const load = (text, name = "spell.md") => { window.paneHost.loadNote(name, text, text.length, false); sent.length = 0; };
+  const drawn = () => [...doc.querySelectorAll(".pane-misspelled")].map((el) => el.textContent);
+  const at = (word) => view.state.doc.toString().indexOf(word);
+  const range = (word) => [at(word), at(word) + word.length];
+  /** Answers the last question as Swift would. */
+  const answer = (...words) => window.paneHost.showSpelling(asks().at(-1).generation, words.map(range));
+
+  window.paneHost.applySettings({ checkSpelling: false });
+  window.paneHost.setFocused(true);
+  load("I recieve teh parcel\n");
+  await wait(650);
+  check("switched off, nothing is ever asked", 0, asks().length);
+
+  window.paneHost.applySettings({ checkSpelling: true });
+  await wait(650);
+  check("switched on, the text on screen is asked about once", 1, asks().length);
+
+  const text = "I recieve `teh code` and [teh link](https://exmaple.com) https://exmaple.org teh end\n\n```\nteh fence\n```\n\nwrold\n";
+  load(text);
+  await wait(650);
+  const asked = asks().at(-1).chunks;
+  check("code, links and addresses are blanked, and offsets hold",
+    text.replace("`teh code`", (m) => " ".repeat(m.length)).replace("[teh link](https://exmaple.com) https://exmaple.org", (m) => " ".repeat(m.length)).replace("```\nteh fence\n```", "   \n         \n   "),
+    " ".repeat(0) + asked.map((c) => c.text).join(""));
+
+  const before = view.state.doc.toString();
+  const height = doc.querySelector(".cm-line").getBoundingClientRect().height;
+  sent.length = 0;
+  window.paneHost.showSpelling(0, [range("recieve")]);
+  check("an answer about older text draws nothing", [], drawn());
+  load(text); await wait(650);
+  const generation = asks().at(-1).generation;
+  sent.length = 0;
+  window.paneHost.showSpelling(generation, [range("recieve"), range("wrold")]);
+  check("the misspelled words are marked", ["recieve", "wrold"], drawn());
+  check("with dots in the accent", ["underline", "dotted", "rgb(201, 138, 31)"],
+    ((s) => [s.textDecorationLine, s.textDecorationStyle, s.textDecorationColor])(getComputedStyle(doc.querySelector(".pane-misspelled"))));
+  check("and the line is no taller", height, doc.querySelector(".cm-line").getBoundingClientRect().height);
+  check("nothing is written and the note is the same", [0, before], [sent.filter((m) => m.type === "edited").length, view.state.doc.toString()]);
+  window.paneHost.undo?.();
+
+  // Offered from the menu, one step, written.
+  const word = doc.querySelector(".pane-misspelled").getBoundingClientRect();
+  const rclick = (x, y) => doc.elementFromPoint(x, y).dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: x, clientY: y }));
+  rclick(word.left + word.width / 2, word.top + word.height / 2);
+  check("(256) a right-click on a marked word names it", "recieve", sent.filter((m) => m.type === "contextWord").at(-1)?.word);
+  window.paneHost.replaceMisspelling("something else", "no");
+  check("(256) a pick for another word changes nothing", before, view.state.doc.toString());
+  sent.length = 0;
+  window.paneHost.replaceMisspelling("recieve", "receive");
+  check("(256) a pick replaces the word", before.replace("recieve", "receive"), view.state.doc.toString());
+  check("(256) …and is sent to be written", true, sent.some((m) => m.type === "edited"));
+  check("(256) …the caret after it", at("receive") + 7, view.state.selection.main.head);
+  view.contentDOM.dispatchEvent(new KeyboardEvent("keydown", { key: "z", code: "KeyZ", keyCode: 90, metaKey: true, bubbles: true, cancelable: true }));
+  check("(256) …and one ⌘Z puts the old word back", before, view.state.doc.toString());
+  const plain = doc.querySelectorAll(".cm-line")[0].getBoundingClientRect();
+  rclick(plain.left + 8, plain.top + plain.height / 2);
+  check("(256) a right-click elsewhere names nothing", "", sent.filter((m) => m.type === "contextWord").at(-1)?.word);
+
+  // The word being typed is not judged; leaving it is what finishes it.
+  load("start ");
+  const type = (t) => view.dispatch({ changes: { from: view.state.selection.main.head, insert: t }, selection: { anchor: view.state.selection.main.head + t.length }, userEvent: "input.type" });
+  type("teh");
+  await wait(650);
+  answer("teh");
+  check("a word the caret is still at the end of is not marked", [], drawn());
+  view.dispatch({ selection: { anchor: 0 } });
+  check("…and is once the caret leaves it", ["teh"], drawn());
+  view.dispatch({ changes: { from: 0, insert: "re" }, selection: { anchor: 2 } });
+  check("typing before a mark carries it along", ["teh"], drawn());
+  view.dispatch({ changes: { from: at("teh") + 1, insert: "x" }, selection: { anchor: 0 } });
+  view.dispatch({ selection: { anchor: 1 } });
+  check("changing the word takes its mark away", [], drawn());
+
+  // Flagged, but not a word anybody spelled.
+  const odd = "un**bold**ed livePreview foo_bar ~/dotfils/x notes.mdd realy\n";
+  load(odd); await wait(650);
+  answer("ed livePreview".slice(0, 2), "livePreview", "foo", "dotfils", "mdd", "realy");
+  check("half a word, camelCase, identifiers and paths are left alone", ["realy"], drawn());
+  load("another\n", "other.md");
+  check("another note starts with none", [], drawn());
+
+  await wait(650);
+  sent.length = 0;
+  window.paneHost.paneHidden();
+  view.dispatch({ changes: { from: 0, insert: "teh " } });
+  await wait(650);
+  check("a hidden pane asks nothing", 0, asks().length);
+  window.paneHost.setFocused(true);
+  await wait(650);
+  check("…and asks when it is back", 1, asks().length);
+  answer("teh");
+  window.paneHost.applySettings({ checkSpelling: false });
+  check("switching it off clears the marks", [], drawn());
 
   handlers.pane = real;
   return { checked, failures };

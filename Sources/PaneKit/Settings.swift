@@ -274,6 +274,8 @@ public struct Settings: Codable, Equatable, Sendable {
     /// Translucent panes. Turning this off swaps the vibrancy material for a flat background —
     /// the design's own props block does exactly this.
     public var translucentPanes: Bool
+    /// Misspelled words are underlined in the note (255). On for everyone, upgrades included.
+    public var checkSpelling: Bool
 
     /// Frame 2a's "Hide While Screen Sharing", as `NSWindow.sharingType` (decision 36).
     ///
@@ -331,6 +333,7 @@ public struct Settings: Codable, Equatable, Sendable {
         footerCount: FooterCount = .words,
         textSize: Double = 15,
         translucentPanes: Bool = true,
+        checkSpelling: Bool = true,
         hideFromScreenCapture: Bool = false,
         showOnEverySpace: Bool = true,
         checkForUpdates: Bool = true,
@@ -352,6 +355,7 @@ public struct Settings: Codable, Equatable, Sendable {
         self.footerCount = footerCount
         self.textSize = textSize
         self.translucentPanes = translucentPanes
+        self.checkSpelling = checkSpelling
         self.hideFromScreenCapture = hideFromScreenCapture
         self.showOnEverySpace = showOnEverySpace
         self.checkForUpdates = checkForUpdates
@@ -393,6 +397,7 @@ public struct Settings: Codable, Equatable, Sendable {
             ?? d.footerCount
         textSize = try c.decodeIfPresent(Double.self, forKey: .textSize) ?? d.textSize
         translucentPanes = try c.decodeIfPresent(Bool.self, forKey: .translucentPanes) ?? d.translucentPanes
+        checkSpelling = try c.decodeIfPresent(Bool.self, forKey: .checkSpelling) ?? d.checkSpelling
         hideFromScreenCapture =
             try c.decodeIfPresent(Bool.self, forKey: .hideFromScreenCapture) ?? d.hideFromScreenCapture
         showOnEverySpace =

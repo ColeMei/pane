@@ -25,5 +25,6 @@ runBuildProfileTests()
 runWelcomeNoteTests()
 runHotkeyPressTests()
 runPresetThemesTests()
+runSpellingTests()
 
 exit(Check.finish())

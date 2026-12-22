@@ -605,6 +605,14 @@
 .pane-strong { font-weight: 700; color: var(--text-strong); }
 .pane-em { font-style: italic; }
 
+/* A misspelled word (255). A token, so a theme can choose its own. An underline takes no room, so a
+ * line is as tall with one as without. */
+.pane-misspelled {
+  text-decoration: underline dotted var(--spelling);
+  text-decoration-thickness: 1.5px;
+  text-underline-offset: 2px;
+}
+
 /* `==highlight==` and `<u>underline</u>` — decision 61. The highlight is the accent at a wash
  * rather than a yellow: this is the one colour the pane already owns, and a felt-tip yellow over a
  * neutral note is somebody else's design. */

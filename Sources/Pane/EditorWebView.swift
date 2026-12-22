@@ -32,6 +32,10 @@ enum PaneMessage {
     /// URL: the page decides what is a link, `LinkTarget` decides what may be opened, and keeping
     /// those apart is what puts the half that can be wrong quietly somewhere it can be tested.
     case openLink(target: String)
+    /// The text on screen after a pause, with code and links blanked. Offsets are UTF-16 (255).
+    case spellCheck(generation: Int, chunks: [(from: Int, text: String)])
+    /// The misspelled word under a right-click, or empty (256).
+    case contextWord(String)
     /// ⌘K row fifteen (decision 103): rename the file behind this note by hand.
     case renameFile
     case openSettings
@@ -130,6 +134,14 @@ enum PaneMessage {
             self = .revealInFinder
         case "openLink":
             self = .openLink(target: string("target"))
+        case "spellCheck":
+            let chunks = (dict["chunks"] as? [[String: Any]] ?? []).compactMap { chunk -> (from: Int, text: String)? in
+                guard let from = chunk["from"] as? Int, let text = chunk["text"] as? String else { return nil }
+                return (from, text)
+            }
+            self = .spellCheck(generation: dict["generation"] as? Int ?? 0, chunks: chunks)
+        case "contextWord":
+            self = .contextWord(string("word"))
         case "renameFile":
             self = .renameFile
         case "copyAsMarkdown":
@@ -514,6 +526,17 @@ final class EditorWebView: NSView, WKNavigationDelegate {
         return String(text.dropFirst().dropLast())
     }
 
+    /// What the next right-click menu starts with: guesses for this word, if it is one (256).
+    func offerSpelling(
+        for word: String, suggestions: @escaping (String) -> [String], learn: @escaping (String) -> Void
+    ) {
+        guard let web = webView as? ClickThroughWebView else { return }
+        web.misspelledWord = word
+        web.suggestionsFor = suggestions
+        web.onLearnSpelling = learn
+        web.onReplaceMisspelling = { [weak self] in self?.call("replaceMisspelling", [$0, $1]) }
+    }
+
     func focusEditor() {
         call("focusEditor")
         // The web view has to be first responder before anything inside it can be, and summoning
@@ -624,7 +647,22 @@ private final class ClickThroughWebView: WKWebView {
         }
         // Cut is ours because WebKit's has no documented identifier to find it by.
         let copy = item("Copy"), paste = item("Paste")
-        let groups = [
+        let word = misspelledWord
+        let guesses: [NSMenuItem?] = (word.isEmpty ? [] : suggestionsFor?(word) ?? []).map { guess in
+            let made = NSMenuItem(title: guess, action: #selector(replaceFromMenu(_:)), keyEquivalent: "")
+            made.target = self
+            made.representedObject = [word, guess]
+            let bold = NSFont.boldSystemFont(ofSize: NSFont.systemFontSize)
+            made.attributedTitle = NSAttributedString(string: guess, attributes: [.font: bold])
+            return made
+        }
+        let learn: NSMenuItem? = word.isEmpty
+            ? nil
+            : NSMenuItem(title: "Learn Spelling", action: #selector(learnFromMenu(_:)), keyEquivalent: "")
+        learn?.target = self
+        learn?.representedObject = word
+        let groups: [[NSMenuItem?]] = [
+            guesses + [learn],
             [own("Cut", #selector(NSText.cut(_:)), like: copy), copy, paste,
              own("Paste as Plain Text", #selector(pastePlainFromMenu), like: paste)],
             [item("LookUp"), item("Translate")],
@@ -634,6 +672,22 @@ private final class ClickThroughWebView: WKWebView {
             if !menu.items.isEmpty { menu.addItem(.separator()) }
             group.forEach(menu.addItem)
         }
+    }
+
+    /// The misspelled word the page found under this click, for the top of the menu (256).
+    var misspelledWord = ""
+    var suggestionsFor: ((String) -> [String])?
+    var onReplaceMisspelling: ((_ word: String, _ replacement: String) -> Void)?
+    var onLearnSpelling: ((String) -> Void)?
+
+    @objc private func replaceFromMenu(_ sender: NSMenuItem) {
+        guard let pair = sender.representedObject as? [String], pair.count == 2 else { return }
+        onReplaceMisspelling?(pair[0], pair[1])
+    }
+
+    @objc private func learnFromMenu(_ sender: NSMenuItem) {
+        guard let word = sender.representedObject as? String else { return }
+        onLearnSpelling?(word)
     }
 
     /// The page is told first, because a menu has no ⇧⌥⌘V keydown for it to see (218).

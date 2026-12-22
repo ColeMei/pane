@@ -58,6 +58,8 @@ final class PaneController: NSObject {
     let editor = EditorWebView(frame: .zero)
 
     private let vault: VaultService
+    /// Lazy so that nothing touches the checker before the first word is checked (255).
+    private lazy var spelling = SpellingService()
     private let state: StateStore
     private let settings: SettingsStore
     /// Scratch-only bench output path for in-page ⌘P paint timing (`PANE_BENCH_PAINT_LOG`).
@@ -1916,6 +1918,7 @@ final class PaneController: NSObject {
                 "textSize": settings.value.textSize,
                 "footerCount": settings.value.footerCount.rawValue,
                 "translucent": settings.value.translucentPanes,
+                "checkSpelling": settings.value.checkSpelling,
                 "shortcuts": settings.value.shortcuts,
                 // Decision 19: a theme is a CSS file, so what crosses the bridge is the file's
                 // contents. Read here rather than fetched by the web layer — the page is loaded from
@@ -2175,6 +2178,24 @@ extension PaneController: EditorWebViewDelegate {
             guard editorSessionID == vault.currentSession.id, let filename = currentFilename else { return }
             NSWorkspace.shared.activateFileViewerSelecting(
                 [vault.currentSession.url.appendingPathComponent(filename)]
+            )
+
+        case .spellCheck(let generation, let chunks):
+            // The page only asks while the switch is on; checked again because off means never (255).
+            guard settings.value.checkSpelling else { return }
+            spelling.check(chunks) { [weak self, weak source = editor.webView] ranges in
+                guard let self, self.editor.webView === source else { return }
+                self.editor.call("showSpelling", [generation, ranges])
+            }
+
+        case .contextWord(let word):
+            editor.offerSpelling(
+                for: settings.value.checkSpelling ? word : "",
+                suggestions: { [weak self] in self?.spelling.suggestions(for: $0) ?? [] },
+                learn: { [weak self] in
+                    self?.spelling.learn($0)
+                    self?.editor.call("recheckSpelling")
+                }
             )
 
         case .openLink(let target):

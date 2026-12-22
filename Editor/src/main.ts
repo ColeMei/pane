@@ -64,6 +64,7 @@ import { openAbove, openAboveLeft, openBelow, openBelowRight } from "./keyboard/
 import { moveBlockDown, moveBlockUp, nothing, selectBlockEnd, selectBlockStart } from "./keyboard/move-block";
 import { shiftTab, tab } from "./keyboard/tab";
 import { accentText } from "./accent";
+import { spelling } from "./spelling";
 import { caretBlankLineSlack, livePreview } from "./live-preview";
 import { forgetHistories, historyFor, keepHistory } from "./note-history";
 import { nextPasteIsPlain, pasteLinkExtension } from "./paste-link";
@@ -98,6 +99,8 @@ type OutboundMessage =
    * be opened at all is `LinkTarget.resolve`'s question, in PaneKit where it is tested.
    */
   | { type: "openLink"; target: string }
+  | { type: "spellCheck"; generation: number; chunks: { from: number; text: string }[] }
+  | { type: "contextWord"; word: string }
   /** ⌘K row fifteen (decision 103). Swift owns the vault, so the page can only ask. */
   | { type: "renameFile" }
   | { type: "openSettings" }
@@ -755,6 +758,11 @@ function paneShortcuts(bindings: Record<string, string>): Extension {
   );
 }
 
+const spell = spelling({
+  check: (generation, chunks) => send({ type: "spellCheck", generation, chunks }),
+  contextWord: (word) => send({ type: "contextWord", word }),
+});
+
 function baseExtensions(): Extension[] {
   return [
     historyCompartment.of(history()),
@@ -784,6 +792,8 @@ function baseExtensions(): Extension[] {
     closeBrackets(),
 
     EditorView.scrollMargins.of(() => ({ top: SCROLL_FADE })),
+    // Its own marks, not part of live preview's: those are ranges the caret cannot enter (255).
+    spell.extension,
     livePreview((target) => send({ type: "openLink", target })),
     // Where the caret may rest: past every block marker, never on a break, a fence line or a
     // rule — one filter for every way a caret arrives (146, 151).
@@ -973,6 +983,7 @@ function toggleFormatBar(): void {
 document.addEventListener("contextmenu", (event) => {
   const target = event.target as Element | null;
   if (!target?.closest?.(".cm-content, input, textarea")) event.preventDefault();
+  spell.contextMenu(event, !!target?.closest?.(".cm-content"));
 }, true);
 
 /* `mousedown`, and prevented: a click would blur the editor and decision 53 would redraw the note
@@ -1246,6 +1257,7 @@ const host = {
       applyingRemoteEdit = false;
     }
     find?.noteLoaded(sameNote);
+    spell.recheck();
 
     paneEl.toggleAttribute("data-pinned", pinned);
     document.getElementById("pin")!.setAttribute("aria-pressed", String(pinned));
@@ -1253,6 +1265,21 @@ const host = {
     showTitle(text.split("\n"));
     renderCount(text);
     scheduleContentHeight();
+  },
+
+  /** Which of the words last sent are misspelled (255). */
+  showSpelling(generation: number, ranges: [number, number][]): void {
+    spell.show(generation, ranges);
+  },
+
+  /** A suggestion picked from the right-click menu (256). */
+  replaceMisspelling(word: string, replacement: string): void {
+    spell.replace(word, replacement);
+  },
+
+  /** A word was learned, so it is no longer a mistake anywhere (256). */
+  recheckSpelling(): void {
+    spell.recheck();
   },
 
   /** Sent by the menu's Paste as Plain Text just before its paste (241). */
@@ -1272,6 +1299,7 @@ const host = {
     switcher.close();
     find?.close();
     sealHistory();
+    spell.setOnScreen(false);
   },
 
   /** Again on the way back, because an input method's text joins the step before it (243). */
@@ -1304,6 +1332,7 @@ const host = {
     // decision 41 moved that to the cursor — and so it no longer changes the title bar's layout,
     // which is why the drag regions do not need re-reporting here any more.
     paneEl.toggleAttribute("data-focused", focused);
+    if (focused) spell.setOnScreen(true);
   },
 
   /** Appearance, accent, theme and key bindings. The CSS keys off these attributes and variables. */
@@ -1313,6 +1342,7 @@ const host = {
     textSize?: number;
     translucent?: boolean;
     themeCSS?: string;
+    checkSpelling?: boolean;
     shortcuts?: Record<string, string>;
     footerCount?: string;
   }): void {
@@ -1323,6 +1353,7 @@ const host = {
       root.removeAttribute("data-appearance");
     }
     root.setAttribute("data-vibrancy", settings.translucent === false ? "off" : "on");
+    if (settings.checkSpelling !== undefined) spell.setEnabled(settings.checkSpelling);
     if (settings.textSize) root.style.setProperty("--text-size", `${settings.textSize}px`);
     if (settings.accent) root.style.setProperty("--accent", settings.accent);
 

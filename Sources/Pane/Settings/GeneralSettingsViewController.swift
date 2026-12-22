@@ -81,6 +81,12 @@ final class GeneralSettingsViewController: NSViewController {
         noteOrder.selectItem(at: Settings.NoteOrder.allCases.firstIndex(of: current.noteOrder) ?? 0)
         form.row("Sort notes", noteOrder)
 
+        let spelling = SettingsForm.checkbox(
+            "Check spelling", target: self, action: #selector(checkSpellingChanged)
+        )
+        spelling.state = current.checkSpelling ? .on : .off
+        form.row("Writing", spelling)
+
         // ---- dock --------------------------------------------------------------------------
         let dock = SettingsForm.checkbox(
             "Show Dock icon", target: self, action: #selector(showDockIconChanged)
@@ -101,6 +107,10 @@ final class GeneralSettingsViewController: NSViewController {
         form.row("Updates", updates)
 
         view = form.makeContentView()
+    }
+
+    @objc private func checkSpellingChanged(_ sender: NSButton) {
+        settings.update { $0.checkSpelling = sender.state == .on }
     }
 
     @objc private func noteOrderChanged(_ sender: NSPopUpButton) {
