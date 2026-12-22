@@ -30,6 +30,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         onWillMoveNotes: @escaping () -> VaultLifecycle.DrainOutcome,
         onUpdateStatus: @escaping (ReleaseCheck.Status) -> Void,
         onInstallUpdate: @escaping (String) -> Void,
+        onShowWelcome: @escaping () -> Void,
         onPreview: @escaping (CGFloat, @escaping (NotePreviewStyle?) -> Void) -> Void,
         onVaultChanged: @escaping (URL) -> Bool
     ) {
@@ -94,6 +95,11 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         super.init(window: window)
         nameWindow()
         window.delegate = self
+        // Settings first: the pane steps down while it is open.
+        about.onShowWelcome = { [weak self] in
+            self?.window?.close()
+            onShowWelcome()
+        }
     }
 
     @available(*, unavailable)

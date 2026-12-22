@@ -154,6 +154,20 @@ public struct Settings: Codable, Equatable, Sendable {
         shortcuts[action] ?? Settings.standardShortcuts[action] ?? ""
     }
 
+    /// Renders `"Shift-Mod-p"` as `⇧⌘P`, in Apple's display order rather than the binding's.
+    public static func symbols(for binding: String) -> String {
+        var pieces = binding.split(separator: "-").map(String.init)
+        guard let key = pieces.popLast() else { return "" }
+
+        let held = Set(pieces)
+        var s = ""
+        if held.contains("Ctrl") { s += "⌃" }
+        if held.contains("Alt") { s += "⌥" }
+        if held.contains("Shift") { s += "⇧" }
+        if held.contains("Mod") || held.contains("Cmd") { s += "⌘" }
+        return s + (key.count == 1 ? key.uppercased() : key)
+    }
+
     /// A CodeMirror binding string as an `NSMenuItem` key equivalent.
     ///
     /// The File menu carries New Note and Browse Notes so that ⌘N and ⌘P still work while the

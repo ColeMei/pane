@@ -35,6 +35,7 @@ final class AboutSettingsViewController: NSViewController {
     /// "Update to X…", the same press as the menu bar item's — for whoever has the icon switched off,
     /// for whom this tab is the only place it can be.
     var onInstall: ((String) -> Void)?
+    var onShowWelcome: (() -> Void)?
 
     private var status: NSTextField!
     private var checkButton: NSButton!
@@ -82,6 +83,7 @@ final class AboutSettingsViewController: NSViewController {
         status.alignment = .center
 
         let links = NSStackView(views: [
+            plain("Show Welcome Note", #selector(showWelcome)),
             link("GitHub", to: Self.repository),
             link("Releases", to: Self.releasesPage),
         ])
@@ -116,14 +118,21 @@ final class AboutSettingsViewController: NSViewController {
     func settingsChanged(_ new: Settings) {}
 
     private func link(_ title: String, to url: URL) -> NSButton {
-        let button = NSButton(title: title, target: self, action: #selector(openLink(_:)))
+        let button = plain(title, #selector(openLink(_:)))
+        button.identifier = NSUserInterfaceItemIdentifier(url.absoluteString)
+        return button
+    }
+
+    private func plain(_ title: String, _ action: Selector) -> NSButton {
+        let button = NSButton(title: title, target: self, action: action)
         button.isBordered = false
         button.bezelStyle = .inline
         button.contentTintColor = .linkColor
         button.font = .systemFont(ofSize: 12)
-        button.identifier = NSUserInterfaceItemIdentifier(url.absoluteString)
         return button
     }
+
+    @objc private func showWelcome() { onShowWelcome?() }
 
     @objc private func openLink(_ sender: NSButton) {
         guard let raw = sender.identifier?.rawValue, let url = URL(string: raw) else { return }

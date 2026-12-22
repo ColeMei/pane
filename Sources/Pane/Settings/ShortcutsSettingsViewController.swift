@@ -120,7 +120,7 @@ final class PaneShortcutRecorderView: HotkeyRecorderViewBase {
         needsDisplay = true
     }
 
-    override var displayText: String { Self.symbols(for: binding) }
+    override var displayText: String { Settings.symbols(for: binding) }
 
     override func handle(keyCode: UInt16, flags: NSEvent.ModifierFlags) -> Bool {
         var parts: [String] = []
@@ -141,19 +141,5 @@ final class PaneShortcutRecorderView: HotkeyRecorderViewBase {
     /// CodeMirror names keys by `KeyboardEvent.key`, so this maps the hardware code to that name.
     private static func bindingKey(for keyCode: UInt16) -> String? {
         KeyCode.bindingName(for: UInt32(keyCode))
-    }
-
-    /// Renders `"Shift-Mod-p"` as `⇧⌘P`, in Apple's display order rather than the binding's.
-    static func symbols(for binding: String) -> String {
-        var pieces = binding.split(separator: "-").map(String.init)
-        guard let key = pieces.popLast() else { return "" }
-
-        let held = Set(pieces)
-        var s = ""
-        if held.contains("Ctrl") { s += "⌃" }
-        if held.contains("Alt") { s += "⌥" }
-        if held.contains("Shift") { s += "⇧" }
-        if held.contains("Mod") || held.contains("Cmd") { s += "⌘" }
-        return s + (key.count == 1 ? key.uppercased() : key)
     }
 }

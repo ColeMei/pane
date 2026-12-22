@@ -28,6 +28,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var lastUseDiskIndexSetting: Bool = true
     private var pendingVaultSwitchToken: UUID?
     private var isTerminating = false
+    private var isFirstLaunch = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installMainMenu()
@@ -45,6 +46,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         currentVaultURL = settings.value.vaultURL
         lastUseDiskIndexSetting = settings.value.useDiskIndex
         pane = PaneController(vault: vault, state: state, settings: settings)
+        pane.opensWhenLoaded = isFirstLaunch
         pane.onPinsChanged = { [weak self] in self?.refreshMenuBar() }
         pane.onVaultMissing = { [weak self] in self?.handleVaultMissing() }
         pane.onOpenSettings = { [weak self] in self?.openSettingsWindow() }
@@ -175,6 +177,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 },
                 onUpdateStatus: { [weak self] in self?.recordUpdateStatus($0) },
                 onInstallUpdate: { [weak self] in self?.installUpdate($0) },
+                onShowWelcome: { [weak self] in self?.pane?.showWelcomeNote() },
                 onPreview: { [weak self] in self?.pane?.previewStyle(width: $0, completion: $1) }
             ) { [weak self] url in
                 self?.switchVault(to: url) ?? false
@@ -324,8 +327,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         case .firstLaunch:
             do {
-                try VaultLifecycle.create(vault: url)
-                state.update { $0.vaultEverCreated = true }
+                let text = WelcomeNote.text(for: settings.value)
+                let welcome = try VaultLifecycle.create(vault: url, welcome: text)
+                state.update {
+                    $0.vaultEverCreated = true
+                    $0.recordOpen(welcome, at: Date())
+                    $0.recordCaret(welcome, offset: WelcomeNote.caret(in: text))
+                }
+                isFirstLaunch = true
                 return true
             } catch {
                 presentVaultChooser(

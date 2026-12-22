@@ -76,6 +76,8 @@ final class PaneController: NSObject {
     /// Called every time the pane is summoned. The release check hangs off this rather than off
     /// launch (decision 136): a summon is a keypress, so there is somebody at the keyboard.
     var onSummoned: (() -> Void)?
+    /// Set on a first launch: the pane opens by itself once its note is in it, so never empty (260).
+    var opensWhenLoaded = false
 
     private var paneID: UUID
 
@@ -346,7 +348,10 @@ final class PaneController: NSObject {
         restoreFocusIfVisible()
     }
 
-    func summon() {
+    /// `byUser` is false for the one time Pane opens itself (260): the update check that hangs off a
+    /// summon is promised to a keypress (94, 136).
+    func summon(byUser: Bool = true) {
+        opensWhenLoaded = false
         // The active display is the one the pointer is on — Spotlight's convention, and the only
         // definition that matches where the user is looking.
         //
@@ -400,7 +405,7 @@ final class PaneController: NSObject {
             self.restoreFocusIfVisible()
         }
 
-        onSummoned?()
+        if byUser { onSummoned?() }
 
         if let news = pendingNews {
             pendingNews = nil
@@ -645,7 +650,9 @@ final class PaneController: NSObject {
         editor.call(
             "loadNote",
             [filename, reconciled.text, min(noteState.caretOffset, reconciled.text.utf16.count), noteState.isPinned]
-        )
+        ) { [weak self] in
+            if self?.opensWhenLoaded == true { self?.summon(byUser: false) }
+        }
         hideBanner()
         restoreFocusIfVisible()
         if reconciled.needsFlush { scheduleWrite() }
@@ -693,7 +700,20 @@ final class PaneController: NSObject {
     }
 
     /// Creates a note that already has its text — a duplicate, or a switcher query.
-    private func createNote(text: String) {
+    /// Settings › About. Opens the welcome note that is there, or writes a new one like any note (260).
+    func showWelcomeNote() {
+        let names = (try? VaultIO.listNotes(in: vault.currentSession.url))?.map(\.lastPathComponent) ?? []
+        if let existing = WelcomeNote.filename(in: names) {
+            open(existing)
+        } else {
+            flush(trigger: .noteSwitched)
+            let text = WelcomeNote.text(for: settings.value)
+            createNote(text: text, caret: WelcomeNote.caret(in: text))
+        }
+        if panel.isSummoned { refocus() } else { summon() }
+    }
+
+    private func createNote(text: String, caret: Int = 0) {
         vault.create(text: text) { [weak self] result in
             guard let self else { return }
             switch result {
@@ -705,6 +725,7 @@ final class PaneController: NSObject {
                 self.currentFilename = nil        // force `open` past its no-op guard
                 // A note made from a switcher query is named from the query, and the user carries on
                 // typing the first line — so its name is as unsettled as a draft's (decision 103).
+                if caret > 0 { self.state.update { $0.recordCaret(created.filename, offset: caret) } }
                 self.pendingCreatedName = created.filename
                 self.open(created.filename)
             case .failure(let error):

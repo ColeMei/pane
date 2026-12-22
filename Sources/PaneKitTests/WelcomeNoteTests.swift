@@ -7,7 +7,7 @@ import PaneKit
 /// true, and losing a construct it exists to demonstrate.
 func runWelcomeNoteTests() {
     Check.suite("Welcome note") {
-        let text = WelcomeNote.text
+        let text = WelcomeNote.text()
 
         Check.test("teaches every key a new user needs, ⌘K included") {
             // ⌘K was absent from the first version for ten releases while carrying fifteen actions.
@@ -25,21 +25,37 @@ func runWelcomeNoteTests() {
             }
         }
 
-        Check.test("is a specimen of the constructs it claims to render") {
-            // Each of these is demonstrated rather than described. A checkbox that lost its brackets
-            // in an edit renders as an ordinary bullet, which is exactly the section failing silently.
-            let required: [(String, String)] = [
-                ("# ", "a heading"),
-                ("- [ ] ", "an unticked checkbox"),
-                ("- [x] ", "a ticked checkbox"),
-                ("**", "bold"),
-                ("*italic*", "italic"),
-                ("`code`", "inline code"),
-                ("> ", "a blockquote"),
-            ]
-            for (needle, what) in required {
-                Check.expect(text.contains(needle), "the note demonstrates no \(what)")
-            }
+        Check.test("is three things to try, none of them ticked (260)") {
+            let boxes = text.split(separator: "\n").filter { $0.hasPrefix("- [") }
+            Check.equal(boxes.count, 3)
+            Check.expect(boxes.allSatisfy { $0.hasPrefix("- [ ] ") }, "Pane never ticks one for you")
+        }
+
+        Check.test("ends on an empty line to write on, with the caret there (260)") {
+            Check.expect(text.hasSuffix("## Now write something\n"), "something follows the last heading")
+            Check.equal(WelcomeNote.caret(in: text), text.utf16.count)
+        }
+
+        Check.test("prints the keys in force, not the ones it shipped with (68, 260)") {
+            let mine = WelcomeNote.text(summon: "⌘J", grow: "⌃G", delete: "⌃D")
+            for key in ["**⌘J** hides", "**⌃G** lets", "**⌃D** deletes"] { Check.expect(mine.contains(key), "no \(key)") }
+            Check.expect(!mine.contains("⌃⌥Space") && !mine.contains("⌃X"))
+            Check.equal(Settings.symbols(for: "Shift-Mod-/"), "⇧⌘/")
+            Check.equal(Settings.symbols(for: "Ctrl-x"), "⌃X")
+        }
+
+        Check.test("a first launch writes it and says which file it is (260)") {
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("pane-welcome-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: folder) }
+            let name = try? VaultLifecycle.create(vault: folder)
+            let saved = name.flatMap { try? String(contentsOf: folder.appendingPathComponent($0), encoding: .utf8) }
+            Check.equal(saved, text)
+            Check.equal(name.flatMap { WelcomeNote.filename(in: ["2026-01-01-0900-other.md", $0]) }, name)
+        }
+
+        Check.test("is found again by its name, a second copy too (260)") {
+            Check.equal(WelcomeNote.filename(in: ["2026-01-01-0900-welcome-to-pane-1.md"]), "2026-01-01-0900-welcome-to-pane-1.md")
+            Check.expect(WelcomeNote.filename(in: ["2026-01-01-0900-not-welcome-to-pane-notes.md"]) == nil)
         }
 
         Check.test("every list uses one marker") {
@@ -60,10 +76,9 @@ func runWelcomeNoteTests() {
         }
 
         Check.test("stays short enough to finish") {
-            // The brief's own constraint. 138 words at the rewrite; this is a ceiling with room, not
-            // a pin — it exists so the note cannot drift into a manual unnoticed.
+            // The brief's own constraint. All of it has to fit the first pane, or opening at the last line hides the title.
             let words = text.split(whereSeparator: { $0.isWhitespace }).count
-            Check.expect(words < 200, "the welcome note has grown to \(words) words")
+            Check.expect(words < 100, "the welcome note has grown to \(words) words")
         }
     }
 }

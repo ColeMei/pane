@@ -42,6 +42,7 @@ public enum VaultLifecycle {
     @discardableResult
     public static func create(
         vault: URL,
+        welcome text: String = WelcomeNote.text(),
         now: Date = Date(),
         fileManager: FileManager = .default
     ) throws -> String {
@@ -52,7 +53,6 @@ public enum VaultLifecycle {
         let existing = (try? VaultIO.listNotes(in: vault)) ?? []
         guard existing.isEmpty else { return existing[0].lastPathComponent }
 
-        let text = WelcomeNote.text
         let filename = NoteFilename.unique(
             title: MarkdownDocument.title(of: text),
             date: now,
@@ -110,58 +110,50 @@ public enum VaultLifecycle {
     }
 }
 
-/// The first thing Pane ever renders, and the only documentation most people will read.
+/// The first thing Pane ever shows: three things to try, then a line to write on (129, 260).
 ///
-/// Three constraints, from the brief: it teaches the hotkey, ⌘P and ⌘N; it demonstrates the live
-/// preview by *being* markdown worth rendering; and it is disposable — an ordinary note in an
-/// ordinary folder that you can edit or delete without breaking anything.
-///
-/// So it is short. A welcome note nobody finishes reading has taught nothing, and the product's whole
-/// claim is about the first ten seconds.
-///
-/// **Rewritten for decision 129**, against a 460×460 first-run pane rather than a 692-wide one, and
-/// with the fold treated as part of the design: at 460 the note is 924pt and the pane shows ~370 of
-/// it, so everything load-bearing — all four keys and the ⇧⌘/ tip — is on the first screen, and the
-/// cut lands on an unticked checkbox, which is a more specific invitation to scroll than a sentence
-/// severed mid-clause. **⌘K is named**, which the first version never did despite it carrying
-/// fifteen actions. **The vault path is not named**: `~/Documents/Pane` is true only until someone
-/// moves their vault, after which the note is a lie sitting in their own folder — "a folder you own"
-/// plus ⌘K → Reveal in Finder is true permanently and teaches a key on the way past.
+/// It fits the first 460×460 pane whole, because the pane opens at the caret and that is the last line.
+/// It names no folder, which would be a lie once the notes move. An ordinary note, never written twice.
 public enum WelcomeNote {
-
-    public static let text = """
+    /// The keys are the ones in force: this can be made again long after they were changed (68).
+    public static func text(
+        summon: String = Hotkey.defaultSummon.displayString,
+        grow: String = Settings.symbols(for: Settings.standardShortcuts["autoSizing"] ?? ""),
+        delete: String = Settings.symbols(for: Settings.standardShortcuts["deleteNote"] ?? "")
+    ) -> String {
+        """
         # Welcome to Pane
 
-        This is a note. Press **⌃⌥Space** to put Pane away. Press it again and Pane comes right back.
+        A note that's always one key away. Try these, and tick them as you go.
 
-        ## Start with three keys
+        - [ ] **\(summon)** hides Pane. Press it again and Pane is back.
+        - [ ] **⌘N** starts a note. **⌘P** finds this one again.
+        - [ ] **⌘K** shows everything else Pane can do.
 
-        - **⌘N** New note
-        - **⌘P** Find a note
-        - **⌘K** Everything else
+        Type `-` and a space for a list, `#` for a heading. Every note is a plain `.md` file \
+        in a folder you own. **\(grow)** lets Pane grow with your note, and **\(delete)** deletes this one.
 
-        Pane starts at a fixed size. Press **⇧⌘/** if you'd rather have it grow with your notes.
-
-        ## Just write
-
-        Markdown formats as you type.
-
-        Try **bold**, *italic*, `code`, a heading, a list, or a checkbox.
-
-        - [ ] Tick this box
-        - [x] This one's done
-
-        The markdown for the line you're editing stays visible, so you can always see what you're \
-        writing.
-
-        > Every note is a plain `.md` file in a folder you own. No database. No account. Nothing to \
-        sign into.
-
-        You can find them anytime with **⌘K → Reveal in Finder**.
-
-        That's enough to get started.
-
-        Feel free to delete this note. Pane won't bring it back.
+        ## Now write something
 
         """
+    }
+
+    public static func text(for settings: Settings) -> String {
+        text(
+            summon: settings.summonHotkey.displayString,
+            grow: Settings.symbols(for: settings.shortcut("autoSizing")),
+            delete: Settings.symbols(for: settings.shortcut("deleteNote"))
+        )
+    }
+
+    /// The empty line under the last heading.
+    public static func caret(in text: String) -> Int { text.utf16.count }
+
+    /// The welcome note among these files, if one is still there.
+    public static func filename(in filenames: [String]) -> String? {
+        let slug = NoteFilename.slug(from: MarkdownDocument.title(of: text()))
+        return filenames.first {
+            $0.range(of: "^\\d{4}-\\d{2}-\\d{2}-\\d{4}-\(slug)(-\\d+)?\\.md$", options: .regularExpression) != nil
+        }
+    }
 }
