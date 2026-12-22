@@ -16,7 +16,7 @@ import "./styles/switcher.css";
 import "./styles/action-panel.css";
 
 import { closeBrackets, closeBracketsKeymap } from "@codemirror/autocomplete";
-import { defaultKeymap, deleteCharBackward, deleteCharForward, history, historyKeymap, indentLess, indentMore } from "@codemirror/commands";
+import { defaultKeymap, deleteCharBackward, deleteCharForward, history, historyKeymap, indentLess, indentMore, isolateHistory } from "@codemirror/commands";
 import {
   deleteMarkupBackward,
   markdown,
@@ -64,6 +64,7 @@ import { openAbove, openAboveLeft, openBelow, openBelowRight } from "./keyboard/
 import { moveBlockDown, moveBlockUp, nothing, selectBlockEnd, selectBlockStart } from "./keyboard/move-block";
 import { shiftTab, tab } from "./keyboard/tab";
 import { caretBlankLineSlack, livePreview } from "./live-preview";
+import { forgetHistories, historyFor, keepHistory } from "./note-history";
 import { nextPasteIsPlain, pasteLinkExtension } from "./paste-link";
 import { renumberOrderedLists } from "./renumber";
 import { paneDialect } from "./dialect";
@@ -911,6 +912,11 @@ function clearHistory(): void {
   view.dispatch({ effects: historyCompartment.reconfigure(history()) });
 }
 
+/** Ends the undo step being typed, so the next letter starts another (243). */
+function sealHistory(): void {
+  view.dispatch({ annotations: isolateHistory.of("full") });
+}
+
 const view = new EditorView({
   state: EditorState.create({ doc: "", extensions: baseExtensions() }),
   parent: editorHost,
@@ -1198,6 +1204,10 @@ const host = {
     // has no file yet. Stored as null rather than "" so every `currentFilename ?` guard here —
     // Delete Note, Pin Note — declines instead of naming a file that does not exist.
     const sameNote = !!filename && filename === currentFilename;
+    if (currentFilename) {
+      sealHistory();
+      keepHistory(currentFilename, view.state);
+    }
     currentFilename = filename || null;
 
     const clamped = Math.max(0, Math.min(caret, text.length));
@@ -1208,13 +1218,13 @@ const host = {
         changes: { from: 0, to: view.state.doc.length, insert: text },
         selection: { anchor: clamped },
         scrollIntoView: true,
-        effects: forgetMatches,
+        // The old note's steps leave with its text, in one transaction (80, 243).
+        effects: [forgetMatches, historyCompartment.reconfigure([])],
         // Loading a note is not an edit: without this annotation the first ⌘Z undid the load, emptied
         // the note, and the write model flushed the empty buffer (decision 80).
         annotations: Transaction.addToHistory.of(false),
       });
-      // And a fresh stack, so undo cannot reach back past this note into the last one.
-      clearHistory();
+      view.dispatch({ effects: historyCompartment.reconfigure(historyFor(currentFilename, text)) });
     } finally {
       applyingRemoteEdit = false;
     }
@@ -1236,10 +1246,20 @@ const host = {
     view.focus();
   },
 
-  /** Undo describes one sitting with the note: the buffer survives a dismissal offscreen, so a summon
-   * starts the history fresh rather than reaching back across it (decision 80, amended 2026-09-17;
-   * decision 51's reasoning). */
-  resetHistory(): void {
+  /** Hiding ends whatever is open over the note (242) and the undo step being typed (243). */
+  paneHidden(): void {
+    actions.close();
+    switcher.close();
+    find?.close();
+    sealHistory();
+  },
+
+  /** Again on the way back, because an input method's text joins the step before it (243). */
+  sealHistory,
+
+  /** Another notes folder: a note of the same name there is a different note (222, 243). */
+  forgetHistories(): void {
+    forgetHistories();
     clearHistory();
   },
 

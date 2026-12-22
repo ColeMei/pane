@@ -160,6 +160,32 @@ struct EditorRecovery {
         }
         print("✓ (240) a reload never costs a note")
 
+        // (242) Hiding ends whatever is open over the note, and never keeps the height it needed.
+        let shown = pane.editor.webView
+        func overlay(_ attribute: String) async throws -> Bool {
+            try await shown.evaluateJavaScript("document.querySelector('[\(attribute)]') !== null") as? Bool == true
+        }
+        pane.summon()
+        if pane.isAutoSizing { pane.toggleAutoSizing() }
+        let resting = pane.panel.frame.height
+        for (open, attribute) in [("openSwitcher", "data-switcher"), ("openActions", "data-actions"), ("find", "data-find")] {
+            _ = try await shown.evaluateJavaScript(open == "find"
+                ? "document.querySelector('.cm-content').dispatchEvent(new KeyboardEvent('keydown', {key:'f', code:'KeyF', metaKey:true, bubbles:true, cancelable:true})); true"
+                : "window.paneHost.\(open)(); true")
+            try await waitFor("(242) \(attribute) opened") { try await overlay(attribute) }
+            if attribute != "data-find" {
+                try await waitFor("(242) \(attribute) grew the pane") { pane.panel.frame.height > resting + 1 }
+            }
+            pane.dismiss()
+            try await waitFor("(242) hiding closes \(attribute)") { try await !overlay(attribute) }
+            pane.summon()
+            require(abs(pane.panel.frame.height - resting) < 1,
+                    "(242) back at its own height after \(attribute): \(pane.panel.frame.height), was \(resting)")
+        }
+        pane.dismiss()
+        pane.toggleAutoSizing()
+        print("✓ (242) hiding closes ⌘P, ⌘K and Find")
+
         // (234) A parked pane must never change delivery for other windows.
         let originalCoalescing = NSEvent.isMouseCoalescingEnabled
         defer { NSEvent.isMouseCoalescingEnabled = originalCoalescing }

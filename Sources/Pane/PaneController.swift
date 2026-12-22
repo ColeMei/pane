@@ -381,10 +381,8 @@ final class PaneController: NSObject {
         applyContentHeight(heightWanted)
 
         editor.call("setFocused", [true])
-        // A summon is a new sitting with the note, and undo belongs to the sitting — see
-        // `resetHistory`. Without it ⌘Z reaches back across the dismissal and can empty a note that
-        // was written in one burst.
-        editor.call("resetHistory")
+        // The note keeps its undo steps, and no step spans the hide (243).
+        editor.call("sealHistory")
         restoreFocusIfVisible()
 
         // Re-assert key status once the current event has finished.
@@ -422,6 +420,7 @@ final class PaneController: NSObject {
         // stops following, so a note comes back on the next summon under the name you left it with.
         unsettledName = nil
         rememberFrame()
+        closeOverlays()
         panel.dismiss()
         updateMouseDelivery()
         // Parking offscreen can skip mouseleave. End hover even if the window keeps focus (229).
@@ -437,6 +436,26 @@ final class PaneController: NSObject {
         if NSApp.isActive { NSApp.deactivate() }
     }
 
+    /// Hiding ends whatever is open over the note (242). The flags are cleared here rather than by
+    /// the page's answer, which a quick summon would beat.
+    private func closeOverlays() {
+        if switcherIsOpen { vault.invalidateQueries() }
+        switcherIsOpen = false
+        switcherShowsDeleted = false
+        renderedSwitcherGeneration = 0
+        switcherPaneHeight = 0
+        actionsIsOpen = false
+        actionsPaneHeight = 0
+        editor.call("paneHidden")
+    }
+
+    /// The pane's frame without the height an open ⌘P or ⌘K asked for: that height is the
+    /// overlay's, and remembering it would bring the pane back too tall (242).
+    private func frameWithoutOverlay(_ frame: CGRect) -> CGRect {
+        guard switcherIsOpen || actionsIsOpen, noteHeight < frame.height else { return frame }
+        return PanelGeometry.manualAdjustedFrame(from: frame, toDesiredHeight: noteHeight, visibleFrame: frame)
+    }
+
     private func rememberFrame() {
         // **`panel.screen` only — never `NSScreen.main` as a fallback.** `main` is "the screen with
         // the key window", which during a display wake is whichever monitor came back first, so a
@@ -446,8 +465,9 @@ final class PaneController: NSObject {
         // strictly better — the frame that is already stored is still true (decision 131).
         guard let screen = panel.screen, let frame = panel.rememberedFrame else { return }
         var pane = paneState
-        pane.frames[Self.displayKey(screen)] = StoredFrame(frame)
-        pane.lastSize = StoredSize(frame.size)
+        let own = frameWithoutOverlay(frame)
+        pane.frames[Self.displayKey(screen)] = StoredFrame(own)
+        pane.lastSize = StoredSize(own.size)
         paneState = pane
     }
 
@@ -1149,6 +1169,7 @@ final class PaneController: NSObject {
         history.removeAll()
         historyIndex = -1
         let session = vault.currentSession
+        editor.call("forgetHistories")
         editor.call("loadNote", ["", "", 0, false]) { [weak self] in
             guard let self, self.vault.isCurrent(session) else { return }
             self.editorSessionID = session.id
@@ -1785,17 +1806,22 @@ final class PaneController: NSObject {
     /// switcher and ⌘K are drawn inside this window and a panel clipped by its own pane is not a
     /// size anyone asked for. Closing the overlay returns to whichever answer the mode gives.
     private var heightWanted: CGFloat {
+        var wanted = noteHeight
+        if switcherIsOpen { wanted = max(wanted, switcherPaneHeight) }
+        if actionsIsOpen { wanted = max(wanted, actionsPaneHeight) }
+        return wanted
+    }
+
+    /// The mode's own answer, with no overlay counted.
+    private var noteHeight: CGFloat {
         // The held height is the *current display's*, not the pane's — see
         // `PaneState.heldHeight(onDisplay:)`. Safe to read `panel.screen` here: every caller runs
         // with the pane on screen, and `applyContentHeight` declines outright when it is not.
         let held: Double? = (panel.screen ?? NSScreen.main)
             .flatMap { paneState.heldHeight(onDisplay: Self.displayKey($0)) }
-        var wanted = paneState.autoSizing
+        return paneState.autoSizing
             ? lastContentHeight
             : CGFloat(held ?? Double(lastContentHeight))
-        if switcherIsOpen { wanted = max(wanted, switcherPaneHeight) }
-        if actionsIsOpen { wanted = max(wanted, actionsPaneHeight) }
-        return wanted
     }
 
     private func applyContentHeight(_ desired: CGFloat) {
@@ -2375,7 +2401,7 @@ extension PaneController: NSWindowDelegate {
     func toggleAutoSizing() {
         var pane = paneState
         pane.autoSizing.toggle()
-        pane.manualHeight = pane.autoSizing ? nil : Double(panel.frame.height)
+        pane.manualHeight = pane.autoSizing ? nil : Double(frameWithoutOverlay(panel.frame).height)
         paneState = pane
 
         editor.call("setAutoSizing", [pane.autoSizing])

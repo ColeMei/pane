@@ -159,13 +159,54 @@ export function runUndo(view, doc) {
   undo();
   check("still cannot, however many times", B, view.state.doc.toString());
 
-  // A summon starts a fresh sitting, so undo cannot reach back across a dismissal into a burst of
-  // typing — which would take a note written in one go all the way back to empty.
-  window.paneHost.loadNote("a.md", A, 0, false);
-  view.dispatch({ changes: { from: 6, insert: " written in one burst" } });
-  window.paneHost.resetHistory();
+  // (243) Each note keeps its own steps across a visit elsewhere, redo included.
+  const text = () => view.state.doc.toString();
+  const insert = (from, value) => view.dispatch({ changes: { from, insert: value }, userEvent: "input.type" });
+  window.paneHost.loadNote("own.md", A, 0, false);
+  insert(6, " one");
+  window.paneHost.loadNote("b.md", B, 0, false);
+  insert(6, " two");
+  window.paneHost.loadNote("own.md", "NOTE A one\n", 0, false);
   undo();
-  check("cannot reach back across a summon", "NOTE A written in one burst\n", view.state.doc.toString());
+  check("(243) a note's own step is still there after a visit elsewhere", A, text());
+  window.paneHost.loadNote("b.md", "NOTE B two\n", 0, false);
+  window.paneHost.loadNote("own.md", A, 0, false);
+  redo();
+  check("(243) and so is its redo", "NOTE A one\n", text());
+
+  // The file ends in one newline and the buffer often does not, so the note comes back one longer.
+  window.paneHost.loadNote("tail.md", "", 0, false);
+  insert(0, "hello");
+  window.paneHost.loadNote("b.md", B, 0, false);
+  window.paneHost.loadNote("tail.md", "hello\n", 0, false);
+  undo();
+  check("(243) the newline a save adds does not cost the steps", "\n", text());
+  redo();
+  check("(243) and redo lands on the saved text", "hello\n", text());
+
+  window.paneHost.loadNote("outside.md", A, 0, false);
+  insert(6, " mine");
+  window.paneHost.loadNote("b.md", B, 0, false);
+  window.paneHost.loadNote("outside.md", "NOTE A from elsewhere\n", 0, false);
+  undo();
+  check("(243) a note changed from outside starts fresh", "NOTE A from elsewhere\n", text());
+
+  // (243) A hide keeps the steps, and typing after it is a step of its own.
+  window.paneHost.loadNote("hide.md", A, 0, false);
+  insert(6, " before");
+  window.paneHost.paneHidden?.();
+  insert(13, " after");
+  undo();
+  check("(243) no step spans a hide", "NOTE A before\n", text());
+  undo();
+  check("(243) and the one before it is still there", A, text());
+
+  window.paneHost.loadNote("vault.md", A, 0, false);
+  insert(6, " old folder");
+  window.paneHost.forgetHistories?.();
+  window.paneHost.loadNote("vault.md", "NOTE A old folder\n", 0, false);
+  undo();
+  check("(243) nothing crosses into another notes folder", "NOTE A old folder\n", text());
 
   return { checked, failures };
 }

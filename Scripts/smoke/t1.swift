@@ -93,7 +93,7 @@ func key(_ code: CGKeyCode, _ flags: CGEventFlags = [], tap: Bool = false) {
 enum K {
     static let ret: CGKeyCode = 36, tab: CGKeyCode = 48, delete: CGKeyCode = 51, escape: CGKeyCode = 53
     static let left: CGKeyCode = 123, right: CGKeyCode = 124, down: CGKeyCode = 125, up: CGKeyCode = 126
-    static let a: CGKeyCode = 0, b: CGKeyCode = 11, n: CGKeyCode = 45, p: CGKeyCode = 35, k: CGKeyCode = 40
+    static let a: CGKeyCode = 0, b: CGKeyCode = 11, n: CGKeyCode = 45, p: CGKeyCode = 35, k: CGKeyCode = 40, f: CGKeyCode = 3
     static let x: CGKeyCode = 7, z: CGKeyCode = 6, space: CGKeyCode = 49
     static let c: CGKeyCode = 8, seven: CGKeyCode = 26, eight: CGKeyCode = 28
 }
@@ -375,14 +375,26 @@ func itemFinderRenameFollowed() {
 func itemUndoOnFreshNote() {
     let item = "undo"
     guard let name = freshNote(item, body: "keep me") else { return check(item, "the note appeared", false) }
+    // The steps from before a hide are still there, and none of them spans it (243).
     dismiss(); settle(); summon(); sleepMs(300)
-    key(K.z, .maskCommand); settle()
-    check(item, "⌘Z on a freshly opened note changes nothing", (read(name) ?? "").contains("keep me"))
     type(" more"); settle()
     key(K.z, .maskCommand); settle()
-    check(item, "⌘Z undoes typing", !(read(name) ?? "").contains(" more"))
+    let undone = read(name) ?? ""
+    check(item, "⌘Z undoes what was typed since the summon", !undone.contains(" more") && undone.contains("keep me"), undone)
     key(K.z, [.maskCommand, .maskShift]); settle()
     check(item, "⇧⌘Z redoes it", (read(name) ?? "").contains(" more"))
+}
+
+func itemHideClosesOverlays() {
+    let item = "hide"
+    for (label, code) in [("⌘P", K.p), ("⌘K", K.k), ("⌘F", K.f)] {
+        guard let name = freshNote(item, body: "body") else { return check(item, "the note appeared", false) }
+        key(code, .maskCommand); sleepMs(500); type("zz"); sleepMs(200)
+        dismiss(); settle(); summon(); sleepMs(300)
+        type(" landed"); settle()
+        let text = read(name) ?? ""
+        check(item, "hiding closes \(label): the next letters land in the note", text.contains("landed") && !text.contains("zz"), text)
+    }
 }
 
 func itemRenumberOnDelete() {
@@ -633,6 +645,7 @@ let items: [(String, () -> Void)] = [
     ("conflict", itemConflictSibling),
     ("finderrename", itemFinderRenameFollowed),
     ("undo", itemUndoOnFreshNote),
+    ("hide", itemHideClosesOverlays),
     ("renumber", itemRenumberOnDelete),
     ("escape", itemEscapedMarker),
     ("fence", itemFenceClose),
