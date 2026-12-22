@@ -34,4 +34,8 @@ swift Scripts/editor-probe.swift "$PWD/Editor/dist/index.html" "$PWD/Editor/test
 
 # And at the narrowest a pane goes, for ⌘P's footer (246).
 echo "==> Running the narrowest-pane suite"
-exec swift Scripts/editor-probe.swift "$PWD/Editor/dist/index.html" "$PWD/Editor/tests/narrow.test.js" 340
+swift Scripts/editor-probe.swift "$PWD/Editor/dist/index.html" "$PWD/Editor/tests/narrow.test.js" 340
+
+echo "==> And with scroll bars always shown, as with a mouse (247)"
+exec swift Scripts/editor-probe.swift "$PWD/Editor/dist/index.html" "$PWD/Editor/tests/narrow.test.js" 340 \
+    -AppleShowScrollBars Always

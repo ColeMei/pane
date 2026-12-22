@@ -156,6 +156,12 @@
   scroll-padding-bottom: var(--switcher-fade-height);
 }
 
+/* (247) No bar: with "always show scroll bars" the system's takes 15px off every label. The fade
+ * says there is more. */
+.actions__list::-webkit-scrollbar {
+  display: none;
+}
+
 /* The switcher's fade, as a mask: it cannot mismatch the background, and it adds no element after the
  * last group (247). */
 .actions[data-overflows]:not([data-at-end]) .actions__list {
