@@ -6,7 +6,7 @@
  * recency bands, the relative-time format) live in Swift where they are unit-tested.
  */
 
-import { desiredOverlayHeight, OVERLAY_PANEL_HEIGHT, pointerMotion } from "./overlay";
+import { desiredOverlayHeight, OVERLAY_PANEL_HEIGHT, pointerMotion, markOverflow } from "./overlay";
 import { composing } from "./ime";
 
 export interface NoteSummary {
@@ -430,7 +430,7 @@ export function mountSwitcher(options: SwitcherOptions) {
       // D5 + decision 76: while first-launch background indexing is still catching up, say how
       // much of the vault has been searched so a miss reads honestly.
       footer.style.display = "";
-      footer.innerHTML = `<span>Searched ${formatCount(indexedNotes)} of ${formatCount(totalNotes)}</span><span class="switcher__footer-spacer"></span><span>⏎ create</span>`;
+      footer.innerHTML = `<span class="switcher__count">Searched ${formatCount(indexedNotes)} of ${formatCount(totalNotes)}</span><span class="switcher__hint">⏎ create</span>`;
     } else {
       footer.innerHTML = "";
       footer.style.display = "none";
@@ -492,14 +492,14 @@ export function mountSwitcher(options: SwitcherOptions) {
     footer.style.display = "";
     const hints =
       mode === "deleted"
-        ? `<span>${total} deleted</span><span class="switcher__footer-spacer"></span><span>↑↓ navigate</span><span>⏎ restore</span>`
+        ? `<span class="switcher__count">${total} deleted</span><span class="switcher__hint switcher__hint--navigate">↑↓ navigate</span><span class="switcher__hint">⏎ restore</span>`
         : query
           ? indexedNotes < total
-            ? `<span>Searched ${formatCount(indexedNotes)} of ${formatCount(total)}</span><span class="switcher__footer-spacer"></span><span>⏎ open</span>`
-            : `<span>${totalMatches} of ${total} notes match</span><span class="switcher__footer-spacer"></span><span>⏎ open</span>`
+            ? `<span class="switcher__count">Searched ${formatCount(indexedNotes)} of ${formatCount(total)}</span><span class="switcher__hint">⏎ open</span>`
+            : `<span class="switcher__count">${totalMatches} of ${total} notes match</span><span class="switcher__hint">⏎ open</span>`
           : total < 8
-            ? `<span>${total} notes</span><span class="switcher__footer-spacer"></span><span>⏎ open</span><span>⌘N new</span>`
-            : `<span>${total} notes</span><span class="switcher__footer-spacer"></span><span>↑↓ navigate</span><span>⏎ open</span><span>⌘⏎ pin</span>`;
+            ? `<span class="switcher__count">${total} notes</span><span class="switcher__hint">⏎ open</span><span class="switcher__hint">⌘N new</span>`
+            : `<span class="switcher__count">${total} notes</span><span class="switcher__hint switcher__hint--navigate">↑↓ navigate</span><span class="switcher__hint">⏎ open</span><span class="switcher__hint">⌘⏎ pin</span>`;
     footer.innerHTML = hints;
 
     // Single layout read block BEFORE toggling `data-overflows`/`data-at-end`.
@@ -533,14 +533,8 @@ export function mountSwitcher(options: SwitcherOptions) {
    * pinned it would sit over the last row forever, so the end of the scroll has to be watched.
    */
   function updateFade(): void {
-    const overflows = list.scrollHeight > list.clientHeight + 1;
-    root.toggleAttribute("data-overflows", overflows);
-    // A pixel of slack: fractional layout means `scrollTop` can stop a hair short of the arithmetic.
-    // While more pages remain on an empty query, the fade stays visible to show there is more below.
-    root.toggleAttribute(
-      "data-at-end",
-      overflows && !hasMore && list.scrollTop + list.clientHeight >= list.scrollHeight - 1
-    );
+    // While more pages remain on an empty query, the fade stays: there is more below.
+    markOverflow(root, list, hasMore);
   }
 
   function maybeLoadMore(): void {

@@ -91,6 +91,19 @@ export function desiredOverlayHeight(panel: HTMLElement, list: HTMLElement): num
 }
 
 /**
+ * Says whether a list has more below, for the fade at its bottom edge: ⌘P and ⌘K alike (247).
+ * A pixel of slack, because fractional layout can stop `scrollTop` a hair short of the arithmetic.
+ */
+export function markOverflow(root: HTMLElement, list: HTMLElement, more = false): void {
+  const overflows = list.scrollHeight > list.clientHeight + 1;
+  root.toggleAttribute("data-overflows", overflows);
+  root.toggleAttribute(
+    "data-at-end",
+    overflows && !more && list.scrollTop + list.clientHeight >= list.scrollHeight - 1
+  );
+}
+
+/**
  * Whether a `mousemove` is the pointer moving (183). Scrolling a list under a still pointer makes
  * WebKit send the row now beneath it a `mousemove` at the same screen point, and a list whose rows
  * follow the pointer would hand that row the selection — the arrow keys jumped back every few rows.

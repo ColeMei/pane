@@ -62,5 +62,67 @@ export async function run(view, bar, doc) {
   const laidOut = keys.filter((el) => el.getBoundingClientRect().height > 0);
   check("hidden by width, never by display", keys.length, laidOut.length);
 
+  // (247) More rows than fit: the list fades at its bottom edge until its end is reached.
+  const panel = doc.querySelector(".actions");
+  const list = doc.querySelector(".actions__list");
+  if (list.scrollHeight > list.clientHeight + 1) {
+    check("(247) ⌘K shows there is more below", true, panel.hasAttribute("data-overflows") && !panel.hasAttribute("data-at-end"));
+    list.scrollTop = list.scrollHeight;
+    list.dispatchEvent(new Event("scroll"));
+    check("(247) and stops at the last row", true, panel.hasAttribute("data-at-end"));
+    const field = doc.querySelector(".actions__search");
+    list.scrollTop = 0;
+    const fade = parseFloat(getComputedStyle(doc.documentElement).getPropertyValue("--switcher-fade-height"));
+    let hidden = 0;
+    for (let n = 0; n < rows.length - 1; n++) {
+      field.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }));
+      const at = doc.querySelector('.actions__row[aria-selected="true"]').getBoundingClientRect();
+      const edge = list.getBoundingClientRect().bottom - (panel.hasAttribute("data-at-end") ? 0 : fade);
+      if (at.bottom > edge + 1) hidden += 1;
+    }
+    check("(247) the selected row is never under the fade", 0, hidden);
+  } else {
+    check("(247) this fixture overflows ⌘K", true, false);
+  }
+  window.paneHost.closeOverlays?.();
+  doc.querySelector(".actions__search").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+
+  // (246) ⌘P's footer is one line at every width the pane can have, in every state.
+  const notes = Array.from({ length: 12 }, (_, i) => ({ filename: `n${i}.md`, title: `Note ${i}`, time: "1:00", preview: "words" }));
+  const footer = doc.querySelector(".switcher__footer");
+  const oneLine = (name) => {
+    const spans = [...footer.querySelectorAll("span")].filter((el) => el.getBoundingClientRect().width > 0 && el.textContent);
+    const box = footer.getBoundingClientRect();
+    const tall = spans.filter((el) => el.getBoundingClientRect().height > 20).map((el) => el.textContent);
+    const outside = spans.filter((el) => el.getBoundingClientRect().right > box.right - 15).map((el) => el.textContent);
+    check(`(246) ${name}: nothing wraps or runs off`, "none", [...tall, ...outside].join(", ") || "none");
+    check(`(246) ${name}: ⏎ is still named`, true, spans.some((el) => el.textContent.startsWith("⏎")));
+  };
+  window.paneHost.openSwitcher();
+  window.paneHost.showNotes(notes, 10000, "");
+  oneLine("browse");
+  const search = doc.getElementById("switcher-search");
+  search.value = "note"; search.dispatchEvent(new Event("input", { bubbles: true }));
+  window.paneHost.showNotes(notes, 10000, "note", undefined, 1234);
+  oneLine("search");
+  window.paneHost.showNotes(notes, 10000, "note", undefined, 1234, false, 9999);
+  oneLine("still indexing");
+  search.value = ""; search.dispatchEvent(new Event("input", { bubbles: true }));
+  search.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+  window.paneHost.openActions();
+  const actionsSearch = doc.querySelector(".actions__search");
+  actionsSearch.value = "Recently Deleted";
+  actionsSearch.dispatchEvent(new Event("input", { bubbles: true }));
+  actionsSearch.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+  window.paneHost.showDeleted(notes);
+  oneLine("Recently Deleted");
+  search.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+  search.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+
+  // (248) The word count stands on the pane's centre line, under the title.
+  const middle = (el) => { const b = el.getBoundingClientRect(); return b.left + b.width / 2; };
+  const off = Math.abs(middle(doc.getElementById("word-count")) - middle(doc.querySelector(".pane__footer")));
+  check("(248) the word count is centred in the pane", "under 1px", off < 1 ? "under 1px" : `${off}px off`);
+
   return { checked, failures };
 }

@@ -30,4 +30,8 @@ swift Scripts/editor-probe.swift "$PWD/Editor/dist/index.html" "$PWD/Editor/test
 # A second pass at a width the first one cannot see. ⌘K drops its shortcut chips below 420 so the
 # labels fit, and that rule reads the viewport — so the only way to test it is another window.
 echo "==> Running the narrow-pane suite"
-exec swift Scripts/editor-probe.swift "$PWD/Editor/dist/index.html" "$PWD/Editor/tests/narrow.test.js" 380
+swift Scripts/editor-probe.swift "$PWD/Editor/dist/index.html" "$PWD/Editor/tests/narrow.test.js" 380
+
+# And at the narrowest a pane goes, for ⌘P's footer (246).
+echo "==> Running the narrowest-pane suite"
+exec swift Scripts/editor-probe.swift "$PWD/Editor/dist/index.html" "$PWD/Editor/tests/narrow.test.js" 340

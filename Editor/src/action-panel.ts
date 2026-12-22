@@ -19,7 +19,7 @@
  */
 
 import { icon } from "./format-bar";
-import { desiredOverlayHeight, pointerMotion } from "./overlay";
+import { desiredOverlayHeight, markOverflow, pointerMotion } from "./overlay";
 import { composing } from "./ime";
 
 export interface ActionRow {
@@ -187,6 +187,7 @@ export function mountActionPanel(options: ActionPanelOptions) {
     // Measured rather than assumed: the pane has to grow to hold this, and the panel's height
     // depends on how many rows survived the filter.
     options.onVisibilityChange(true, desiredHeight());
+    markOverflow(root, list);
   }
 
   function close(): void {
@@ -264,6 +265,7 @@ export function mountActionPanel(options: ActionPanelOptions) {
     if (selected >= visible.length) selected = Math.max(0, visible.length - 1);
 
     list.innerHTML = html;
+    markOverflow(root, list);
   }
 
   /** Stops at the ends rather than wrapping, for the reason spelled out on the switcher's `move`. */
@@ -365,6 +367,8 @@ export function mountActionPanel(options: ActionPanelOptions) {
   // `mousemove`, not `mouseover`: a re-render under a resting pointer fires mouseover and would
   // yank the selection to wherever the mouse happens to be sitting. And only a `mousemove` that
   // moved: a scroll under a still pointer sends one too (183).
+  list.addEventListener("scroll", () => markOverflow(root, list), { passive: true });
+
   list.addEventListener("mousemove", (event) => {
     if (!pointer.moved(event)) return;
     const row = (event.target as HTMLElement).closest<HTMLElement>(".actions__row");

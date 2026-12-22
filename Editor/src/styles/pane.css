@@ -493,9 +493,8 @@ body {
 }
 
 /* ---- Footer -----------------------------------------------------------------------------------
- * Exactly one row. The design's own markup is [spacer][word count][spacer][Aa], which centres the
- * count in the space before the toggle rather than in the pane — replicated rather than "corrected",
- * because that asymmetry is what the frames show.
+ * Exactly one row. Two equal sides, as in the title bar, so the count stands under the title and not
+ * half a button to its left (248).
  */
 
 .pane__footer {
@@ -509,9 +508,13 @@ body {
   font-size: var(--size-footer);
 }
 
-/* Two spacers around the count, one element each, exactly as the design's markup has them. */
-.pane__footer-spacer {
-  flex: 1;
+.pane__footer-side {
+  display: flex;
+  flex: 1 1 0;
+}
+
+.pane__footer-side--right {
+  justify-content: flex-end;
 }
 
 .pane__words {

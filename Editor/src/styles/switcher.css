@@ -315,10 +315,27 @@
   border-top: 1px solid var(--separator);
   font-size: var(--size-hint);
   color: var(--text-faint);
+  /* One line at every width; the count gives way last (246). */
+  white-space: nowrap;
 }
 
-.switcher__footer-spacer {
-  flex: 1;
+.switcher__count {
+  flex: 0 1 auto;
+  min-width: 0;
+  margin-right: auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.switcher__hint {
+  flex: none;
+}
+
+/* The same width at which ⌘K lets go of its key chips (137). */
+@media (max-width: 419px) {
+  .switcher__hint--navigate {
+    display: none;
+  }
 }
 
 /* ---- Empty and no-results ------------------------------------------------------------------------ */

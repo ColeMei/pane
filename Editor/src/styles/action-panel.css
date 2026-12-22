@@ -151,6 +151,16 @@
    * The cap itself sits on `.actions` above rather than here, so that this list gets exactly the
    * room the panel has left over — which is more than the switcher's, by the height of the footer
    * the switcher has and this does not. */
+
+  /* An arrow key stops the row it selects clear of the fade below. */
+  scroll-padding-bottom: var(--switcher-fade-height);
+}
+
+/* The switcher's fade, as a mask: it cannot mismatch the background, and it adds no element after the
+ * last group (247). */
+.actions[data-overflows]:not([data-at-end]) .actions__list {
+  -webkit-mask-image: linear-gradient(#000 calc(100% - var(--switcher-fade-height)), transparent);
+  mask-image: linear-gradient(#000 calc(100% - var(--switcher-fade-height)), transparent);
 }
 
 .actions__group {
