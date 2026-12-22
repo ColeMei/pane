@@ -1128,7 +1128,6 @@ export function runListGeometry(view, doc) {
   r.check("(250) …and it is painted", true, fill.content !== "none" && fill.backgroundColor !== "rgba(0, 0, 0, 0)", fill.backgroundColor);
   r.check("(250) the code block's corners are round at its ends only", "6px|0px|6px",
     [getComputedStyle(i.lineEl(5), "::after").borderTopLeftRadius, fill.borderTopLeftRadius, getComputedStyle(i.lineEl(7), "::after").borderBottomLeftRadius].join("|"));
-  r.check("(250) and a rule", "content-box", getComputedStyle(i.lineEl(9)).backgroundOrigin);
   r.check("(250) a quoted list's marker starts where quoted text does", i.wordEdge(3, "quote"), i.leftEdge(11));
 
   // A marker never wraps inside its own box — decision 122, and reported on sight the moment the

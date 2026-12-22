@@ -683,7 +683,7 @@
    * This must stay AFTER `.pane-line-gap`, which is the same specificity and sets `padding-top`:
    * a rule that starts a block with no blank line above it takes this padding, not that one, or
    * the two stack and the line is no longer centred (71's trap). */
-  background: linear-gradient(var(--rule), var(--rule)) no-repeat center / 100% 1px content-box;
+  background: linear-gradient(var(--rule), var(--rule)) no-repeat right 2px center / calc(100% - var(--text-edge) - 2px) 1px;
   height: 0;
   padding-top: var(--block-gap);
   padding-bottom: var(--block-gap);
@@ -694,7 +694,7 @@
 /* Both draw with the line's background, so a rule inside a quote has to name the bar again (250). */
 .cm-line.pane-rule.pane-line-quote {
   background:
-    linear-gradient(var(--rule), var(--rule)) no-repeat center / 100% 1px content-box,
+    linear-gradient(var(--rule), var(--rule)) no-repeat right 2px center / calc(100% - var(--text-edge) - 2px) 1px,
     var(--quote-bar) no-repeat var(--text-edge) 0 / 2px 100%;
 }
 

@@ -64,5 +64,27 @@ export async function run(view, _bar, doc) {
   // At 1x the fill keeps 2x's share of the box (12 of 28 is 6 of 14), and the ring is WebKit's 1px.
   if (s === 1) check("(205) at 1x the fill keeps its share of the box", [1, 3, 6, 3, 1], across);
 
+  // ---- (250) The bar, the fill and the rule are painted, and start where the text does ------------
+  window.paneHost.loadNote("edge.md", "top\n\n> quote\n\n```\ncode\n```\n\n---\n\n> ---\n\nend\n", 0, false);
+  view.contentDOM.blur();
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  const lines = [...view.contentDOM.querySelectorAll(".cm-line")];
+  /** Where the first and last pixels unlike the page stand along a line's middle, in points from its left. */
+  const extent = async (el) => {
+    const b = el.getBoundingClientRect();
+    const got = await shot({ left: b.left, top: b.top, width: b.width, height: b.height }, 0);
+    const page = got.at(0, 1);
+    const y = Math.floor(got.height / 2);
+    const off = [];
+    for (const row of [y - 1, y, y + 1]) for (let x = 0; x < got.width; x++) {
+      if (got.at(x, row).some((v, k) => Math.abs(v - page[k]) > 3)) off.push(x);
+    }
+    return off.length ? [Math.min(...off) / s, Math.round((got.width - 1 - Math.max(...off)) / s)] : "nothing painted";
+  };
+  check("(250) a quote's bar starts on the text edge", 6, (await extent(lines[2]))[0]);
+  check("(250) a code block's fill runs from the text edge to the text's right", [6, 2], await extent(lines[5]));
+  check("(250) so does a rule", [6, 2], await extent(lines[8]));
+  check("(250) a quoted rule keeps the bar", 6, (await extent(lines[10]))[0]);
+
   return { checked, failures };
 }
