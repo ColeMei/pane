@@ -215,6 +215,8 @@
    * against our 22, and the difference is most of why ours read as loose inside a block and tight
    * between blocks. 1.35 × 15px = 20.25. */
   --line-height: 1.35;
+  /* Where a line's text starts inside the column, and everything drawn beside it (250). */
+  --text-edge: 6px;
   /* An empty source line's box. Live preview keeps the blank line the user typed — it is in the
    * buffer and the caret goes in it — but drawing it at a full 22px put about twice the reference's
    * air between every pair of blocks. See the revision note in markdown.css. */

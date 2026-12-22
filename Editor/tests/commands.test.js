@@ -535,17 +535,17 @@ export function runLayout(view, doc) {
     const at = marker ? Math.round(marker.getBoundingClientRect().left - box.left) : null;
     check("a quoted bullet is drawn inside its own line, clear of the bar", true,
       at !== null && at > 2);
-    // And the inset composes rather than replacing: the quote's 12 plus the list's own column.
-    check("the quoted list line carries both indents", "36.5px", getComputedStyle(line).paddingLeft);
+    // And the inset composes rather than replacing: the quote's 14 plus the list's own column (250).
+    check("the quoted list line carries both indents", "41.5px", getComputedStyle(line).paddingLeft);
   }
 
   // The two it must not have changed.
   {
     view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: "> q\n" } });
-    check("a plain quote is still inset by the bar alone", "12px",
+    check("a plain quote is inset from the text edge by the bar alone", "20px",
       getComputedStyle(lineEl(1)).paddingLeft);
     view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: "- a\n" } });
-    check("and a plain list line by its marker column alone", "24.5px",
+    check("and a plain list line by its marker column alone", "27.5px",
       getComputedStyle(lineEl(1)).paddingLeft);
   }
 

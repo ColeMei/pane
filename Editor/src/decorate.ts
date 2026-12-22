@@ -82,6 +82,8 @@ const blankLine = Decoration.line({ class: "pane-line-blank" });
  * line exists it is already the gap. */
 const gapLine = Decoration.line({ class: "pane-line-gap" });
 const headingSpaceLine = Decoration.line({ class: "pane-line-heading-space" });
+const codeFirstLine = Decoration.line({ class: "pane-line-code-first" });
+const codeLastLine = Decoration.line({ class: "pane-line-code-last" });
 const fenceLine = Decoration.line({ class: "pane-line-fence" });
 
 const syntaxMark = Decoration.mark({ class: "pane-syntax" });
@@ -187,6 +189,8 @@ class PendingMarkWidget extends WidgetType {
 
 /** A rendered ordered-list number: `1.` as the reader sees it, not as raw syntax. */
 const numberMark = Decoration.mark({ class: "pane-list-number" });
+/** `10.` and up, wider than the marker box (250). */
+const wideNumberMark = Decoration.mark({ class: "pane-list-number pane-list-number--wide" });
 /** The space after a rendered number, in the same gap box the raw marker's space takes (145). */
 const numberGap = Decoration.mark({ class: "pane-list-gap" });
 
@@ -334,6 +338,10 @@ function blockLines(node: SyntaxNodeRef, w: Walk): void {
     for (let n = first; n <= last; n++) {
       w.decorations.push(deco.range(w.doc.line(n).from));
       if (blockClass === "pane-line-code") w.codeLines.add(n);
+    }
+    if (blockClass === "pane-line-code") {
+      w.decorations.push(codeFirstLine.range(w.doc.line(first).from));
+      w.decorations.push(codeLastLine.range(w.doc.line(last).from));
     }
     // A heading opens a section, so it gets more room above it than a block does — but not as the
     // note's first line, where there is nothing above to be separated from (166).
@@ -526,7 +534,7 @@ function listMark(node: SyntaxNodeRef, w: Walk): void {
   const spacesEnd = w.spacesAfter(node.to);
   if (ordered) {
     // Its own class: a rendered number is content the reader sees, not muted syntax.
-    w.decorations.push(numberMark.range(node.from, node.to));
+    w.decorations.push((text.length > 2 ? wideNumberMark : numberMark).range(node.from, node.to));
     if (spacesEnd > node.to) w.decorations.push(numberGap.range(node.to, spacesEnd));
   } else {
     w.decorations.push(

@@ -35,8 +35,10 @@
    * accent and computed transparent for as long as it existed. The caret below is the real one. */
 }
 
-.cm-line {
-  padding: 0;
+/* The one left edge: text, markers, a quote's bar, a code block's fill and a rule all start here
+ * (250). It was CodeMirror's own `0 2px 0 6px`, which outranked the `padding: 0` written here. */
+.cm-editor .cm-line {
+  padding: 0 2px 0 var(--text-edge);
 }
 
 /* Every line's selection is painted at that line's own line box, and this zero-width strut is what
@@ -366,17 +368,11 @@
  * right. `--list-marker-box` is the fixed slot a marker sits in. Every padding below is derived
  * from the three rather than written out — decision 82. */
 :root {
-  /* 6.5 was measured off the reference and encoded as the wrong thing — decision 122.
-   *
-   * A 5px bullet **centred** in a 16px box whose left edge is 1px in lands its ink 6.5px past the
-   * content edge, which is exactly the figure the typography pass read off the screen. Recorded as
-   * a lead applied before a *left-aligned* marker, it was right for the bullet it was measured on
-   * and wrong for every other marker in the box: a checkbox and a `1.` are wider, so left-aligning
-   * them put their ink where nothing had measured it. The lead is the box's own offset, and the
-   * centring below is what puts the bullet back at 6.5. */
-  --list-lead: 1px;
+  /* A first-level marker starts on the text edge, where it was typed (250). It was centred in a box
+   * that began 5px left of it (122), so `1.` jumped left as its space made it a list. */
+  --list-lead: var(--text-edge);
   --list-step: 22px;
-  --list-marker-box: 16px;
+  --list-marker-box: 14px;
   /* The air between the marker box and the text. It was implicitly zero: the box abutted the text
    * column, so the only gap any marker had was whatever its own glyph left inside the box — 9.2px
    * for a bullet and 1.4px for a number, measured. The reference's is 7.5px for all of them. */
@@ -400,11 +396,8 @@
    * These boxes hold a number that is real document text, so they take the same treatment even
    * though the caret is never in one (a caret on the line reveals the raw marker instead). */
   min-width: var(--list-marker-box);
-  /* Centred, not left-aligned — decision 122. Left-aligned, each marker's ink started at the box
-   * edge and ended wherever its own width took it, so the space before the text was a different
-   * size for every kind of list: 9.2px after a bullet, 1.4px after a number, 3px after a checkbox.
-   * Centred, all three sit on one axis and the gap after them is the box's, not the glyph's. */
-  text-align: center;
+  /* On the edge it was typed at, whatever its width (250, replacing 122's centring). */
+  text-align: left;
   /* Pulled back over its own box *and* the gap; the gap is then given back — by the bullet's own
    * right margin below, and by the gap box after a number — so the net advance is zero and the
    * text stays where the line's padding put it. Pulling back without giving it back drags every
@@ -413,9 +406,16 @@
 }
 
 /* A bullet's space is hidden, so its gap is a margin. A number's space is real text in the gap box
- * (`.pane-list-gap` below), the same shape as the raw marker under the caret — decision 145. */
+ * (`.pane-list-gap` below) — decision 145.
+ *
+ * The bullet's box is as wide as the `-` it replaces, so the dot is centred on the typed dash at any
+ * text size; the margin makes up the rest of the shared column. Safe to size, where a number's box is
+ * not (122): it holds no document text (250). */
 .pane-list-marker {
-  margin-right: var(--list-marker-gap);
+  --dash: 0.47em;
+  min-width: 0;
+  width: var(--dash);
+  margin-right: calc(var(--list-marker-box) + var(--list-marker-gap) - var(--dash));
 }
 
 /* A number needs nothing of its own: it takes the shared marker box above, `min-width` and
@@ -493,6 +493,12 @@
   text-align: right;
 }
 
+/* Two digits do not fit the marker box. The number keeps the edge and gives up the slack in its gap,
+ * so its text stands as near the shared column as it can (250). */
+.pane-list-number--wide + .pane-list-gap {
+  min-width: 0;
+}
+
 /* Lead-in, plus the marker's box and the gap after it back, plus one step a level.
  *
  * **Plus whatever the line is already inset by**, which is the quote's 12px and nothing else today.
@@ -533,18 +539,48 @@
   font-family: var(--font-mono);
   font-size: var(--size-code);
   color: var(--text-secondary);
+  padding-left: calc(var(--text-edge) + 12px);
+  padding-right: 14px;
+  position: relative;
+  isolation: isolate;
+}
+
+/* The fill, from the text edge, round at the block's two ends (250). A box of its own because the
+ * line's starts left of the edge; behind the text, and never `::before`, which is the strut above. */
+.cm-line.pane-line-code::after {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: 0 2px 0 calc(var(--text-edge) + var(--line-inset, 0px));
   background: var(--fill-code);
-  padding-left: 12px;
-  padding-right: 12px;
+  pointer-events: none;
+}
+.cm-line.pane-line-code-first::after {
+  border-top-left-radius: var(--radius-code);
+  border-top-right-radius: var(--radius-code);
+}
+.cm-line.pane-line-code-last::after {
+  border-bottom-left-radius: var(--radius-code);
+  border-bottom-right-radius: var(--radius-code);
 }
 
 .cm-line.pane-line-quote {
-  border-left: 2px solid var(--rule);
+  /* The bar is a background so it can stand on the text edge (250). The accent, for the reason list
+     markers carry it: it is the only thing telling a quote from indented text at a glance. */
+  --quote-bar: linear-gradient(
+    color-mix(in oklab, var(--accent) 55%, transparent),
+    color-mix(in oklab, var(--accent) 55%, transparent)
+  );
+  background: var(--quote-bar) no-repeat var(--text-edge) 0 / 2px 100%;
   /* The token as well as the property: a quoted *list* line takes its padding from the rule above,
      which adds this to the marker column rather than replacing one with the other. */
-  --line-inset: 12px;
-  padding-left: var(--line-inset);
+  --line-inset: 14px;
+  padding-left: calc(var(--text-edge) + var(--line-inset));
   color: var(--text-secondary);
+}
+
+.cm-line.pane-line-quote.pane-line-code {
+  padding-left: calc(var(--text-edge) + var(--line-inset) + 12px);
 }
 
 /* ---- Inline ------------------------------------------------------------------------------------ */
@@ -630,12 +666,19 @@
    * This must stay AFTER `.pane-line-gap`, which is the same specificity and sets `padding-top`:
    * a rule that starts a block with no blank line above it takes this padding, not that one, or
    * the two stack and the line is no longer centred (71's trap). */
-  background: linear-gradient(var(--rule), var(--rule)) no-repeat center / 100% 1px;
+  background: linear-gradient(var(--rule), var(--rule)) no-repeat center / 100% 1px content-box;
   height: 0;
   padding-top: var(--block-gap);
   padding-bottom: var(--block-gap);
   overflow: hidden;
   color: transparent;
+}
+
+/* Both draw with the line's background, so a rule inside a quote has to name the bar again (250). */
+.cm-line.pane-rule.pane-line-quote {
+  background:
+    linear-gradient(var(--rule), var(--rule)) no-repeat center / 100% 1px content-box,
+    var(--quote-bar) no-repeat var(--text-edge) 0 / 2px 100%;
 }
 
 /* ---- Lists -------------------------------------------------------------------------------------
@@ -710,12 +753,6 @@
  * raggedness between markers for a 1.4px break in the one column every list shares is a bad trade,
  * and widening the box is not available either: the distance from a checkbox's left edge to the
  * text is 22.5px in both apps, measured, and that is the number worth keeping. */
-
-/* The blockquote bar too — same argument, and it is the only thing distinguishing a quote from
- * indented text at a glance. */
-.cm-line.pane-line-quote {
-  border-left-color: color-mix(in oklab, var(--accent) 55%, transparent);
-}
 
 /* The bullet glyphs themselves are set by `BulletWidget` in live-preview.ts, not here. Two
  * `.pane-bullet-N::before` rules used to sit at this spot naming the characters; nothing has ever

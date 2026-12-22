@@ -1040,7 +1040,7 @@ export function runListGeometry(view, doc) {
   // box: 9.2px after a bullet and 1.4px after a number, both measured, neither intended.
   for (let level = 1; level <= 4; level++) {
     r.check(`level ${level}'s text sits one marker box and gap right of its marker`,
-      23.5, texts[level - 1] - markers[level - 1]);
+      21.5, texts[level - 1] - markers[level - 1]);
   }
 
   // Decision 154: a line is indented to the level of the marker it draws. A second marker on the
@@ -1070,33 +1070,64 @@ export function runListGeometry(view, doc) {
   d.at("para");
   const origin = i.contentOrigin();
   
-  // The reference's own figures are a marker at 31 with paragraph text at 24.5 — so its marker
-  // leads by 6.5. The absolute numbers are not comparable between the two: the text column is
-  // centred with `margin: 0 auto`, so where it starts moves with the pane's width, and the
-  // reference was measured in a 496pt window. The **lead** is comparable, and ours was 10.
-  //
-  // **Superseded by decision 122, and the assertion changes with it.** 6.5 is where a *bullet's
-  // ink* lands, and that is a consequence of centring a 5px glyph in the marker box, not a lead
-  // applied before a left-aligned one. Chasing the number would mean shrinking our dot to the
-  // reference's, which nothing has measured a reason for; what is worth pinning is the model the
-  // number came out of. So the case below asks the question the report asked: **do the three
-  // marker kinds sit on one centre axis**, which is the thing that was visibly wrong.
-  r.check("the marker box starts one lead in from the text column", 1, i.leftEdge(1) - origin);
-
-  // All three kinds, each on its own line, centred on the same axis. Left-aligned, their ink
-  // centres were 2.8px apart at 15px text — a checkbox at 35.0, a number at 35.8 and a bullet at
-  // 33.0 — because each glyph is a different width and each started at the box's left edge.
-  const inkCentre = (text) => {
-    d.load(text + "\npara\n");
-    d.at("para");
-    return i.markerInk(1).centre - i.contentOrigin();
-  };
-  const bulletCentre = inkCentre("- one");
-  for (const [name, text] of [["a number", "1. one"], ["a checkbox", "- [ ] one"]]) {
-    r.check(`${name} centres on the same axis a bullet does`, true,
-      Math.abs(inkCentre(text) - bulletCentre) <= 1,
-      `bullet ${bulletCentre} against ${inkCentre(text)}`);
+  // (250) Everything on a line starts at one edge, the one plain text starts at. A marker is drawn
+  // where it was typed, so nothing moves sideways when the space makes it one. It was centred in a
+  // 16px box that began 5px left of the text (122), and `1.` jumped left as the list appeared.
+  d.load("para\n");
+  const edge = i.wordEdge(1, "para");
+  const at = (text, n = 1) => { d.load(text + "\n\npara\n"); d.at("para"); return i.markerInk(n); };
+  r.check("(250) a first-level marker box starts where text does", edge, i.leftEdge((d.load("- one\n\npara\n"), d.at("para"), 1)));
+  r.check("(250) so does a checkbox", edge, at("- [ ] one").left);
+  const rootSize = doc.documentElement.style.getPropertyValue("--text-size");
+  for (const size of [15, 32]) {
+    doc.documentElement.style.setProperty("--text-size", `${size}px`);
+    for (const [where, lead] of [["", []], ["nested ", ["- one", "Enter", "Tab"]], ["quoted ", ["> "]]]) {
+      for (const marker of ["1.", "1)", "10.", "-"]) {
+        d.reset();
+        for (const step of lead) ["Enter", "Tab"].includes(step) ? d.press(step) : d.type(step);
+        const n = view.state.doc.lineAt(view.state.selection.main.head).number;
+        if (where === "nested ") d.press("Backspace"); // the marker ⏎ wrote, so ours is typed
+        const row = view.state.doc.lineAt(view.state.selection.main.head);
+        if (where === "nested ") view.dispatch({ changes: { from: row.from, to: row.to, insert: "  " }, selection: { anchor: row.from + 2 } });
+        d.type(marker);
+        const typed = (() => {
+          const range = doc.createRange();
+          const walker = doc.createTreeWalker(i.lineEl(n), NodeFilter.SHOW_TEXT);
+          let node;
+          while ((node = walker.nextNode())) {
+            const k = node.textContent.indexOf(marker);
+            if (k < 0) continue;
+            range.setStart(node, k); range.setEnd(node, k + marker.length);
+            return range.getBoundingClientRect();
+          }
+          return null;
+        })();
+        d.type(" ");
+        const drawn = i.markerInk(n);
+        if (where === "nested ") continue; // its indentation is hidden as it becomes a list; see the box below
+        const was = !typed ? null : marker === "-" ? typed.left + typed.width / 2 : typed.left;
+        const is = !drawn ? null : marker === "-" ? drawn.centre : drawn.left;
+        r.check(`(250) ${where}\`${marker}\` does not move as its space is typed, at ${size}px`, "within 0.6px",
+          was !== null && is !== null && Math.abs(was - is) <= 0.6 ? "within 0.6px" : `${was} then ${is}`);
+      }
+    }
   }
+  if (rootSize) doc.documentElement.style.setProperty("--text-size", rootSize);
+  else doc.documentElement.style.removeProperty("--text-size");
+
+  // The drawn parts have no element to measure, so these read the style that places them.
+  const box = (n) => i.lineEl(n).getBoundingClientRect();
+  d.load("para\n\n> quote\n\n```\ncode\n```\n\n---\n\n> - item\n\nend\n"); d.at("end");
+  const inset = edge - box(1).left;
+  r.check("(250) a quote's bar stands on that edge", `${inset}px`,
+    getComputedStyle(i.lineEl(3)).backgroundPositionX);
+  const fill = getComputedStyle(i.lineEl(6), "::after");
+  r.check("(250) so does the code fill", `${inset}px`, fill.left);
+  r.check("(250) …and it is painted", true, fill.content !== "none" && fill.backgroundColor !== "rgba(0, 0, 0, 0)", fill.backgroundColor);
+  r.check("(250) the code block's corners are round at its ends only", "6px|0px|6px",
+    [getComputedStyle(i.lineEl(5), "::after").borderTopLeftRadius, fill.borderTopLeftRadius, getComputedStyle(i.lineEl(7), "::after").borderBottomLeftRadius].join("|"));
+  r.check("(250) and a rule", "content-box", getComputedStyle(i.lineEl(9)).backgroundOrigin);
+  r.check("(250) a quoted list's marker starts where quoted text does", i.wordEdge(3, "quote"), i.leftEdge(11));
 
   // A marker never wraps inside its own box — decision 122, and reported on sight the moment the
   // box became a fixed width. An `inline-block` with a fixed width is a block container, so a
