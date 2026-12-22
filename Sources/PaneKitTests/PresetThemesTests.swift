@@ -35,5 +35,16 @@ func runPresetThemesTests() {
             try? FileManager.default.removeItem(at: folder.appendingPathComponent("Compact.css"))
             Check.equal(PresetThemes.refresh(in: folder, from: bundled), [], "a deleted one stays deleted")
         }
+
+        Check.test("a preset's headings follow the text size (259)") {
+            for name in ["Compact.css", "Reading.css"] {
+                let css = (try? String(contentsOfFile: "Themes/\(name)", encoding: .utf8)) ?? ""
+                Check.equal(css.contains(".cm-editor"), true, "\(name) was read")
+                let fixed = css.split(separator: "\n").filter {
+                    $0.range(of: #"font-size:\s*[\d.]+px"#, options: .regularExpression) != nil
+                }
+                Check.equal(fixed, [])
+            }
+        }
     }
 }

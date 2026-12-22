@@ -86,6 +86,8 @@ final class AppearanceSettingsViewController: NSViewController {
         // Someone may have dropped a CSS file in since the window was last opened, and the folder is
         // the entire interface for adding one.
         reloadThemes()
+        // The look may have changed while another tab was showing.
+        preview.reload()
     }
 
     func settingsChanged(_ new: Settings) {
@@ -117,9 +119,12 @@ final class AppearanceSettingsViewController: NSViewController {
         themePopUp?.removeAllItems()
         // "Default", not "Pane Default". Every item in this window is Pane's; saying so on one of
         // them is the app naming itself inside its own settings.
-        themePopUp?.addItem(withTitle: "Default")
+        // Through the menu: `addItem(withTitle:)` drops an earlier item of the same name, so a file
+        // called Default.css moved every theme by one (262).
+        themePopUp?.menu?.addItem(NSMenuItem(title: "Default", action: nil, keyEquivalent: ""))
         for file in themeFiles {
-            themePopUp?.addItem(withTitle: (file as NSString).deletingPathExtension)
+            let name = (file as NSString).deletingPathExtension
+            themePopUp?.menu?.addItem(NSMenuItem(title: name, action: nil, keyEquivalent: ""))
         }
         selectTheme(settings.value.markdownTheme)
     }

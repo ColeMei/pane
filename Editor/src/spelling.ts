@@ -97,9 +97,11 @@ export function isProse(state: EditorState, from: number, to: number): boolean {
   const word = line.text.slice(a, b);
   if (/\p{Ll}\p{Lu}/u.test(word)) return false; // camelCase
   // Half of a word a marker stands inside, as in un**bold**ed.
-  if (/[\p{L}\p{N}][*_~=`]+$/u.test(line.text.slice(0, a)) || /^[*_~=`]+[\p{L}\p{N}]/u.test(line.text.slice(b))) return false;
+  // Only what is near: this runs for every marked word, and a line can hold a picture's data (262).
+  const before = line.text.slice(Math.max(0, a - 200), a), after = line.text.slice(b, b + 200);
+  if (/[\p{L}\p{N}][*_~=`]+$/u.test(before) || /^[*_~=`]+[\p{L}\p{N}]/u.test(after)) return false;
   // A path, an address, a file name or an identifier.
-  const token = /\S*$/.exec(line.text.slice(0, a))![0] + word + /^\S*/.exec(line.text.slice(b))![0];
+  const token = /\S*$/.exec(before)![0] + word + /^\S*/.exec(after)![0];
   return !/[/\\@]|\w_\w|\p{L}\.\p{L}/u.test(token);
 }
 

@@ -33,4 +33,41 @@ public enum Spelling {
         }
         return wrong
     }
+
+    /// Around `size` UTF-16 units each, cut at a line or a space. Chinese has neither, so there the
+    /// cut moves back until no Latin word or emoji is split by it (262).
+    public static func pieces(_ text: String, size: Int = 1_000) -> [(from: Int, text: String)] {
+        let text = text as NSString
+        var out: [(from: Int, text: String)] = []
+        var at = 0
+        while at < text.length {
+            var end = min(at + size, text.length)
+            if end < text.length {
+                let space = text.rangeOfCharacter(
+                    from: .whitespacesAndNewlines, options: .backwards,
+                    range: NSRange(location: at, length: end - at)
+                )
+                if space.location != NSNotFound, space.location > at {
+                    end = NSMaxRange(space)
+                } else {
+                    var cut = text.rangeOfComposedCharacterSequence(at: end).location
+                    while cut > max(at, end - 60), inWord(text.character(at: cut - 1)), inWord(text.character(at: cut)) {
+                        cut -= 1
+                    }
+                    if cut > max(at, end - 60) { end = cut }
+                }
+            }
+            out.append((at, text.substring(with: NSRange(location: at, length: end - at))))
+            at = end
+        }
+        return out
+    }
+
+    /// A Latin letter, a digit or an apostrophe.
+    private static func inWord(_ unit: unichar) -> Bool {
+        switch unit {
+        case 0x27, 0x30...0x39, 0x41...0x5A, 0x61...0x7A, 0xC0...0x24F, 0x2019: return true
+        default: return false
+        }
+    }
 }

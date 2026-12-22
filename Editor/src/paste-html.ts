@@ -44,6 +44,8 @@ interface Context { marks: Mark[]; code: boolean; pre: boolean; heading: boolean
 class Reader {
   /** Text that is not code. Without any, this came from a code editor and belongs as it is. */
   prose = false;
+  /** Lines whose indent means something, outside a code block. Markdown cannot hold it (262). */
+  indented = false;
 
   blocks(parent: Node, context: Context): Block[] {
     const out: Block[] = [];
@@ -57,6 +59,8 @@ class Reader {
       if (node.nodeType === Node.TEXT_NODE) {
         let text = (node.nodeValue ?? "").replace(/\r\n?/g, "\n").replace(/\u00a0/g, " ");
         if (!from.pre) text = text.replace(/[ \t\n\f]+/g, " ");
+        else if (/\n(?:\t| {2,})\S/.test(text)) this.indented = true;
+        else if (from.code && /^(?:\t| {2,})\S/.test(text) && (runs.at(-1)?.text ?? "\n").endsWith("\n")) this.indented = true;
         if (!from.code && /\S/.test(text)) this.prose = true;
         if (text) runs.push({ text, marks: from.marks });
         return;
@@ -163,7 +167,8 @@ class Reader {
 
   private list(el: HTMLElement, context: Context): List {
     const ordered = el.tagName === "OL";
-    const start = Number.parseInt(el.getAttribute("start") ?? "1", 10);
+    const first = el.querySelector(":scope > li")?.getAttribute("value");
+    const start = Number.parseInt(first ?? el.getAttribute("start") ?? "1", 10);
     const items: Item[] = [];
     for (const child of el.childNodes) {
       if (child instanceof HTMLLIElement) {
@@ -192,15 +197,30 @@ class Reader {
     const rows = [...el.rows].map((row) => [...row.cells]);
     const width = Math.max(0, ...rows.map((cells) => cells.length));
     // One column, or a table in a table, is a page laid out with a table.
-    if (width < 2 || el.querySelector("table")) return rows.flat().flatMap((cell) => this.blocks(cell, this.within(cell, context)));
-    const read = rows.map((cells) =>
-      cells.flatMap((cell): Run[][] => {
+    const caption = el.caption ? this.blocks(el.caption, this.within(el.caption, context)) : [];
+    if (width < 2 || el.querySelector("table")) {
+      return [...caption, ...rows.flat().flatMap((cell) => this.blocks(cell, this.within(cell, context)))];
+    }
+    /** Rows still to be covered, by column, by a cell further up (262). */
+    const covered: number[] = [];
+    const read = rows.map((cells) => {
+      const row: Run[][] = [];
+      const skip = () => {
+        for (; covered[row.length]! > 0; row.push([])) covered[row.length]! -= 1;
+      };
+      for (const cell of cells) {
+        skip();
         const lines = this.blocks(cell, { ...this.within(cell, context), heading: cell.tagName === "TH" }).flatMap(textOf);
         const runs = lines.flatMap((line, i) => (i ? [{ text: " ", marks: [] as Mark[] }, ...line] : line));
-        return [runs, ...Array.from({ length: Math.min(cell.colSpan, 50) - 1 }, () => [])];
-      })
-    ).filter((cells) => cells.some((runs) => runs.length));
-    return read.length ? [{ kind: "table", rows: read }] : [];
+        for (let i = 0; i < Math.max(1, Math.min(cell.colSpan, 50)); i++) {
+          covered[row.length] = (cell.rowSpan || rows.length) - 1;
+          row.push(i ? [] : runs);
+        }
+      }
+      skip();
+      return row;
+    }).filter((cells) => cells.some((runs) => runs.length));
+    return [...caption, ...(read.length ? [{ kind: "table" as const, rows: read }] : [])];
   }
 }
 
@@ -267,7 +287,16 @@ function paragraphs(runs: Run[]): Run[][] {
   const out: Run[][] = [];
   let current: Run[] = [];
   let tail = "\n";
+  /** Blanks written only once something follows them on the line. Trimming the joined text took
+   *  sixteen seconds on thirty thousand lines (262). */
+  let blanks: Run | null = null;
+  const add = (text: string, marks: Mark[]) => {
+    const last = current.at(-1);
+    if (last && same(last.marks, marks)) last.text += text;
+    else current.push({ text, marks: [...marks] });
+  };
   const end = () => {
+    blanks = null;
     while (current.length) {
       const last = current.at(-1)!;
       last.text = last.text.replace(/\s+$/, "");
@@ -285,15 +314,19 @@ function paragraphs(runs: Run[]): Run[][] {
         if (current.length) end();
         continue;
       }
-      let text = piece;
-      if (/\s$/.test(tail)) text = text.replace(/^[ \t]+/, "");
-      if (piece === "\n" && current.length) current.at(-1)!.text = current.at(-1)!.text.replace(/[ \t]+$/, "");
+      if (piece === "\n") {
+        // A line break belongs to the marks around it, or bold over two lines would be two bolds.
+        blanks = null;
+        add(piece, current.at(-1)?.marks ?? run.marks);
+        tail = piece;
+        continue;
+      }
+      const text = /\s$/.test(tail) ? piece.replace(/^[ \t]+/, "") : piece;
       if (!text) continue;
-      const last = current.at(-1);
-      // A line break belongs to the marks around it, or bold over two lines would be two bolds.
-      const marks = piece === "\n" && last ? last.marks : run.marks;
-      if (last && same(last.marks, marks)) last.text += text;
-      else current.push({ text, marks: [...marks] });
+      if (blanks) add(blanks.text, blanks.marks);
+      const body = text.trimEnd();
+      if (body) add(body, run.marks);
+      blanks = body.length < text.length ? { text: text.slice(body.length), marks: run.marks } : null;
       tail = text;
     }
   }
@@ -489,7 +522,7 @@ export function htmlInsertion(state: EditorState, html: string, plain: string): 
     const reader = new Reader();
     const blocks = reader.blocks(new DOMParser().parseFromString(html, "text/html").body, { marks: [], code: false, pre: false, heading: false, depth: 0 });
     const formatted = blocks.some((b) => b.kind !== "text" || b.runs.some((run) => run.marks.length > 0));
-    if (!reader.prose || !formatted) return null;
+    if (!reader.prose || !formatted || reader.indented) return null;
     const placed = place(state, from, to, blocks);
     return placed && keepsEveryWord(plain, placed.insert) ? placed : null;
   } catch {
@@ -500,7 +533,8 @@ export function htmlInsertion(state: EditorState, html: string, plain: string): 
 function place(state: EditorState, from: number, to: number, blocks: Block[]): Insertion | null {
   const { doc } = state;
   const line = doc.lineAt(from), last = doc.lineAt(to);
-  const textStart = Math.max(line.from, Math.min(from, markerSpanEnd(state, line.number)));
+  const markerEnd = markerSpanEnd(state, line.number);
+  const textStart = Math.max(line.from, Math.min(from, markerEnd));
   const marker = doc.sliceString(line.from, textStart);
   const before = doc.sliceString(textStart, from).trim(), after = doc.sliceString(to, last.to).trim();
   const [first] = blocks;
@@ -515,7 +549,10 @@ function place(state: EditorState, from: number, to: number, blocks: Block[]): I
     if (node.name === "Blockquote") quote = true;
   }
 
-  if (list || quote) {
+  // Selected with its marker, the item or the quote is what the paste replaces, not what holds it (262).
+  const replaced = to > from && from < markerEnd && !(list && blocks.every((b) => b.kind === "list"));
+
+  if ((list || quote) && !replaced) {
     // Continuation lines stand under the item's text and keep the quote's own marks.
     const continued = marker.replace(/\[[ xX]\] $/, "").replace(/[^>\s]/g, " ");
     const lifted: string[] = [];

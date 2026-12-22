@@ -17,7 +17,9 @@ final class SpellingService {
     /// a few milliseconds and not for the whole screen. A newer request ends an older one.
     func check(_ chunks: [(from: Int, text: String)], reply: @escaping @MainActor ([[Int]]) -> Void) {
         current += 1
-        next(Self.pieces(chunks)[...], request: current, found: [], reply: reply)
+        next(chunks.flatMap { chunk in
+            Spelling.pieces(chunk.text).map { (from: chunk.from + $0.from, text: $0.text) }
+        }[...], request: current, found: [], reply: reply)
     }
 
     private func next(
@@ -63,27 +65,5 @@ final class SpellingService {
 
     func learn(_ word: String) {
         checker.learnWord(word)
-    }
-
-    /// Around 1,000 characters each, cut at a line or a space.
-    private static func pieces(_ chunks: [(from: Int, text: String)]) -> [(from: Int, text: String)] {
-        chunks.flatMap { chunk -> [(from: Int, text: String)] in
-            let text = chunk.text as NSString
-            var out: [(from: Int, text: String)] = []
-            var at = 0
-            while at < text.length {
-                var end = min(at + 1_000, text.length)
-                if end < text.length {
-                    let space = text.rangeOfCharacter(
-                        from: .whitespacesAndNewlines, options: .backwards,
-                        range: NSRange(location: at, length: end - at)
-                    )
-                    if space.location != NSNotFound, space.location > at { end = NSMaxRange(space) }
-                }
-                out.append((chunk.from + at, text.substring(with: NSRange(location: at, length: end - at))))
-                at = end
-            }
-            return out
-        }
     }
 }

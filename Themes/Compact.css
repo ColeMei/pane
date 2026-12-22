@@ -25,6 +25,6 @@
 }
 
 /* Headings step down rather than shout — at this density a 25px h1 is a third of the pane. */
-.cm-line.pane-line-h1 { font-size: 20px; }
-.cm-line.pane-line-h2 { font-size: 17px; }
-.cm-line.pane-line-h3 { font-size: 15px; }
+.cm-line.pane-line-h1 { font-size: calc(var(--text-size) * 20 / 15); }
+.cm-line.pane-line-h2 { font-size: calc(var(--text-size) * 17 / 15); }
+.cm-line.pane-line-h3 { font-size: var(--text-size); }

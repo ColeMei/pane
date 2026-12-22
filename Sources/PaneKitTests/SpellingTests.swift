@@ -23,5 +23,19 @@ func runSpellingTests() {
             Check.equal(found.map { (text as NSString).substring(with: $0) }, ["teh"])
             Check.equal(Spelling.misspelled(in: text, languages: []) { _, _ in [NSRange(location: 0, length: 5)] }, [])
         }
+        Check.test("a long line is cut between words, with or without spaces (262)") {
+            for lead in 980...1_005 {
+                let text = String(repeating: "字", count: lead) + "understanding" + String(repeating: "字", count: 1_200)
+                let pieces = Spelling.pieces(text)
+                Check.equal(pieces.map(\.text).joined(), text)
+                Check.equal(pieces.filter { $0.text.contains("understanding") }.count, 1)
+            }
+            let emoji = String(repeating: "👩‍👩‍👧", count: 400)
+            Check.equal(Spelling.pieces(emoji).map(\.text).joined(), emoji)
+            Check.equal(Spelling.pieces(emoji).allSatisfy { !$0.text.contains("\u{FFFD}") }, true)
+            let token = String(repeating: "x", count: 2_500)
+            Check.equal(Spelling.pieces(token).map(\.from), [0, 1_000, 2_000])
+            Check.equal(Spelling.pieces("one two three", size: 5).map(\.text), ["one ", "two ", "three"])
+        }
     }
 }

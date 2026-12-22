@@ -1659,6 +1659,15 @@ export async function runSpelling(view, doc) {
   window.paneHost.applySettings({ checkSpelling: false });
   check("switching it off clears the marks", [], drawn());
 
+  window.paneHost.applySettings({ checkSpelling: true });
+  load(`${"x".repeat(60000)} teh end\n`);
+  await wait(650);
+  const started = performance.now();
+  answer("teh");
+  const took = performance.now() - started;
+  check("(262) a very long word before it costs nothing", "under 500 ms", took < 500 ? "under 500 ms" : `${Math.round(took)} ms`);
+  window.paneHost.applySettings({ checkSpelling: false });
+
   handlers.pane = real;
   return { checked, failures };
 }
@@ -1995,6 +2004,28 @@ export function runPasteHTML(view) {
   check("a script or a picture in it does nothing", "undefined 0", `${typeof window.pwned} ${performance.getEntriesByType("resource").length - loads}`);
   const odd = "# not a heading, 5 * 3, 1986. A year, <div>, a_b_c";
   check("no backslash is ever written", `**b** ${odd}`, paste("|", `<p><b>b</b> ${odd.replace("<", "&lt;")}</p>`).doc);
+
+  // (262) What a review found before 0.8.0.
+  const page = "<h2>Plan</h2><p>First.</p><p>Second.</p><table><tr><td>A</td><td>B</td></tr><tr><td>1</td><td>2</td></tr></table>";
+  const whole = "## Plan\n\nFirst.\n\nSecond.\n\n| A | B |\n| --- | --- |\n| 1 | 2 |";
+  check("(262) over a whole list, the page keeps its shape", whole, paste("|- old one\n- old two|", page).doc);
+  check("(262) over a whole quote too", whole, paste("|> old|", page).doc);
+  check("(262) a list over a whole item stays one list", "- a\n- x\n- y\n- c", paste("- a\n|- b|\n- c", "<ul><li>x</li><li>y</li></ul>").doc);
+  check("(262) a table's caption comes with it", "Results\n\n| A | B |\n| --- | --- |\n| 1 | 2 |",
+    paste("|", "<table><caption>Results</caption><tr><td>A</td><td>B</td></tr><tr><td>1</td><td>2</td></tr></table>").doc);
+  check("(262) a cell over two rows keeps the columns", "| Region | Year | Sales |\n| --- | --- | --- |\n| North | 2024 | 10 |\n|  | 2025 | 20 |\n| South | 2025 | 7 |",
+    paste("|", "<table><tr><th>Region</th><th>Year</th><th>Sales</th></tr><tr><td rowspan=2>North</td><td>2024</td><td>10</td></tr><tr><td>2025</td><td>20</td></tr><tr><td>South</td><td>2025</td><td>7</td></tr></table>").doc);
+  const yaml = "server:\n  port: 80\n  hosts:\n    - a";
+  check("(262) indented lines outside a code block paste as plain text", true, paste("|", `<p><b>Config</b></p><div style="white-space:pre-wrap">${yaml}</div>`, `Config\n\n${yaml}`).plain);
+  check("(262) and so does indented code a line at a time", true,
+    paste("|", '<p><b>def</b> f:</p><p><span style="font-family:Courier New;white-space:pre-wrap">    if x:</span></p>', "def f:\n    if x:").plain);
+  check("(262) an indented first line of prose does not", "**A** b\n\nIn this essay", paste("|", '<p><b>A</b> b</p><p><span style="white-space:pre-wrap">    In this essay</span></p>').doc);
+  check("(262) a list that starts at an item's own number", "5. five\n6. six", paste("|", "<ol><li value=5>five</li><li>six</li></ol>").doc);
+  check("(262) spaces before a line break go, and only those", "**a** b\nc  d", paste("|", '<p style="white-space:pre-wrap"><b>a</b> b  <br>c  d </p>').doc);
+  const started = performance.now();
+  paste("|", `<p><b>Log</b></p><p>${"a line of a log that says a little more \u00a0<br>".repeat(16000)}</p>`, "Log a line of a log that says a little more");
+  const took = performance.now() - started;
+  check("(262) sixteen thousand lines take no time", "under 1500 ms", took < 1500 ? "under 1500 ms" : `${Math.round(took)} ms`);
 
   return { checked, failures };
 }
