@@ -140,6 +140,26 @@ struct EditorRecovery {
         }
         print("✓ (233) draft adopted once and editable after recovery")
 
+        // (240) WebKit's own Reload empties the page. The next letter must not be saved as the note.
+        let page = pane.editor.webView
+        _ = page.reload()
+        try await Task.sleep(for: .milliseconds(700))
+        _ = try await page.evaluateJavaScript("""
+            \(view).dispatch({changes:{from:\(view).state.doc.length,insert:'?'}}); true
+            """)
+        try await waitFor("an edit after a reload keeps the note") {
+            let saved = try Data(contentsOf: draft)
+            require(saved != Data("?\n".utf8), "(240) a reload cost the note")
+            return saved == Data("draft!?\n".utf8)
+        }
+        // And if a page ever does start over, it is handed the note back.
+        pane.editor.call("loadNote", ["", "", 0, false])
+        _ = try await page.evaluateJavaScript("window.webkit.messageHandlers.pane.postMessage({type:'ready'}); true")
+        try await waitFor("(240) a page that starts over gets the note back") {
+            try await page.evaluateJavaScript("\(view)?.state.doc.toString() === 'draft!?'") as? Bool == true
+        }
+        print("✓ (240) a reload never costs a note")
+
         // (234) A parked pane must never change delivery for other windows.
         let originalCoalescing = NSEvent.isMouseCoalescingEnabled
         defer { NSEvent.isMouseCoalescingEnabled = originalCoalescing }

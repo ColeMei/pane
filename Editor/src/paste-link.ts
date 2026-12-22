@@ -44,15 +44,19 @@ function trimmedSingleLine(state: EditorState, from: number, to: number): { from
   return start < end ? { from: start, to: end } : null;
 }
 
-export function pasteLinkExtension(): Extension {
-  // Set when ⇧⌥⌘V (Paste and Match Style) is pressed so the paste that follows skips URL-to-link
-  // wrapping and lands as literal plain text (218).
-  let plainPasteUntil = 0;
+/** Set when a plain paste is on its way, so the paste that follows lands as literal text (218). */
+let plainPasteUntil = 0;
 
+/** ⇧⌥⌘V says this with its keydown; the right-click menu has no key, so Swift calls it (241). */
+export function nextPasteIsPlain(): void {
+  plainPasteUntil = Date.now() + 400;
+}
+
+export function pasteLinkExtension(): Extension {
   return EditorView.domEventHandlers({
     keydown(event) {
       if (event.metaKey && event.altKey && event.shiftKey && (event.code === "KeyV" || event.key.toLowerCase() === "v")) {
-        plainPasteUntil = Date.now() + 400;
+        nextPasteIsPlain();
       }
       return false;
     },

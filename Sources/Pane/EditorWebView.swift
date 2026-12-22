@@ -375,13 +375,29 @@ final class EditorWebView: NSView, WKNavigationDelegate {
         webView.loadFileURL(url, allowingReadAccessTo: url.deletingLastPathComponent())
     }
 
+    /// The page is loaded once and never navigates. A reload, or a file dropped on the title bar,
+    /// would replace the editor with an empty page while Swift still holds the note (240).
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor action: WKNavigationAction,
+        decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void
+    ) {
+        let ours = action.navigationType == .other
+            && action.request.url?.standardizedFileURL.path == Self.bundleURL()?.standardizedFileURL.path
+        decisionHandler(ours && !isReady ? .allow : .cancel)
+    }
+
     // MARK: - Outbound
 
-    func markReady() {
+    /// False when this page had already reported ready, which means it started over (240).
+    @discardableResult
+    func markReady() -> Bool {
+        let first = !isReady
         isReady = true
         let queued = pendingCalls
         pendingCalls.removeAll()
         for call in queued { evaluate(call) }
+        return first
     }
 
     /// Calls `window.paneHost.<method>(...)`.
@@ -588,6 +604,41 @@ final class EditorWebView: NSView, WKNavigationDelegate {
 /// class of fault at all — three runs with the unfocused precondition asserted said it was fine.
 private final class ClickThroughWebView: WKWebView {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    /// Pane's own short menu, built from WebKit's working items. Everything else goes, Reload first
+    /// (240, 241). macOS adds Ask Siri, AutoFill and Services after this.
+    override func willOpenMenu(_ menu: NSMenu, with event: NSEvent) {
+        super.willOpenMenu(menu, with: event)
+        func item(_ name: String) -> NSMenuItem? {
+            menu.items.first { $0.identifier?.rawValue == "WKMenuItemIdentifier\(name)" }
+        }
+        func own(_ title: String, _ action: Selector, like item: NSMenuItem?) -> NSMenuItem? {
+            guard let item else { return nil }
+            let made = NSMenuItem(title: title, action: action, keyEquivalent: "")
+            made.target = self
+            made.isEnabled = item.isEnabled
+            return made
+        }
+        // Cut is ours because WebKit's has no documented identifier to find it by.
+        let copy = item("Copy"), paste = item("Paste")
+        let groups = [
+            [own("Cut", #selector(NSText.cut(_:)), like: copy), copy, paste,
+             own("Paste as Plain Text", #selector(pastePlainFromMenu), like: paste)],
+            [item("LookUp"), item("Translate")],
+        ]
+        menu.removeAllItems()
+        for group in groups.map({ $0.compactMap { $0 } }) where !group.isEmpty {
+            if !menu.items.isEmpty { menu.addItem(.separator()) }
+            group.forEach(menu.addItem)
+        }
+    }
+
+    /// The page is told first, because a menu has no ⇧⌥⌘V keydown for it to see (218).
+    @objc private func pastePlainFromMenu() {
+        evaluateJavaScript("window.paneHost && window.paneHost.nextPasteIsPlain(); true") { [weak self] _, _ in
+            NSApp.sendAction(#selector(NSTextView.pasteAsPlainText(_:)), to: self, from: nil)
+        }
+    }
 }
 
 /// Holds the `WKScriptMessageHandler` conformance so the web view does not retain the view that owns

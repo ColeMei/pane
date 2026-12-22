@@ -1977,6 +1977,8 @@ extension PaneController: EditorWebViewDelegate {
     private func restoreEditor() {
         let caret = currentFilename.map { state.value.note($0).caretOffset } ?? lastReportedCaret
         let session = vault.currentSession
+        // Nothing the empty page reports counts as the note until it holds the note again (240).
+        editorSessionID = nil
         editor.call("loadNote", [currentFilename ?? "", bufferText, caret, isPinned]) { [weak self] in
             guard let self, self.vault.isCurrent(session) else { return }
             self.editorSessionID = session.id
@@ -1990,7 +1992,8 @@ extension PaneController: EditorWebViewDelegate {
     func editor(_ editor: EditorWebView, didReceive message: PaneMessage) {
         switch message {
         case .ready:
-            editor.markReady()
+            // A page that starts over is empty while Swift still holds the note: recover it (240).
+            if !editor.markReady() { editorProcessDidTerminate(editor) }
             applySettings()
             if benchPaintLogURL != nil {
                 editor.call("setBenchPaintEnabled", [true])

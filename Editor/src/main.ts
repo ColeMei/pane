@@ -64,7 +64,7 @@ import { openAbove, openAboveLeft, openBelow, openBelowRight } from "./keyboard/
 import { moveBlockDown, moveBlockUp, nothing, selectBlockEnd, selectBlockStart } from "./keyboard/move-block";
 import { shiftTab, tab } from "./keyboard/tab";
 import { caretBlankLineSlack, livePreview } from "./live-preview";
-import { pasteLinkExtension } from "./paste-link";
+import { nextPasteIsPlain, pasteLinkExtension } from "./paste-link";
 import { renumberOrderedLists } from "./renumber";
 import { paneDialect } from "./dialect";
 import { mountSwitcher, type NoteSummary } from "./switcher";
@@ -946,6 +946,12 @@ function toggleFormatBar(): void {
   reportDragRegions();
 }
 
+/* Only text has a right-click menu. Anywhere else WebKit offered Reload (240, 241). */
+document.addEventListener("contextmenu", (event) => {
+  const target = event.target as Element | null;
+  if (!target?.closest?.(".cm-content, input, textarea")) event.preventDefault();
+}, true);
+
 /* `mousedown`, and prevented: a click would blur the editor and decision 53 would redraw the note
  * under the pointer. Swapped here rather than after Swift's round trip, or the number lags the press
  * (decision 124). */
@@ -1221,6 +1227,9 @@ const host = {
     renderCount(text);
     scheduleContentHeight();
   },
+
+  /** Sent by the menu's Paste as Plain Text just before its paste (241). */
+  nextPasteIsPlain,
 
   /** Puts the caret in the editor without changing anything — what a summon does. */
   focusEditor(): void {

@@ -1210,7 +1210,7 @@ export async function run(view, bar, doc) {
   let checked = 0;
 
   for (const suite of [runUndo, runRenumber, runLayout, runBackspace, runTooltips, runListKinds,
-                       runFooterCount, runLinkOpening, runPasteLink, runMarkerSelection, runFindSurvives,
+                       runFooterCount, runLinkOpening, runPasteLink, runContextMenu, runMarkerSelection, runFindSurvives,
                        runCaretToggles]) {
     const result = await suite(view, doc, bar);
     checked += result.checked;
@@ -1715,5 +1715,36 @@ export function runPasteLink(view) {
     check("⇧⌥⌘V pastes raw URL over selection instead of wrapping (218)", "read https://example.com now", view.state.doc.toString());
   }
 
+  return { checked, failures };
+}
+
+/** Pane's own right-click menu: nowhere but text opens one, and its plain paste is plain — 241. */
+export function runContextMenu(view, doc) {
+  const failures = [];
+  let checked = 0;
+  const check = (name, want, got) => {
+    checked += 1;
+    if (got !== want) failures.push({ case: `context menu · ${name}`, want, got });
+  };
+  const suppressed = (target) => {
+    const event = new MouseEvent("contextmenu", { bubbles: true, cancelable: true });
+    target.dispatchEvent(event);
+    return event.defaultPrevented;
+  };
+  check("(241) the title bar opens no menu", true, suppressed(doc.querySelector(".pane__titlebar, #titlebar, .titlebar")));
+  check("(241) the word count opens no menu", true, suppressed(doc.getElementById("word-count")));
+  check("(241) the note opens one", false, suppressed(view.contentDOM));
+  check("(241) the find field opens one", false, suppressed(doc.querySelector(".find__input")));
+
+  const paste = (text) => {
+    view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: "read docs now" }, selection: { anchor: 5, head: 9 } });
+    const event = new Event("paste", { bubbles: true, cancelable: true });
+    Object.defineProperty(event, "clipboardData", { value: { getData: (type) => (type === "text/plain" ? text : "") } });
+    view.contentDOM.dispatchEvent(event);
+    return view.state.doc.toString();
+  };
+  window.paneHost.nextPasteIsPlain?.();
+  check("(241) Paste as Plain Text from the menu makes no link", "read https://a.com now", paste("https://a.com"));
+  check("(241) and only that one paste is plain", "read [docs](https://a.com) now", paste("https://a.com"));
   return { checked, failures };
 }
