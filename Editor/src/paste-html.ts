@@ -156,6 +156,8 @@ class Reader {
     const code = tag === "CODE" || tag === "KBD" || tag === "SAMP" || tag === "TT";
     set("code", code || null);
     const mono = MONOSPACE.test(style.fontFamily);
+    // A heading and a table's header are drawn bold already, whatever the page's own style says (263).
+    if (tag === "TH" || /^H[1-6]$/.test(tag)) marks.delete("strong");
     return {
       marks: [...marks],
       code: from.code || code || mono || tag === "PRE" || style.whiteSpace === "pre",
@@ -507,11 +509,23 @@ function insideConstruct(state: EditorState, pos: number): boolean {
 
 /** Every word of the plain text has to be in what is written, or the plain text is what is pasted. */
 function keepsEveryWord(plain: string, written: string): boolean {
-  const words = (text: string) => text.replace(/<\/?u>|[*~=`]/g, "").split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+  // Without its links first: a Chinese clause is one word here, and a link inside would split it (263).
+  const words = (text: string) => text.replace(/\]\((?:[^()\s]|\([^()\s]*\))*\)/g, "").replace(/<\/?u>|[*~=`[\]]/g, "").split(/[^\p{L}\p{N}]+/u).filter(Boolean);
   const have = new Set(words(written));
   const wanted = words(plain);
   const missing = wanted.filter((word) => !have.has(word) && !/^\d{1,3}$/.test(word)).length;
   return missing <= Math.max(1, wanted.length * 0.02);
+}
+
+/**
+ * A copy that ends in a list or a table arrives from WebKit whole, as a second `<html>` inside the
+ * empty shell of that list. The innermost one is what was copied (263).
+ */
+function copied(html: string): Document {
+  const parse = (text: string) => new DOMParser().parseFromString(text, "text/html");
+  const at = html.lastIndexOf("<html");
+  const nested = at > 0 && !/\S/.test(parse(html.slice(0, at)).body.textContent ?? "");
+  return parse(nested ? html.slice(at) : html);
 }
 
 export function htmlInsertion(state: EditorState, html: string, plain: string): Insertion | null {
@@ -520,7 +534,7 @@ export function htmlInsertion(state: EditorState, html: string, plain: string): 
   try {
     // A document with no window: nothing in it runs or loads, and none of its nodes reach the page.
     const reader = new Reader();
-    const blocks = reader.blocks(new DOMParser().parseFromString(html, "text/html").body, { marks: [], code: false, pre: false, heading: false, depth: 0 });
+    const blocks = reader.blocks(copied(html).body, { marks: [], code: false, pre: false, heading: false, depth: 0 });
     const formatted = blocks.some((b) => b.kind !== "text" || b.runs.some((run) => run.marks.length > 0));
     if (!reader.prose || !formatted || reader.indented) return null;
     const placed = place(state, from, to, blocks);

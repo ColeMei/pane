@@ -2022,6 +2022,18 @@ export function runPasteHTML(view) {
   check("(262) an indented first line of prose does not", "**A** b\n\nIn this essay", paste("|", '<p><b>A</b> b</p><p><span style="white-space:pre-wrap">    In this essay</span></p>').doc);
   check("(262) a list that starts at an item's own number", "5. five\n6. six", paste("|", "<ol><li value=5>five</li><li>six</li></ol>").doc);
   check("(262) spaces before a line break go, and only those", "**a** b\nc  d", paste("|", '<p style="white-space:pre-wrap"><b>a</b> b  <br>c  d </p>').doc);
+  // (263) What real pages copied from Chrome found.
+  const inside = (inner) => `<head><meta charset="UTF-8"></head><html><body><div class="navbox"><table><tbody><tr hidden="until-found"><td><ul><li><html><body>${inner}</body></html></li></ul></td></tr></tbody></table></div></body></html>`;
+  const ending = "<h2>History</h2><p>It <b>began</b>.</p><ul><li>one</li><li>two</li></ul>";
+  gives("(263) a copy ending in a list, which WebKit puts whole inside that list", inside(ending), "## History\n\nIt **began**.\n\n- one\n- two|");
+  gives("(263) …and inside another of the same", inside(inside(ending)), "## History\n\nIt **began**.\n\n- one\n- two|");
+  gives("(263) a page about <html> is read as it is", "<p>The <b>tag</b> <code>&lt;html&gt;</code></p><ul><li>x</li></ul>", "The **tag** `<html>`\n\n- x|");
+  gives("(263) a heading the page draws bold is a heading", '<h1 style="font-weight: 600;">Pane <span style="font-weight: 600;">app</span></h1><p>x</p>', "# Pane app\n\nx|");
+  gives("(263) and so is a table's header", '<table><tr><th style="font-weight: 600;">A</th><th style="font-weight: 600;">B</th></tr><tr><td>1</td><td style="font-weight: 600;">2</td></tr></table>', "| A | B |\n| --- | --- |\n| 1 | **2** ||");
+  gives("(263) Chinese with links in the middle of a sentence", '<h2>简介</h2><p>Markdown是一种<a href="https://e.com/a_(b)">轻量级</a><a href="https://e.com/c">标记语言</a>，创始人为<a href="https://e.com/d">约翰</a>。<sup><a href="https://e.com/#1">[1]</a></sup></p>',
+    "## 简介\n\nMarkdown是一种[轻量级](https://e.com/a_(b))[标记语言](https://e.com/c)，创始人为[约翰](https://e.com/d)。[[1]](https://e.com/#1)|");
+  gives("(263) a link on part of a word", '<p>Two <a href="https://e.com">note</a>s, un<a href="https://e.com">do</a>ne</p>', "Two [note](https://e.com)s, un[do](https://e.com)ne|");
+  alone("(263) a sentence that went missing beside a link is still noticed", "|", '<p><a href="https://e.com">你好</a>世界</p>', "你好世界，今天天气很好，我们去公园散步，然后回家");
   const started = performance.now();
   paste("|", `<p><b>Log</b></p><p>${"a line of a log that says a little more \u00a0<br>".repeat(16000)}</p>`, "Log a line of a log that says a little more");
   const took = performance.now() - started;
