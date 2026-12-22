@@ -174,7 +174,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     return self.pane.flushAndDrain(trigger: .noteSwitched)
                 },
                 onUpdateStatus: { [weak self] in self?.recordUpdateStatus($0) },
-                onInstallUpdate: { [weak self] in self?.installUpdate($0) }
+                onInstallUpdate: { [weak self] in self?.installUpdate($0) },
+                onPreview: { [weak self] in self?.pane?.previewStyle(width: $0, completion: $1) }
             ) { [weak self] url in
                 self?.switchVault(to: url) ?? false
             }

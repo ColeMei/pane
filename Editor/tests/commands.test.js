@@ -1310,7 +1310,7 @@ export async function run(view, bar, doc) {
 
   for (const suite of [runUndo, runRenumber, runLayout, runBackspace, runTooltips, runListKinds,
                        runFooterCount, runLinkOpening, runPasteLink, runContextMenu, runMarkerSelection, runFindSurvives,
-                       runCaretToggles, runSpelling, runPasteHTML]) {
+                       runCaretToggles, runSpelling, runPasteHTML, runPreviewStyle]) {
     const result = await suite(view, doc, bar);
     checked += result.checked;
     failures.push(...result.failures);
@@ -1843,6 +1843,36 @@ export function runLinkOpening(view, doc) {
   }
 
   handlers.pane = real;
+  return { checked, failures };
+}
+
+/** Decision 258: the note in Settings is laid out by the page, so it follows whatever the page does. */
+export function runPreviewStyle(view, doc) {
+  const failures = [];
+  let checked = 0;
+  const check = (name, want, got) => {
+    checked += 1;
+    if (JSON.stringify(got) !== JSON.stringify(want)) failures.push({ case: `preview · ${name}`, want: JSON.stringify(want), got: JSON.stringify(got) });
+  };
+  const before = doc.body.innerHTML.length;
+  const look = (settings) => {
+    window.paneHost.applySettings({ appearance: "light", accent: "#c98a1f", textSize: 15, themeCSS: "", ...settings });
+    return window.paneHost.previewStyle(460);
+  };
+  const plain = look({});
+  check("the five pieces of text", ["Trip to Kyoto", "Hotel near ", "the station", "Ask Dana about the budget", "Trains stop at midnight."], plain.texts.map((t) => t.text));
+  check("down the page in order", true, [0, 1, 3, 4].every((n, i, all) => i === 0 || plain.texts[n].y > plain.texts[all[i - 1]].y + 10));
+  check("body text at the size in Settings", 15, plain.texts[1].size);
+  check("a done task is struck through", [false, true], [plain.texts[1].strike, plain.texts[3].strike]);
+  check("bullet, box, tick and quote bar, all with a size", [4, true], [plain.shapes.length, plain.shapes.every((s) => s.w > 1 && s.h > 1)]);
+  check("the bullet is the accent", [201, 138, 31], plain.shapes[0].color.slice(0, 3).map((c) => Math.round(c * 255)));
+  check("another accent moves it", [82, 88, 201], look({ accent: "#5258c9" }).shapes[0].color.slice(0, 3).map((c) => Math.round(c * 255)));
+  check("the text size moves the text", 24, look({ textSize: 24 }).texts[1].size);
+  const dark = look({ appearance: "dark" });
+  check("dark is light text on a dark page", [true, true], [dark.texts[1].color[0] > 0.8, dark.background[0] < 0.2]);
+  check("a theme of one's own shows", ["Georgia", 21], ((s) => [s.texts[1].families[0], s.texts[1].size])(look({ themeCSS: ".cm-editor .cm-content { font-family: Georgia, serif; font-size: 21px; }" })));
+  look({});
+  check("nothing is left in the page", before, doc.body.innerHTML.length);
   return { checked, failures };
 }
 

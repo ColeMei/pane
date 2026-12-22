@@ -15,6 +15,10 @@ final class AppearanceSettingsViewController: NSViewController {
     private var swatches: [AccentSwatchButton] = []
     private var themePopUp: NSPopUpButton!
     private var sizeField: NSTextField!
+    private var stepper: NSStepper!
+    private var translucent: AccentSwitch!
+    /// The sample note, which shows what the rows under it do (258).
+    let preview = NotePreview()
 
     init(settings: SettingsStore) {
         self.settings = settings
@@ -28,21 +32,15 @@ final class AppearanceSettingsViewController: NSViewController {
     private static let appearances: [Settings.Appearance] = [.system, .light, .dark]
 
     override func loadView() {
-        let form = SettingsForm(labelWidth: 150)
-        let current = settings.value
+        let form = SettingsForm()
+        form.full(preview)
 
-        // ---- light / dark ------------------------------------------------------------------
-        appearanceControl = NSSegmentedControl(
-            labels: ["System", "Light", "Dark"],
-            trackingMode: .selectOne,
-            target: self,
-            action: #selector(appearanceChanged)
+        form.separator()
+        appearanceControl = SettingsForm.segments(
+            ["System", "Light", "Dark"], target: self, action: #selector(appearanceChanged)
         )
-        appearanceControl.selectedSegment =
-            Self.appearances.firstIndex(of: current.appearance) ?? 0
         form.row("Appearance", appearanceControl)
 
-        // ---- accent ------------------------------------------------------------------------
         swatches = Settings.accentOptions.map { option in
             let swatch = AccentSwatchButton(hex: option.hex, name: option.name)
             swatch.target = self
@@ -50,73 +48,37 @@ final class AppearanceSettingsViewController: NSViewController {
             return swatch
         }
         let swatchRow = NSStackView(views: swatches)
-        swatchRow.orientation = .horizontal
         swatchRow.spacing = 8
         form.row("Accent", swatchRow)
 
-        form.separator()
-
-        // ---- markdown theme ----------------------------------------------------------------
         themePopUp = SettingsForm.popUp([], target: self, action: #selector(themeChanged))
-        // No ellipsis: it opens the folder in the Finder and that is the whole action. An ellipsis
-        // promises that something will be asked of you before the command completes — a name, a
-        // file, a choice you can still back out of — and nothing is asked here. Every other one in
-        // Pane earns it: Browse Notes… and Actions… ask which, Rename File… asks for a name,
-        // Export… and Choose Folder… put up a panel, and Settings… is Apple's own convention.
-        let openThemes = NSButton(
-            title: "Open Themes Folder", target: self, action: #selector(openThemesFolder)
-        )
+        let openThemes = NSButton(title: "Open Folder", target: self, action: #selector(openThemesFolder))
         openThemes.isBordered = false
-        openThemes.contentTintColor = .controlAccentColor
+        openThemes.contentTintColor = .secondaryLabelColor
         openThemes.font = .systemFont(ofSize: 12)
+        openThemes.setAccessibilityLabel("Open Themes Folder")
+        form.row("Theme", openThemes, themePopUp)
 
-        // Dropdown, then the sentence explaining what a theme is, then the way to add one — frame
-        // 3b's order, and the order the question actually arrives in.
-        let themeNote = NSTextField(
-            wrappingLabelWithString:
-                "CSS files in the themes folder appear here."
-        )
-        themeNote.font = .systemFont(ofSize: 11)
-        themeNote.textColor = .secondaryLabelColor
-        themeNote.preferredMaxLayoutWidth = 280
-        themeNote.setContentCompressionResistancePriority(.required, for: .vertical)
-
-        form.row("Markdown theme", stacked: [themePopUp, themeNote, openThemes])
-
-        form.separator()
-
-        // ---- text size ---------------------------------------------------------------------
-        let stepper = NSStepper()
-        stepper.minValue = 10
-        stepper.maxValue = 32
+        stepper = NSStepper()
+        stepper.minValue = Settings.textSizeRange.lowerBound
+        stepper.maxValue = Settings.textSizeRange.upperBound
         stepper.increment = 1
         stepper.valueWraps = false
-        stepper.integerValue = Int(current.textSize)
         stepper.target = self
         stepper.action = #selector(textSizeChanged)
-
-        sizeField = NSTextField(labelWithString: "\(Int(current.textSize)) px")
-        sizeField.font = .systemFont(ofSize: 13)
+        sizeField = NSTextField(labelWithString: "")
+        sizeField.font = .monospacedDigitSystemFont(ofSize: 13, weight: .regular)
         sizeField.alignment = .right
         sizeField.widthAnchor.constraint(equalToConstant: 44).isActive = true
+        form.row("Text size", SettingsForm.note("⌘+  ⌘−"), sizeField, stepper)
 
-        let sizeRow = NSStackView(views: [
-            sizeField, stepper, SettingsForm.note("⌘= / ⌘− / ⌘0 in any pane"),
-        ])
-        sizeRow.orientation = .horizontal
-        sizeRow.spacing = 8
-        form.row("Text size", sizeRow)
-
-        // ---- material ----------------------------------------------------------------------
-        let translucent = SettingsForm.checkbox(
-            "Translucent panes", target: self, action: #selector(translucentChanged)
-        )
-        translucent.state = current.translucentPanes ? .on : .off
-        form.row("Material", translucent)
+        translucent = form.toggle("Translucent") { [weak self] on in
+            self?.settings.update { $0.translucentPanes = on }
+        }
 
         view = form.makeContentView()
         reloadThemes()
-        refresh(current)
+        refresh(settings.value)
     }
 
     override func viewWillAppear() {
@@ -131,10 +93,15 @@ final class AppearanceSettingsViewController: NSViewController {
     }
 
     private func refresh(_ current: Settings) {
-        appearanceControl?.selectedSegment = Self.appearances.firstIndex(of: current.appearance) ?? 0
+        guard let appearanceControl else { return }
+        appearanceControl.selectedSegment = Self.appearances.firstIndex(of: current.appearance) ?? 0
         for swatch in swatches { swatch.isChosen = swatch.hex == current.accent }
-        sizeField?.stringValue = "\(Int(current.textSize)) px"
+        // The stepper as well: ⌘+ in the pane moved the size and the next click here jumped back.
+        stepper.doubleValue = current.textSize
+        sizeField.stringValue = "\(Int(current.textSize)) pt"
+        translucent.isOn = current.translucentPanes
         selectTheme(current.markdownTheme)
+        if view.window?.isVisible == true { preview.reload() }
     }
 
     // MARK: - Themes
@@ -190,10 +157,6 @@ final class AppearanceSettingsViewController: NSViewController {
 
     @objc private func textSizeChanged(_ sender: NSStepper) {
         settings.update { $0.textSize = Double(sender.integerValue) }
-    }
-
-    @objc private func translucentChanged(_ sender: NSButton) {
-        settings.update { $0.translucentPanes = sender.state == .on }
     }
 }
 

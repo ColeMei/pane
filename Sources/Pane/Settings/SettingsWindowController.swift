@@ -30,6 +30,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         onWillMoveNotes: @escaping () -> VaultLifecycle.DrainOutcome,
         onUpdateStatus: @escaping (ReleaseCheck.Status) -> Void,
         onInstallUpdate: @escaping (String) -> Void,
+        onPreview: @escaping (CGFloat, @escaping (NotePreviewStyle?) -> Void) -> Void,
         onVaultChanged: @escaping (URL) -> Bool
     ) {
         self.settings = settings
@@ -38,6 +39,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         appearance = AppearanceSettingsViewController(settings: settings)
         shortcuts = ShortcutsSettingsViewController(settings: settings)
         about = AboutSettingsViewController()
+        AccentSwitch.accent = NSColor(hex: settings.value.accent) ?? .controlAccentColor
+        appearance.preview.ask = onPreview
         storage.activeVaultURL = activeVaultURL
         storage.onWillMoveNotes = onWillMoveNotes
         storage.onVaultChanged = onVaultChanged
@@ -85,11 +88,11 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         // window wants the toolbar to occupy its own band, which is the default.
         window.styleMask = [.titled, .closable]
         window.toolbarStyle = .preference
-        window.title = "Pane Settings"
         window.isReleasedWhenClosed = false
         window.center()
 
         super.init(window: window)
+        nameWindow()
         window.delegate = self
     }
 
@@ -106,8 +109,18 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         // the pane with its first rows covered. See `PanePanel.stepAside`.
         PanePanel.stepAside()
         NSApp.activate(ignoringOtherApps: true)
+        nameWindow()
         showWindow(nil)
         window?.makeKeyAndOrderFront(nil)
+    }
+
+    /// The window is named for its tab, as a tab change already names it. Before the first one it said
+    /// "Pane Settings" (258).
+    private func nameWindow() {
+        guard let tabs = window?.contentViewController as? NSTabViewController,
+            tabs.tabViewItems.indices.contains(tabs.selectedTabViewItemIndex)
+        else { return }
+        window?.title = tabs.tabViewItems[tabs.selectedTabViewItemIndex].label
     }
 
     /// And the pane goes back to floating the moment this window is gone.
@@ -118,6 +131,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     /// Pushes a change into every tab, so a value edited on one tab — or in `settings.json` while
     /// this window is open — is not stale on the others.
     func settingsChanged(_ new: Settings) {
+        AccentSwitch.accent = NSColor(hex: new.accent) ?? .controlAccentColor
         general.settingsChanged(new)
         storage.settingsChanged(new)
         appearance.settingsChanged(new)

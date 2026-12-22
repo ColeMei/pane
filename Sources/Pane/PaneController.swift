@@ -1893,6 +1893,14 @@ final class PaneController: NSObject {
 
     // MARK: - Settings
 
+    /// How the sample note in Settings looks in this pane, asked of the page that draws the real ones (258).
+    func previewStyle(width: CGFloat, completion: @escaping (NotePreviewStyle?) -> Void) {
+        editor.webView.evaluateJavaScript("JSON.stringify(window.paneHost.previewStyle(\(Double(width))))") { result, _ in
+            let data = (result as? String).map { Data($0.utf8) }
+            completion(data.flatMap { try? JSONDecoder().decode(NotePreviewStyle.self, from: $0) })
+        }
+    }
+
     func applySettings() {
         editor.isTranslucent = settings.value.translucentPanes
         panel.showsOnEverySpace = settings.value.showOnEverySpace

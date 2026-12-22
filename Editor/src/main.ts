@@ -65,6 +65,7 @@ import { moveBlockDown, moveBlockUp, nothing, selectBlockEnd, selectBlockStart }
 import { shiftTab, tab } from "./keyboard/tab";
 import { accentText } from "./accent";
 import { spelling } from "./spelling";
+import { previewStyle } from "./preview-style";
 import { caretBlankLineSlack, livePreview } from "./live-preview";
 import { forgetHistories, historyFor, keepHistory } from "./note-history";
 import { nextPasteIsPlain, pasteLinkExtension } from "./paste-link";
@@ -1281,6 +1282,9 @@ const host = {
   recheckSpelling(): void {
     spell.recheck();
   },
+
+  /** The sample note in Settings, laid out as this page would (258). */
+  previewStyle: (width: number) => previewStyle(view.dom, width),
 
   /** Sent by the menu's Paste as Plain Text just before its paste (241). */
   nextPasteIsPlain,

@@ -3,7 +3,7 @@ import PaneKit
 
 /// Design frame 3a — the Storage tab.
 ///
-/// Decision 21 is the load-bearing part: **the Sync radio picks where the vault lives, not a
+/// Decision 21 is the load-bearing part: **"Keep notes on" picks where the vault lives, not a
 /// protocol.** Off, iCloud Drive and the dimmed Peer-to-peer are all folder locations, and decision 7
 /// survives intact — no server, no account, no sync code ships behind any of them. The radio exists
 /// so that a future engine is one more row rather than a redesign.
@@ -32,9 +32,8 @@ final class StorageSettingsViewController: NSViewController {
     private var currentVaultURL: URL { activeVaultURL?() ?? settings.value.vaultURL }
 
     private var pathField: NSTextField!
-    private var offRadio: NSButton!
-    private var iCloudRadio: NSButton!
-    private var syncNote: NSTextField!
+    private var place: NSSegmentedControl!
+    private var retention: NSPopUpButton!
 
     init(settings: SettingsStore) {
         self.settings = settings
@@ -59,63 +58,25 @@ final class StorageSettingsViewController: NSViewController {
         URL(fileURLWithPath: (BuildProfile.current.iCloudVaultPath as NSString).expandingTildeInPath)
     }
 
-    static func isInICloudDrive(_ url: URL) -> Bool {
-        url.standardizedFileURL.path.contains("/Library/Mobile Documents/com~apple~CloudDocs/")
-    }
-
     override func loadView() {
-        let form = SettingsForm(labelWidth: 150)
-        let current = settings.value
+        let form = SettingsForm()
 
-        // ---- location ----------------------------------------------------------------------
-        pathField = SettingsForm.pathField(current.vaultPath)
-        let change = SettingsForm.push("Change…", target: self, action: #selector(chooseFolder))
-        let folderRow = NSStackView(views: [pathField, change])
-        folderRow.orientation = .horizontal
-        folderRow.spacing = 8
-        // Fixed rather than a minimum: the label column is 150 and the tab is 540, so a field free to
-        // grow pushes Change… past the window edge and drags every other row's alignment with it.
+        pathField = SettingsForm.pathField("")
         pathField.widthAnchor.constraint(equalToConstant: 216).isActive = true
-        form.row("Notes folder", folderRow)
-
-        form.row("Format", SettingsForm.note("Markdown (.md)"))
-
-        form.separator()
-
-        // ---- sync --------------------------------------------------------------------------
-        offRadio = SettingsForm.radio(
-            "Off — this Mac only", target: self, action: #selector(syncChanged), tag: 0
-        )
-        iCloudRadio = SettingsForm.radio(
-            "iCloud Drive", target: self, action: #selector(syncChanged), tag: 1
-        )
-
-        syncNote = NSTextField(labelWithString: "")
-        syncNote.font = .systemFont(ofSize: 11)
-        syncNote.textColor = .secondaryLabelColor
-
-        let peer = SettingsForm.radio(
-            "Peer-to-peer     SOON", target: self, action: #selector(syncChanged), tag: 2
-        )
-        peer.isEnabled = false
-
-        form.row("Sync", stacked: [offRadio, iCloudRadio, syncNote, peer])
+        let change = SettingsForm.push("Change…", target: self, action: #selector(chooseFolder))
+        form.row("Notes folder", pathField, change)
+        change.setAccessibilityLabel("Change notes folder")
+        place = SettingsForm.segments(["This Mac only", "iCloud Drive"], target: self, action: #selector(placeChanged))
+        form.row("Keep notes on", place)
 
         form.separator()
-
-        // ---- recently deleted --------------------------------------------------------------
-        let retention = SettingsForm.popUp(
-            Settings.recentlyDeletedOptions.map { "Keep \($0) days" },
-            target: self,
-            action: #selector(retentionChanged)
+        retention = SettingsForm.popUp(
+            Settings.recentlyDeletedOptions.map { "\($0) days" }, target: self, action: #selector(retentionChanged)
         )
-        retention.selectItem(
-            at: Settings.recentlyDeletedOptions.firstIndex(of: current.recentlyDeletedDays) ?? 1
-        )
-        form.row("Recently Deleted", retention)
+        form.row("Keep deleted notes for", retention)
 
         view = form.makeContentView()
-        refresh(current)
+        refresh(settings.value)
     }
 
     func settingsChanged(_ new: Settings) {
@@ -123,18 +84,14 @@ final class StorageSettingsViewController: NSViewController {
     }
 
     private func refresh(_ current: Settings) {
+        guard let place else { return }
         let url = currentVaultURL
-        pathField?.stringValue = Self.tildified(url)
-        let iCloud = Self.isInICloudDrive(url)
-        offRadio?.state = iCloud ? .off : .on
-        iCloudRadio?.state = iCloud ? .on : .off
-        syncNote?.stringValue = iCloud
-            ? "Synced by iCloud Drive."
-            : ""
-        syncNote?.isHidden = !iCloud
+        pathField.stringValue = Self.tildified(url)
+        place.selectedSegment = Self.places.firstIndex(of: NotesPlace(of: url)) ?? 0
+        retention.selectItem(at: Settings.recentlyDeletedOptions.firstIndex(of: current.recentlyDeletedDays) ?? 1)
     }
 
-    // MARK: - Actions
+    private static let places: [NotesPlace] = [.thisMac, .iCloudDrive]
 
     @objc private func retentionChanged(_ sender: NSPopUpButton) {
         let days = Settings.recentlyDeletedOptions[sender.indexOfSelectedItem]
@@ -153,12 +110,14 @@ final class StorageSettingsViewController: NSViewController {
 
         guard PanePanel.steppingAside({ panel.runModal() }) == .OK, let chosen = panel.url else { return }
         // Picking a folder by hand is a statement about where the notes already are, so nothing
-        // moves — unlike the Sync radio, which is a statement about where they should be.
+        // moves — unlike "Keep notes on", which is a statement about where they should be.
         adopt(chosen, movingNotes: false)
     }
 
-    @objc private func syncChanged(_ sender: NSButton) {
-        let destination = sender.tag == 1 ? Self.iCloudDriveVault
+    @objc private func placeChanged(_ sender: NSSegmentedControl) {
+        // Pressing the side already chosen is not a move, even from a folder of the user's own (258).
+        guard let chosen = NotesPlace.move(from: currentVaultURL, pressing: Self.places[sender.selectedSegment]) else { return }
+        let destination = chosen == .iCloudDrive ? Self.iCloudDriveVault
             : URL(fileURLWithPath: (Settings.defaultVaultPath as NSString).expandingTildeInPath)
         let source = currentVaultURL
 
@@ -169,7 +128,7 @@ final class StorageSettingsViewController: NSViewController {
         // Decision 76, reaching the one modal it had not. This ran to three paragraphs, and the
         // third — "Nothing about this turns on a sync service. It only chooses which folder the
         // notes live in…" — was decision 21's *argument*, which belongs in the brief rather than in
-        // front of somebody who has just clicked a radio button. The first paragraph restated the
+        // front of somebody who has just pressed a button. The first paragraph restated the
         // title. What decision 30 actually requires is the source, the destination and the count,
         // and all three survive in one sentence each.
         let alert = NSAlert()
@@ -177,7 +136,7 @@ final class StorageSettingsViewController: NSViewController {
         //
         // Only one of the two paths is spelled out, and it is the **source** — because that is the
         // one notes can be left behind in, and therefore the one you would have to go and find. The
-        // destination is named in the title and was just chosen in a radio or an open panel. Spelled
+        // destination is named in the title and was just chosen here or an open panel. Spelled
         // out, `~/Library/Mobile Documents/com~apple~CloudDocs/Pane` took six of the alert's lines
         // on its own, which is most of what "too much to read" meant.
         alert.informativeText = noteCount == 0
@@ -198,7 +157,7 @@ final class StorageSettingsViewController: NSViewController {
         let response = PanePanel.steppingAside { alert.runModal() }
         let cancel: NSApplication.ModalResponse = noteCount > 0 ? .alertThirdButtonReturn : .alertSecondButtonReturn
         guard response != cancel else {
-            refresh(settings.value)  // put the radio back where it was
+            refresh(settings.value)  // put the control back where it was
             return
         }
 
@@ -272,7 +231,7 @@ final class StorageSettingsViewController: NSViewController {
     }
 
     private static func short(_ url: URL) -> String {
-        isInICloudDrive(url) ? "iCloud Drive" : url.lastPathComponent
+        NotesPlace(of: url) == .iCloudDrive ? "iCloud Drive" : url.lastPathComponent
     }
 
     /// A path a person can read in a sentence. `/Users/colemei/Pane` is four words of noise before
