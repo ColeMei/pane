@@ -31,7 +31,7 @@ final class MenuBarController: NSObject {
 
         if let button = item.button {
             button.image = Self.statusImage
-            button.toolTip = "Pane — \(hotkey.displayString)"
+            // No tooltip: one was left on screen after the icon had gone (238).
             button.target = self
             button.action = #selector(clicked)
             // Both buttons, or the action fires on the left one only and a right-click does nothing
