@@ -224,7 +224,7 @@ body {
  * The footer's box never moves either way — it feeds `reportContentHeight` (decision 41). */
 .pane:not([data-hover]) .pane__title,
 .pane:not([data-hover]) .pane__words {
-  color: var(--text-faint);
+  color: var(--text-resting);
 }
 
 /* The pin never fades, unlike the buttons.
@@ -281,7 +281,7 @@ body {
   text-align: center;
   font-size: var(--size-footer);
   font-weight: 500;
-  color: var(--text-quaternary);
+  color: var(--text-tertiary);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -468,12 +468,16 @@ body {
   flex: 1;
   min-height: 0;
   overflow: hidden;
-  -webkit-mask-image: linear-gradient(
+  /* The top stop follows the scroll, so a line leaves under the title bar instead of being cut (254). */
+  --note-mask: linear-gradient(
     to bottom,
+    transparent 0,
+    #000 var(--scroll-fade, 0px),
     #000 calc(100% - var(--fade-height)),
     transparent 100%
   );
-  mask-image: linear-gradient(to bottom, #000 calc(100% - var(--fade-height)), transparent 100%);
+  -webkit-mask-image: var(--note-mask);
+  mask-image: var(--note-mask);
 }
 
 .pane__scroll {
@@ -504,7 +508,7 @@ body {
   height: var(--footer-height);
   padding: 0 var(--titlebar-padding-x);
   border-top: 1px solid var(--separator);
-  color: var(--text-quaternary);
+  color: var(--text-tertiary);
   font-size: var(--size-footer);
 }
 

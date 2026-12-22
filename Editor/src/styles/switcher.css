@@ -200,7 +200,7 @@
   border-radius: var(--radius-chip);
   font-size: var(--size-badge);
   font-weight: 600;
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 /* Pin and delete, attached only to the selected row and pushed to the right edge. */

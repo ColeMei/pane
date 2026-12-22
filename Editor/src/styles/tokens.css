@@ -18,6 +18,11 @@
    * The design offers four: #c98a1f, #5b67d8, #2f9e8f, #6e7480. The picker is deferred with Settings.
    */
   --accent: #c98a1f;
+  /* The accent as words: a link, the CURRENT badge. `accent.ts` darkens or lightens it to 4.5:1 and sets
+   * the two, and the appearance picks one (253). */
+  --accent-text-light: var(--accent);
+  --accent-text-dark: var(--accent);
+  --accent-text: var(--accent-text-light);
 
   /* ---- Material -----------------------------------------------------------------------------
    * Vibrancy on by default. Turning it off swaps blur for a flat opaque background, exactly as the
@@ -83,6 +88,7 @@
   --text-secondary: #3a3a3e;  /* form labels, code, quieter body */
   --text-tertiary: #6e6e73;   /* annotations, inactive tab labels */
   --text-quaternary: #86868b; /* word count, meta lines, icon buttons at rest */
+  --text-resting: #79797f;    /* the title and the count while the pointer is elsewhere, 3:1 (253) */
   --text-faint: #a0a0a6;      /* placeholders, group headers, footer hints */
   /* Bold text. Identical to primary in light; the design brightens it in dark so weight still reads. */
   --text-strong: #1d1d1f;
@@ -261,6 +267,8 @@
     --text-secondary: #d4d4d8;
     --text-tertiary: #98989f;
     --text-quaternary: #98989f;
+    --accent-text: var(--accent-text-dark);
+    --text-resting: #8e8e95;
     --text-faint: #77777d;
     --text-strong: #f0f0f2;
 
@@ -303,6 +311,8 @@
   --text-secondary: #d4d4d8;
   --text-tertiary: #98989f;
   --text-quaternary: #98989f;
+  --accent-text: var(--accent-text-dark);
+  --text-resting: #8e8e95;
   --text-faint: #77777d;
   --text-strong: #f0f0f2;
 

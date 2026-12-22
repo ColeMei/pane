@@ -549,6 +549,64 @@ export function runLayout(view, doc) {
       getComputedStyle(lineEl(1)).paddingLeft);
   }
 
+  // (253) Words in the accent can be read, and nothing but words changes.
+  const colour = (el) => getComputedStyle(el).color;
+  const lum = (css) => {
+    const [r, g, b] = css.match(/[\d.]+/g).slice(0, 3).map((v) => (v / 255 <= 0.04045 ? v / 255 / 12.92 : ((v / 255 + 0.055) / 1.055) ** 2.4));
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const ratio = (a, b) => { const [hi, lo] = [lum(a), lum(b)].sort((p, q) => q - p); return (hi + 0.05) / (lo + 0.05); };
+  view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: "- [words](https://example.com)\n\nend\n" } });
+  view.dispatch({ selection: { anchor: view.state.doc.length } });
+  for (const [mode, ground] of [["light", "rgb(215, 215, 217)"], ["dark", "rgb(66, 66, 68)"]]) {
+    for (const accent of ["#c98a1f", "#5b67d8", "#2f9e8f", "#6e7480"]) {
+      window.paneHost.applySettings({ appearance: mode, accent });
+      const link = colour(doc.querySelector(".pane-link"));
+      check(`(253) ${accent} as a link on a ${mode} pane reaches 4.5:1`, true, ratio(link, ground) >= 4.45);
+      const [r, g, b] = [1, 3, 5].map((at) => Number.parseInt(accent.slice(at, at + 2), 16));
+      check(`(253) …and the bullet keeps ${accent} itself`, `rgb(${r}, ${g}, ${b})`, colour(doc.querySelector(".pane-list-marker")));
+    }
+    const pane = doc.querySelector(".pane"), title = doc.querySelector(".pane__title");
+    const hovering = pane.hasAttribute("data-hover");
+    title.style.transition = "none";
+    pane.removeAttribute("data-hover");
+    const resting = colour(title);
+    pane.setAttribute("data-hover", "");
+    const hovered = colour(title);
+    pane.toggleAttribute("data-hover", hovering);
+    title.style.transition = "";
+    check(`(253) the resting title reaches 3:1 on a ${mode} pane`, true, ratio(resting, ground) >= 2.95);
+    check(`(253) …and is still quieter than under the pointer`, true, ratio(hovered, ground) > ratio(resting, ground));
+  }
+  window.paneHost.applySettings({ appearance: "system", accent: "#c98a1f" });
+
+  // (254) The top of a scrolled note fades under the title bar, and the caret never rests in it.
+  {
+    const content = doc.querySelector(".pane__content");
+    const depth = () => content.style.getPropertyValue("--scroll-fade") || "0px";
+    const scrollTo = (y) => { view.scrollDOM.scrollTop = y; view.scrollDOM.dispatchEvent(new Event("scroll")); view.measure(); };
+    view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: Array.from({ length: 120 }, (_, k) => `line ${k}`).join("\n\n") } });
+    view.measure();
+    scrollTo(0);
+    check("(254) at the top of a note nothing fades", "0px", depth());
+    scrollTo(5);
+    check("(254) it grows with the first pixels of scroll", "5px", depth());
+    scrollTo(400);
+    check("(254) and stops at its full depth", "16px", depth());
+    check("(254) the mask uses it", true, /transparent|rgba\(0, 0, 0, 0\)/.test(getComputedStyle(content).webkitMaskImage.split("%")[0]) && getComputedStyle(content).webkitMaskImage.includes("16px"));
+    let nearest = Infinity;
+    view.dispatch({ selection: { anchor: view.state.doc.line(61).from }, scrollIntoView: true });
+    view.measure();
+    for (let n = 59; n > 21; n -= 2) {
+      view.dispatch({ selection: { anchor: view.state.doc.line(n).from }, scrollIntoView: true });
+      view.measure();
+      nearest = Math.min(nearest, view.coordsAtPos(view.state.selection.main.head).top - content.getBoundingClientRect().top);
+    }
+    check("(254) moving the caret up never puts it in the fade", true, nearest >= 16);
+    scrollTo(0);
+    check("(254) back at the top it is gone", "0px", depth());
+  }
+
   return { checked, failures };
 }
 

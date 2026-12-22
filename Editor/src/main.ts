@@ -63,6 +63,7 @@ import { deleteOverMarks, keepPairs, moveOverSeams } from "./keyboard/pairs";
 import { openAbove, openAboveLeft, openBelow, openBelowRight } from "./keyboard/fence-exit";
 import { moveBlockDown, moveBlockUp, nothing, selectBlockEnd, selectBlockStart } from "./keyboard/move-block";
 import { shiftTab, tab } from "./keyboard/tab";
+import { accentText } from "./accent";
 import { caretBlankLineSlack, livePreview } from "./live-preview";
 import { forgetHistories, historyFor, keepHistory } from "./note-history";
 import { nextPasteIsPlain, pasteLinkExtension } from "./paste-link";
@@ -192,6 +193,9 @@ document.head.appendChild(themeStyleEl);
 let applyingRemoteEdit = false;
 
 let currentFilename: string | null = null;
+
+/** How deep a scrolled note fades under the title bar, and so how far down the caret has to stay (254). */
+const SCROLL_FADE = 16;
 
 const editorTheme = EditorView.theme({
   "&": { height: "100%" },
@@ -779,6 +783,7 @@ function baseExtensions(): Extension[] {
     markdownLanguage.data.of({ closeBrackets: { brackets: ["(", "[", "`"] } }),
     closeBrackets(),
 
+    EditorView.scrollMargins.of(() => ({ top: SCROLL_FADE })),
     livePreview((target) => send({ type: "openLink", target })),
     // Where the caret may rest: past every block marker, never on a break, a fence line or a
     // rule — one filter for every way a caret arrives (146, 151).
@@ -922,6 +927,17 @@ const view = new EditorView({
   state: EditorState.create({ doc: "", extensions: baseExtensions() }),
   parent: editorHost,
 });
+
+// The fade grows with the first pixels of scroll rather than appearing, and is written only when it
+// changes: past the first line a scroll costs nothing (254).
+const contentEl = paneEl.querySelector<HTMLElement>(".pane__content")!;
+let scrollFade = 0;
+view.scrollDOM.addEventListener("scroll", () => {
+  const depth = Math.max(0, Math.min(SCROLL_FADE, Math.round(view.scrollDOM.scrollTop)));
+  if (depth === scrollFade) return;
+  scrollFade = depth;
+  contentEl.style.setProperty("--scroll-fade", `${depth}px`);
+}, { passive: true });
 
 // Scratch-only in-page keystroke timing for the 1 MiB typing bench (PLAN-0.8.0 §7).
 // Inactive unless `setBenchPaintEnabled(true)` is called by the bench harness.
@@ -1314,6 +1330,12 @@ const host = {
     // here is that it goes last in the cascade, after tokens/pane/markdown, so a theme can override
     // any token without !important and without knowing the stylesheet order.
     if (settings.themeCSS !== undefined) themeStyleEl.textContent = settings.themeCSS;
+
+    // Read off the editor, so a theme's own accent is the one its links follow (253).
+    const accent = getComputedStyle(view.dom).getPropertyValue("--accent");
+    for (const mode of ["light", "dark"] as const) {
+      root.style.setProperty(`--accent-text-${mode}`, accentText(accent, mode) ?? "var(--accent)");
+    }
 
     if (settings.footerCount === "words" || settings.footerCount === "characters") {
       footerCount = settings.footerCount;
