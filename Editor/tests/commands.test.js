@@ -1392,6 +1392,61 @@ export function runFindSurvives(view, doc) {
   check("and the deletion happened", "one  here\n", view.state.doc.toString());
   closeFind();
 
+  // (239) Replace writes only over text that matches now, never over where a match used to be.
+  const count = () => doc.querySelector(".find__count").textContent;
+  const text = () => view.state.doc.toString();
+  const replaceWith = (value, all = false) => {
+    doc.querySelector("[data-replace-input]").value = value;
+    doc.querySelector(all ? "[data-replace-all]" : "[data-replace-one]")
+      .dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+  };
+  const staged = (note, query) => {
+    window.paneHost.loadNote("c.md", note, 0, false);
+    openFind(query);
+  };
+
+  staged("one pass here\n", "pass");
+  window.paneHost.loadNote("d.md", "other text, pass here\n", 0, false);
+  check("(239) after a note switch the bar counts the new note", "1 of 1", count());
+  replaceWith("X");
+  check("(239) and Replace changes only the match in it", "other text, X here\n", text());
+  closeFind();
+
+  staged("one pass here\n", "pass");
+  window.paneHost.loadNote("d.md", "nothing to find\n", 0, false);
+  check("(239) a new note without the word says so", "no matches", count());
+  replaceWith("X");
+  check("(239) and Replace leaves it byte for byte", "nothing to find\n", text());
+  closeFind();
+
+  staged("one pass here\n", "pass");
+  view.dispatch({ changes: { from: 4, insert: "Q" } });
+  replaceWith("X");
+  check("(239) a character typed right before a match survives Replace", "one QX here\n", text());
+  closeFind();
+
+  staged("one pass here\n", "pass");
+  view.dispatch({ changes: { from: 8, insert: "Q" } });
+  replaceWith("X");
+  check("(239) a character typed right after a match survives Replace", "one XQ here\n", text());
+  closeFind();
+
+  staged("one pass here\n", "pass");
+  view.dispatch({ changes: { from: 6, insert: "Q" } });
+  replaceWith("X");
+  check("(239) a match broken by typing is not replaced", "one paQss here\n", text());
+  closeFind();
+
+  // İ lowercases to two code units, so offsets found in lowercased text run ahead of the note.
+  staged("\u0130\u0130 foo bar\n", "foo");
+  replaceWith("X");
+  check("(239) a letter that grows in lowercase does not shift Replace", "\u0130\u0130 X bar\n", text());
+  closeFind();
+  staged("\u0130\u0130 foo bar\n", "foo");
+  replaceWith("X", true);
+  check("(239) nor Replace all", "\u0130\u0130 X bar\n", text());
+  closeFind();
+
   handlers.pane = real;
   return { checked, failures };
 }

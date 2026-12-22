@@ -33,6 +33,9 @@ interface FindState {
 
 const setFind = StateEffect.define<FindState | null>();
 
+/** Sent with a whole-note load: no match may be mapped from one note onto the next (239). */
+export const forgetMatches = setFind.of(null);
+
 const matchMark = Decoration.mark({ class: "cm-find-match" });
 const currentMark = Decoration.mark({ class: "cm-find-match cm-find-current" });
 
@@ -58,9 +61,10 @@ const findField = StateField.define<FindState | null>({
       // mark — out of whatever dispatch did it, which for a note switch left the write model deaf
       // (164). So a match that is gone is dropped, and `current` stays on the same match or falls
       // back to the one before it.
+      // Both ends map inwards, so text typed against a match never becomes part of it (239).
       const mapped = value.matches.map((m) => ({
-        from: tr.changes.mapPos(m.from),
-        to: tr.changes.mapPos(m.to, 1),
+        from: tr.changes.mapPos(m.from, 1),
+        to: tr.changes.mapPos(m.to, -1),
       }));
       const matches = mapped.filter((m) => m.from < m.to);
       if (matches.length === mapped.length) return { ...value, matches };
@@ -78,12 +82,27 @@ export function findHighlighting(): Extension {
   return findField;
 }
 
+/**
+ * Lowercases without changing length, so an offset in the result is an offset in the note. `İ` is
+ * one code unit and lowercases to two; a character like that stays as it is (239).
+ */
+function foldCase(text: string): string {
+  const lower = text.toLowerCase();
+  if (lower.length === text.length) return lower;
+  let folded = "";
+  for (const character of text) {
+    const one = character.toLowerCase();
+    folded += one.length === character.length ? one : character;
+  }
+  return folded;
+}
+
 /** Case-insensitive, literal. Nobody types a regexp into a notes app by accident. */
 function matchesOf(text: string, query: string): Match[] {
   if (!query) return [];
   const found: Match[] = [];
-  const haystack = text.toLowerCase();
-  const needle = query.toLowerCase();
+  const haystack = foldCase(text);
+  const needle = foldCase(query);
 
   let at = haystack.indexOf(needle);
   while (at !== -1) {
@@ -177,10 +196,24 @@ export function mountFind(options: FindOptions) {
   }
 
   /** Publishes a match set and its selected index. The one place the highlight and the count agree. */
-  function apply(query: string, matches: Match[], current: number): void {
+  function apply(query: string, matches: Match[], current: number, scroll = true): void {
     view.dispatch({ effects: setFind.of({ query, matches, current }) });
     renderCount(query, matches.length, current);
-    if (current >= 0) reveal(matches[current]!);
+    if (scroll && current >= 0) reveal(matches[current]!);
+  }
+
+  /** The first match at or after `at`, wrapping to the top; -1 when there are none. */
+  function firstFrom(matches: Match[], at: number): number {
+    if (matches.length === 0) return -1;
+    return Math.max(0, matches.findIndex((m) => m.from >= at));
+  }
+
+  /** The note under an open bar was replaced: search the new one. A reload of the same note keeps
+   * its scroll position (239). */
+  function noteLoaded(sameNote: boolean): void {
+    if (!isOpen()) return;
+    const matches = matchesOf(view.state.doc.toString(), input.value);
+    apply(input.value, matches, firstFrom(matches, view.state.selection.main.from), !sameNote);
   }
 
   // ---- Replace ------------------------------------------------------------------------------
@@ -214,7 +247,14 @@ export function mountFind(options: FindOptions) {
     const found = state();
     if (!found || found.current < 0 || !found.query) return;
 
+    // Write only over text that matches now. Typing inside a match leaves a stale range, and then
+    // the press moves to the nearest real match instead of writing (239).
     const match = found.matches[found.current]!;
+    const fresh = matchesOf(view.state.doc.toString(), found.query);
+    if (!fresh.some((m) => m.from === match.from && m.to === match.to)) {
+      apply(found.query, fresh, firstFrom(fresh, match.from));
+      return;
+    }
     const insert = replaceInput.value;
     view.dispatch({
       changes: { from: match.from, to: match.to, insert },
@@ -223,8 +263,7 @@ export function mountFind(options: FindOptions) {
 
     const after = match.from + insert.length;
     const matches = matchesOf(view.state.doc.toString(), found.query);
-    const next = matches.findIndex((m) => m.from >= after);
-    apply(found.query, matches, matches.length === 0 ? -1 : next === -1 ? 0 : next);
+    apply(found.query, matches, firstFrom(matches, after));
   }
 
   /** Every match, in **one** transaction — so the whole thing is a single ⌘Z. */
@@ -380,5 +419,5 @@ export function mountFind(options: FindOptions) {
     }
   });
 
-  return { open, close, toggle, isOpen, openWithReplace: () => open(true) };
+  return { open, close, toggle, isOpen, noteLoaded, openWithReplace: () => open(true) };
 }

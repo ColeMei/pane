@@ -44,7 +44,7 @@ import {
 import { mountActionPanel } from "./action-panel";
 import { placeOverlay } from "./overlay";
 import { describe, hideTooltip, mountTooltips, setPointer } from "./tooltip";
-import { findHighlighting, mountFind } from "./find";
+import { findHighlighting, forgetMatches, mountFind } from "./find";
 import { keyCommand } from "./keyboard/context";
 import { chain } from "./keyboard/edit";
 import { one, selectDocEdge } from "./keyboard/motion";
@@ -1191,6 +1191,7 @@ const host = {
     // An empty name means a draft: ⌘N no longer touches the disk, so the pane can hold a note that
     // has no file yet. Stored as null rather than "" so every `currentFilename ?` guard here —
     // Delete Note, Pin Note — declines instead of naming a file that does not exist.
+    const sameNote = !!filename && filename === currentFilename;
     currentFilename = filename || null;
 
     const clamped = Math.max(0, Math.min(caret, text.length));
@@ -1201,6 +1202,7 @@ const host = {
         changes: { from: 0, to: view.state.doc.length, insert: text },
         selection: { anchor: clamped },
         scrollIntoView: true,
+        effects: forgetMatches,
         // Loading a note is not an edit: without this annotation the first ⌘Z undid the load, emptied
         // the note, and the write model flushed the empty buffer (decision 80).
         annotations: Transaction.addToHistory.of(false),
@@ -1210,6 +1212,7 @@ const host = {
     } finally {
       applyingRemoteEdit = false;
     }
+    find?.noteLoaded(sameNote);
 
     paneEl.toggleAttribute("data-pinned", pinned);
     document.getElementById("pin")!.setAttribute("aria-pressed", String(pinned));
