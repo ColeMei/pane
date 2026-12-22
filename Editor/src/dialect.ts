@@ -135,7 +135,40 @@ const task = originalLeaf("TaskList");
 export const paneDialect: MarkdownConfig = {
   // No Setext headings (219): `# ` and ⌥⌘1–3 own headings; `---` under text is a rule, `===` is text.
   remove: ["SetextHeading"],
+  defineNodes: ["FootnoteReference", "FootnoteLabel", "FootnoteMark"],
+  parseInline: [
+    {
+      // `[^1]` is a footnote, never a link. At the start of its line and followed by `:` it labels
+      // the note itself (245).
+      name: "Footnote",
+      before: "Link",
+      parse(cx, next, pos) {
+        if (next !== 91 || cx.char(pos + 1) !== 94) return -1;
+        const text = /^\[\^[^\s[\]]+\]/.exec(cx.slice(pos, cx.end))?.[0];
+        if (!text) return -1;
+        const end = pos + text.length;
+        if (cx.char(end) === 40) return -1;
+        const before = cx.slice(cx.offset, pos);
+        const startsLine = /^[\s>]*$/.test(before.slice(before.lastIndexOf("\n") + 1));
+        if (startsLine && cx.char(end) === 58) {
+          return cx.addElement(cx.elt("FootnoteLabel", pos, end + 1, [
+            cx.elt("FootnoteMark", pos + 1, pos + 2),
+            cx.elt("FootnoteMark", end, end + 1),
+          ]));
+        }
+        return cx.addElement(cx.elt("FootnoteReference", pos, end, [
+          cx.elt("FootnoteMark", pos, pos + 2),
+          cx.elt("FootnoteMark", end - 1, end),
+        ]));
+      },
+    },
+  ],
   parseBlock: [
+    {
+      // `[^1]: word` has the shape of a link definition, and is a footnote's text (245).
+      name: "LinkReference",
+      leaf: (cx, leaf) => (leaf.content.startsWith("[^") ? null : originalLeaf("LinkReference")(cx, leaf)),
+    },
     {
       name: "ATXHeading",
       parse(cx, line) {

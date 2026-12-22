@@ -41,6 +41,8 @@ const INLINE_STYLE: Record<string, string> = {
   Strikethrough: "pane-strike",
   InlineCode: "pane-code",
   Link: "pane-link",
+  FootnoteReference: "pane-footnote",
+  FootnoteLabel: "pane-footnote-label",
   // CommonMark's `<https://x.com>`. A separate node type from `Link`, and leaving it out meant it
   // had no owner in `inlineRanges` — so its `<` and `>` fell back to the line rule, and its `URL`
   // was hidden as a marker with nothing left to show. Decision 121.
@@ -65,6 +67,7 @@ const MARKER_NODES = new Set([
   "CodeMark",
   "QuoteMark",
   "LinkMark",
+  "FootnoteMark",
   "URL",
   "CodeInfo",
 ]);

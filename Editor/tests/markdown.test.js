@@ -1787,6 +1787,35 @@ export function runConstructs(view, doc) {
     null, null);
 
   // Underscore emphasis is the other half of CommonMark and a file can arrive carrying it.
+  // Footnotes (245): a raised number in the text, `[1]` on the note's own line, the source under
+  // the caret, and never a link.
+  {
+    const drawn = (doc, n, selector) => {
+      d.load(`${doc}\n\nPARA\n`);
+      d.at("PARA");
+      return [i.lineEl(n).innerText, [...i.lineEl(n).querySelectorAll(selector)].map((el) => el.textContent).join("|"),
+              !!i.lineEl(n).querySelector(".pane-link")].join(" · ");
+    };
+    const ref = ".pane-footnote", label = ".pane-footnote-label";
+    r.check("(245) a reference reads as its number", "Text1 more · 1 · false", drawn("Text[^1] more", 1, ref));
+    r.check("(245) two in a row are two", "a12 b · 1|2 · false", drawn("a[^1][^2] b", 1, ref));
+    r.check("(245) a named one shows its name", "Textnote. · note · false", drawn("Text[^note].", 1, ref));
+    r.check("(245) a note of one word is labelled", "[1] word · [1] · false", drawn("x\n\n[^1]: word", 3, label));
+    r.check("(245) and of two", "[1] two words · [1] · false", drawn("x\n\n[^1]: two words", 3, label));
+    r.check("(245) and of an address", "[1] ", drawn("x\n\n[^1]: https://x.com", 3, label).slice(0, 4));
+    r.check("(245) a footnote mark in code is code", "a [^1] b ·  · false", drawn("a `[^1]` b", 1, ref));
+    r.check("(245) a link whose words start with a caret stays a link", true, drawn("a [^1](https://x.com) b", 1, ".pane-link").endsWith("true"));
+
+    d.load("Text here\n\nPARA\n"); d.at("PARA");
+    const plain = i.height(1);
+    d.load("Text[^1] here\n\nPARA\n"); d.at("PARA");
+    r.check("(245) the raised number does not change the line's height", plain, i.height(1));
+    d.at("[^1]", 2);
+    r.check("(245) the source shows with the caret in it", "Text[^1] here", i.lineEl(1).innerText);
+    r.check("(245) at the same height", plain, i.height(1));
+    d.load("x\n\n[^1]: word\n\nPARA\n"); d.at("[^1]", 2);
+    r.check("(245) and so does the label's", "[^1]: word", i.lineEl(3).innerText);
+  }
   inline("underscore italic", "_italic_", "pane-em");
   inline("underscore bold", "__bold__", "pane-strong");
 
@@ -1855,7 +1884,7 @@ export function runConstructs(view, doc) {
 // ------------------------------------------------------------------------------------------------
 
 /**
- * Tables, images, footnotes and raw HTML are all out of scope and none of them is going to render.
+ * Tables, images and raw HTML are all out of scope and none of them is going to render.
  * That is fine. What is not fine is any of them being *changed* — a construct we do not draw is
  * still somebody's text, and the promise is that the file holds what was typed (decision 5).
  *

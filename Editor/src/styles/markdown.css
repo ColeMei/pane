@@ -580,6 +580,21 @@
   padding: 0 3px;
 }
 
+/* A footnote's number, raised by position so the line box never grows, and grey because it is not a
+ * link and opens nothing (245). */
+.pane-footnote {
+  position: relative;
+  top: -0.4em;
+  font-size: 0.72em;
+  line-height: 0;
+  padding: 0 1px;
+  color: var(--text-tertiary);
+}
+
+.pane-footnote-label {
+  color: var(--text-tertiary);
+}
+
 .pane-link {
   color: var(--accent);
   text-decoration: none;
