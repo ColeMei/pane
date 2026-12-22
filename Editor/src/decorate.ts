@@ -14,7 +14,8 @@ import { endOfOwnContent } from "./blocks";
 import { pendingPair } from "./format-bar";
 import { isAllowedLinkTarget } from "./link-target";
 import { softBreakLines } from "./list-indent";
-import type { SyntaxNodeRef } from "@lezer/common";
+import { blankGap, gapAbove } from "./rhythm";
+import type { SyntaxNode, SyntaxNodeRef } from "@lezer/common";
 import { Decoration, type DecorationSet, EditorView, WidgetType } from "@codemirror/view";
 import type { Range } from "@codemirror/state";
 import type { Reveal } from "./reveal";
@@ -80,7 +81,13 @@ const blankLine = Decoration.line({ class: "pane-line-blank" });
 
 /** The gap above a block the user did not separate with a blank line — decision 55. Where a blank
  * line exists it is already the gap. */
-const gapLine = Decoration.line({ class: "pane-line-gap" });
+const gapLines = {
+  block: Decoration.line({ class: "pane-line-gap" }),
+  item: Decoration.line({ class: "pane-line-gap pane-line-gap-item" }),
+  after: Decoration.line({ class: "pane-line-gap pane-line-gap-after" }),
+};
+const blankAfterLine = Decoration.line({ class: "pane-line-blank pane-line-blank-after" });
+const quoteFirstLine = Decoration.line({ class: "pane-line-quote-first" });
 const headingSpaceLine = Decoration.line({ class: "pane-line-heading-space" });
 const codeFirstLine = Decoration.line({ class: "pane-line-code-first" });
 const codeLastLine = Decoration.line({ class: "pane-line-code-last" });
@@ -281,6 +288,11 @@ const LEAF_BLOCKS = new Set([
   "Table",
 ]);
 
+function insideQuote(node: SyntaxNode): boolean {
+  for (let up = node.parent; up; up = up.parent) if (up.name === "Blockquote") return true;
+  return false;
+}
+
 /** Nesting depth of a list item, for choosing the bullet glyph. */
 function listDepth(view: EditorView, pos: number): number {
   let depth = 0;
@@ -313,6 +325,9 @@ interface Walk {
   /// actually starts there. The traversal below passes through every one of them anyway.
   blockStarts: Set<number>;
 
+  /** The line whose nested marker is being replaced, if one is (235). */
+  pendingChild?: number;
+
   /** The space after a marker goes with the marker; see the note on the function below. */
   hideSpaceAfter: (at: number) => void;
   /** Where the run of spaces starting at `at` ends, on its line. */
@@ -338,6 +353,9 @@ function blockLines(node: SyntaxNodeRef, w: Walk): void {
     for (let n = first; n <= last; n++) {
       w.decorations.push(deco.range(w.doc.line(n).from));
       if (blockClass === "pane-line-code") w.codeLines.add(n);
+    }
+    if (name === "Blockquote" && !insideQuote(node.node)) {
+      w.decorations.push(quoteFirstLine.range(w.doc.line(first).from));
     }
     if (blockClass === "pane-line-code") {
       w.decorations.push(codeFirstLine.range(w.doc.line(first).from));
@@ -616,7 +634,8 @@ function linePass(w: Walk): void {
       // Line 1 has nothing above it, so it is never a blank separator between two blocks (214).
       const exempt = w.reveal.blankLineExempt(n);
       if (w.doc.length > 0 && n > 1 && line.length === 0 && !w.codeLines.has(n) && !exempt) {
-        w.decorations.push(blankLine.range(line.from));
+        const blank = blankGap(w.view.state, n) === "after" ? blankAfterLine : blankLine;
+        w.decorations.push(blank.range(line.from));
         continue;
       }
 
@@ -663,7 +682,9 @@ function linePass(w: Walk): void {
       // there is no blank line to do the job, so nothing the user typed is ever double-counted, and
       // never at the top of the document, where there is nothing to be separated from.
       if (n > 1 && w.doc.line(n - 1).length > 0 && w.blockStarts.has(n)) {
-        w.decorations.push(gapLine.range(line.from));
+        // A marker being replaced starts no item for a moment, and its line must not move (235).
+        const gap = n === w.pendingChild ? "item" : gapAbove(w.view.state, n);
+        w.decorations.push(gapLines[gap].range(line.from));
       }
     }
   }
@@ -703,7 +724,7 @@ export function buildDecorations(view: EditorView, reveal: Reveal, pendingChild?
     if (end > at) decorations.push(hide.range(at, end));
   };
 
-  const w: Walk = { view, doc, reveal, decorations, inlineRanges, codeLines, blockStarts, hideSpaceAfter, spacesAfter };
+  const w: Walk = { view, doc, reveal, decorations, inlineRanges, codeLines, blockStarts, pendingChild, hideSpaceAfter, spacesAfter };
 
   // Only the visible ranges. A 3,000-word note must not be fully decorated to draw one screen —
   // that cost lands on every keystroke, and it is where these editors get slow.

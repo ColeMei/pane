@@ -228,6 +228,10 @@
    * gap is that line instead, which is why this and `--blank-line-height` are the same number: two
    * blocks land 28pt apart whether or not the user pressed Return twice. */
   --block-gap: 8px;
+  /* Between two items of a list, and below a list, quote or code block (251). A theme that sets
+   * `--block-gap` sets these with it. */
+  --item-gap: 4px;
+  --after-gap: 14px;
 
   --size-h1: 25px;
   --size-title: 13.5px;   /* switcher row title */

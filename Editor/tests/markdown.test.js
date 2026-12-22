@@ -310,7 +310,9 @@ function inspector(view, doc) {
   };
 
   /** Every decoration class on the line, so a construct can say what it rendered as. */
-  const classes = (n) => [...lineEl(n).classList].filter((c) => c.startsWith("pane-")).sort().join(" ");
+  // Not the ones that say where in a block the line stands or how much air it has (250, 251).
+  const classes = (n) => [...lineEl(n).classList]
+    .filter((c) => c.startsWith("pane-") && !/-(first|last|gap-item|gap-after|blank-after)$/.test(c)).sort().join(" ");
 
   /** Everything the line actually puts on screen. `hide` is a replace decoration, so hidden source
    * is not in the DOM at all and `textContent` is already the truth. */
@@ -1347,6 +1349,38 @@ export function runBlockEdges(view, doc) {
   r.check("a heading after a blank line gets one more gap than a first-line one (166)", true, afterBlank > 0, `+${afterBlank}px`);
   r.check("…and one straight after text gets two", afterBlank * 2, afterText);
 
+  // (251) Items stand close, and what follows a list, quote or code block stands clear of it.
+  const plain = (d.load("one\n\nPARA\n"), d.at("PARA"), i.height(1));
+  const top = (n) => round(i.lineEl(n).getBoundingClientRect().top);
+  d.load("- a\n- b\n\npara\n\npara\n\nPARA\n"); d.at("PARA");
+  r.check("(251) the next item stands 4px below the last", plain + 4, i.height(2));
+  r.check("(251) a blank line below a list is 14px", 14, i.height(3));
+  r.check("(251) a blank line between paragraphs is still 8px", 8, i.height(5));
+  d.load("- a\n\n## h\n\nPARA\n"); d.at("PARA");
+  r.check("(251) a blank line above a heading is still 8px", 8, i.height(2));
+  d.load("- a\n> q\npara\n\nPARA\n"); d.at("PARA");
+  r.check("(251) a quote straight under a list stands 14px below it", plain + 14, i.height(2));
+
+  // A list is typed: nothing moves up or down as the space makes the marker one.
+  for (const [where, lead] of [["after a break", "para\n\n"], ["after a break below a list", "- a\n\n"], ["below a code block", "```\nx\n```\n\n"]]) {
+    for (const marker of ["1.", "10.", "-"]) {
+      d.load(lead);
+      view.dispatch({ selection: { anchor: lead.length } });
+      d.type(marker);
+      const n = view.state.doc.lines;
+      const was = top(n);
+      d.type(" ");
+      r.check(`(251) \`${marker}\` ${where} keeps its place as its space is typed`, was, top(n));
+    }
+  }
+
+  // The bar and the fill begin below the gap, and the bar runs on between a quote's own items.
+  const bar = (n) => getComputedStyle(i.lineEl(n)).backgroundPositionY;
+  d.load("para\n> - a\n> - b\n\npara\n```\ncode\n```\n\nPARA\n"); d.at("PARA");
+  r.check("(251) a quote's bar starts below its gap", "8px", bar(2));
+  r.check("(251) …and has no break between two quoted items", "0px", bar(3));
+  r.check("(251) a code block's fill starts below its gap", "8px", getComputedStyle(i.lineEl(6), "::after").top);
+
   // 147: an unclosed block's last line is code, not a collapsed fence.
   d.load("```\ncode\n```a\n\nPARA\n"); d.at("PARA");
   r.check("a closing fence somebody typed on is a code line at code height (147)", i.height(2), i.height(3));
@@ -1526,6 +1560,26 @@ export function runBlockEdges(view, doc) {
   d.at("code");
   r.check("a fence stays a strip with the caret in the block (151)", strip, i.height(1));
   r.check("…and its language never shows", "code", i.visibleText(2));
+
+  // A theme sets the four gaps on the editor, and each reaches the line it is about.
+  window.paneHost.applySettings({ themeCSS: ".cm-editor { --block-gap: 11px; --blank-line-height: 12px; --item-gap: 6px; --after-gap: 18px; --list-step: 30px }" });
+  d.load("para\n- a\n- b\n  - c\n\npara\n\nPARA\n"); d.at("PARA");
+  r.check("(251) a theme's gaps are the ones drawn", "11 6 18 12",
+    [i.height(2) - plain, i.height(3) - plain, i.height(5), i.height(7)].join(" "));
+  r.check("(251) and its list step", 30, i.leftEdge(4) - i.leftEdge(3));
+  window.paneHost.applySettings({ themeCSS: "" });
+
+  // Every item keeps its gap wherever the page is cut: the first line drawn has no neighbour there.
+  d.load(Array.from({ length: 200 }, (_, k) => `- item ${k}`).join("\n") + "\n\nPARA\n");
+  view.measure();
+  view.scrollDOM.scrollTop = 2000; view.measure();
+  const cut = view.contentDOM.querySelector(".cm-gap");
+  const drawn = [...view.contentDOM.children].slice([...view.contentDOM.children].indexOf(cut) + 1).slice(0, 6);
+  r.check("(251) the page is cut inside the list", true, !!cut && drawn.length === 6);
+  r.check("(251) the first items drawn are as tall as any other", `${plain + 4}`,
+    [...new Set(drawn.map((el) => Math.round(el.getBoundingClientRect().height)))].join(","));
+  view.scrollDOM.scrollTop = 0;
+  d.load("PARA\n"); view.measure();
 
   return { checked: r.checked, failures: r.failures };
 }

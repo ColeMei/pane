@@ -270,6 +270,12 @@
   overflow: hidden;
 }
 
+/* The first one below a list, quote or code block (251). */
+.cm-line.pane-line-blank-after {
+  height: var(--after-gap);
+  line-height: var(--after-gap);
+}
+
 /* The space between two blocks with no blank line between them — decision 55, applied by
  * live-preview.ts to the line that opens the block.
  *
@@ -277,8 +283,11 @@
  * a line's height from its bounding rect, which margins are not part of, so a margin here would be
  * invisible to every height decision the pane makes (decisions 40 and 44). */
 .cm-line.pane-line-gap {
-  padding-top: var(--block-gap);
+  --gap: var(--block-gap);
+  padding-top: var(--gap);
 }
+.cm-line.pane-line-gap-item { --gap: var(--item-gap); }
+.cm-line.pane-line-gap-after { --gap: var(--after-gap); }
 
 /* A fenced block's ``` lines, collapsed into the block's own padding.
  *
@@ -556,6 +565,7 @@
   pointer-events: none;
 }
 .cm-line.pane-line-code-first::after {
+  top: var(--gap, 0px); /* the gap above a block is not part of it (251) */
   border-top-left-radius: var(--radius-code);
   border-top-right-radius: var(--radius-code);
 }
@@ -577,6 +587,13 @@
   --line-inset: 14px;
   padding-left: calc(var(--text-edge) + var(--line-inset));
   color: var(--text-secondary);
+}
+
+/* The gap above a quote is not part of it. Only its first line: between a quote's own blocks the bar
+ * runs on (251). A rule carries the bar as its second layer, below. */
+.cm-line.pane-line-quote-first.pane-line-gap:not(.pane-rule) {
+  background-position-y: var(--gap);
+  background-size: 2px calc(100% - var(--gap));
 }
 
 .cm-line.pane-line-quote.pane-line-code {

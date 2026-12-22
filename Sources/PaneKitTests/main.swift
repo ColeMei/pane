@@ -24,5 +24,6 @@ runLinkTargetTests()
 runBuildProfileTests()
 runWelcomeNoteTests()
 runHotkeyPressTests()
+runPresetThemesTests()
 
 exit(Check.finish())

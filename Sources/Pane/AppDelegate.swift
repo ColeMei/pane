@@ -87,9 +87,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// is the friendlier reading.
     private func installPresetThemes() {
         let folder = settings.themesFolder
-        guard !FileManager.default.fileExists(atPath: folder.path) else { return }
-        guard let bundled = Bundle.main.resourceURL?.appendingPathComponent("Themes"),
-            let presets = try? FileManager.default.contentsOfDirectory(
+        guard let bundled = Bundle.main.resourceURL?.appendingPathComponent("Themes") else { return }
+        guard !FileManager.default.fileExists(atPath: folder.path) else {
+            PresetThemes.refresh(in: folder, from: bundled)
+            return
+        }
+        guard let presets = try? FileManager.default.contentsOfDirectory(
                 at: bundled, includingPropertiesForKeys: nil
             )
         else { return }

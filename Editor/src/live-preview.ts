@@ -24,6 +24,7 @@ import { markerSpanEnd, notAPlace } from "./blocks";
 import { pendingPair } from "./format-bar";
 import { isAllowedLinkTarget } from "./link-target";
 import { arrivedByEditAfter, revealPolicy } from "./reveal";
+import { blankGap } from "./rhythm";
 import { heldReveal, pointerSelect, released } from "./pointer-select";
 import type { SyntaxNode } from "@lezer/common";
 import {
@@ -369,7 +370,10 @@ export function caretBlankLineSlack(view: EditorView): number {
   }
 
   const collapsed = Number.parseFloat(
-    getComputedStyle(document.documentElement).getPropertyValue("--blank-line-height")
+    // What this line collapses to (251), read off the editor because a theme sets it there.
+    getComputedStyle(view.dom).getPropertyValue(
+      blankGap(view.state, line.number) === "after" ? "--after-gap" : "--blank-line-height"
+    )
   );
   if (!Number.isFinite(collapsed)) return 0;
 
