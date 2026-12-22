@@ -260,6 +260,9 @@ final class EditorWebView: NSView, WKNavigationDelegate {
     /// "a few" is not "zero", and the first `loadNote` routinely wins that race on a warm launch.
     private var pendingCalls: [PendingCall] = []
     private var isReady = false
+    /// The number of the last note load. An edit or caret that carries another one belongs to a
+    /// note Swift has already left (261).
+    private var loadNumber = 0
 
     override init(frame frameRect: NSRect) {
         webView = Self.makeWebView(frame: frameRect)
@@ -306,8 +309,9 @@ final class EditorWebView: NSView, WKNavigationDelegate {
         let bridge = MessageBridge()
 
         webView.configuration.userContentController.add(bridge, name: "pane")
-        bridge.onMessage = { [weak self, weak webView] message in
+        bridge.onMessage = { [weak self, weak webView] message, load in
             guard let self, self.webView === webView else { return }
+            if let load, load != self.loadNumber { return }
             self.delegate?.editor(self, didReceive: message)
         }
 
@@ -330,6 +334,7 @@ final class EditorWebView: NSView, WKNavigationDelegate {
     func webViewWebContentProcessDidTerminate(_ terminated: WKWebView) {
         guard terminated === webView else { return }
         isReady = false
+        loadNumber = 0
         pendingCalls.removeAll()
         terminated.navigationDelegate = nil
         webView = Self.makeWebView(frame: bounds)
@@ -427,6 +432,11 @@ final class EditorWebView: NSView, WKNavigationDelegate {
     ) {
         // A closure, not `map(Self.json)`: Swift 6.0, the floor Package.swift names, rejects the
         // bare reference to a main-actor static here. Newer compilers accept both (reported in #6).
+        var arguments = arguments
+        if method == "loadNote" {
+            loadNumber += 1
+            arguments.append(loadNumber)
+        }
         let encoded = arguments.map { Self.json($0) }.joined(separator: ", ")
         let script = "window.paneHost && window.paneHost.\(method)(\(encoded)); true"
         enqueueOrEvaluate(.script(script), completion: completion)
@@ -702,7 +712,7 @@ private final class ClickThroughWebView: WKWebView {
 /// it. `WKUserContentController` retains its handlers for the lifetime of the configuration, which
 /// makes a direct conformance on `EditorWebView` an unbreakable cycle.
 private final class MessageBridge: NSObject, WKScriptMessageHandler {
-    @MainActor var onMessage: ((PaneMessage) -> Void)?
+    @MainActor var onMessage: ((PaneMessage, _ load: Int?) -> Void)?
 
     func userContentController(
         _ controller: WKUserContentController,
@@ -710,7 +720,7 @@ private final class MessageBridge: NSObject, WKScriptMessageHandler {
     ) {
         MainActor.assumeIsolated {
             guard let decoded = PaneMessage(body: message.body) else { return }
-            onMessage?(decoded)
+            onMessage?(decoded, ((message.body as? [String: Any])?["load"] as? NSNumber)?.intValue)
         }
     }
 }

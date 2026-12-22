@@ -82,8 +82,8 @@ import { countCharacters, countWords } from "./word-count";
 
 type OutboundMessage =
   | { type: "ready" }
-  | { type: "edited"; text: string; caret: number }
-  | { type: "caret"; caret: number; scrollLine: number }
+  | { type: "edited"; load: number; text: string; caret: number }
+  | { type: "caret"; load: number; caret: number; scrollLine: number }
   | { type: "requestNotes"; query: string; generation: number; refresh: boolean }
   | { type: "requestMoreNotes"; generation: number; offset: number }
   | { type: "openNote"; filename: string; generation?: number }
@@ -254,9 +254,12 @@ function scheduleDerivedUI(): void {
   }, 180);
 }
 
+/** Which load the page is showing. Swift drops an edit from any other (261). */
+let noteLoad = 0;
+
 function notifyEdited(view: EditorView): void {
   const text = view.state.doc.toString();
-  send({ type: "edited", text, caret: view.state.selection.main.head });
+  send({ type: "edited", load: noteLoad, text, caret: view.state.selection.main.head });
   scheduleDerivedUI();
   scheduleContentHeight();
 }
@@ -371,6 +374,7 @@ const updateListener = EditorView.updateListener.of((update) => {
     const head = update.state.selection.main.head;
     send({
       type: "caret",
+      load: noteLoad,
       caret: head,
       scrollLine: update.state.doc.lineAt(head).number,
     });
@@ -1227,7 +1231,8 @@ const host = {
    * The whole document is replaced rather than diffed: this only runs on a note switch or an
    * external-change reload, and a diff would be a second place for the buffer to drift from the file.
    */
-  loadNote(filename: string, text: string, caret: number, pinned: boolean): void {
+  loadNote(filename: string, text: string, caret: number, pinned: boolean, load = 0): void {
+    noteLoad = load;
     applyingRemoteEdit = true;
     // An empty name means a draft: ⌘N no longer touches the disk, so the pane can hold a note that
     // has no file yet. Stored as null rather than "" so every `currentFilename ?` guard here —

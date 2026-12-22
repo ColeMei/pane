@@ -160,6 +160,32 @@ struct EditorRecovery {
         }
         print("✓ (240) a reload never costs a note")
 
+        // (261) A key the page handles after Swift has moved to the next note belongs to neither file.
+        let next = folder.appendingPathComponent("fixture-7.md")
+        let left = try Data(contentsOf: folder.appendingPathComponent(pane.currentFilename!))
+        let leftName = pane.currentFilename!
+        _ = try await pane.editor.webView.evaluateJavaScript("""
+            (() => { const load = window.paneHost.loadNote;
+              window.paneHost.loadNote = (...a) => { window.paneHost.loadNote = load;
+                \(view).dispatch({changes:{from:0,insert:'late '}}); load(...a); }; })(); true
+            """)
+        pane.open("fixture-7.md")
+        try await waitFor("the next note is on screen") {
+            try await pane.editor.webView.evaluateJavaScript("""
+                \(view).state.doc.toString() === 'fixture 7\\n'
+                """) as? Bool == true
+        }
+        try await Task.sleep(for: .milliseconds(800))
+        pane.flush(trigger: .lostFocus)
+        require(vault.drain(timeout: 2), "drain after a late key")
+        require(try Data(contentsOf: next) == Data("fixture 7\n".utf8), "a late key never lands in the next note")
+        require(try Data(contentsOf: folder.appendingPathComponent(leftName)) == left, "the note left is whole")
+        _ = try await pane.editor.webView.evaluateJavaScript("""
+            \(view).dispatch({changes:{from:9,insert:'!'}}); true
+            """)
+        try await waitFor("the next note still saves") { try Data(contentsOf: next) == Data("fixture 7!\n".utf8) }
+        print("✓ (261) a late key never lands in the next note")
+
         // (242) Hiding ends whatever is open over the note, and never keeps the height it needed.
         let shown = pane.editor.webView
         func overlay(_ attribute: String) async throws -> Bool {
