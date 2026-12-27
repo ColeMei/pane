@@ -234,6 +234,7 @@
   --size-group: 11px;     /* recency band headers */
   --size-badge: 10px;     /* CURRENT */
   --size-code: calc(var(--text-size) * 13 / 15);
+  --code-hang: 14px; /* how far a wrapped row of code stands in (278) */
 }
 
 /*

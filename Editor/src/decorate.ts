@@ -19,6 +19,7 @@ import type { SyntaxNode, SyntaxNodeRef } from "@lezer/common";
 import { Decoration, type DecorationSet, EditorView, WidgetType } from "@codemirror/view";
 import type { Range } from "@codemirror/state";
 import type { Reveal } from "./reveal";
+import { foldOf, folds, isOpen } from "./link-fold";
 
 /** Block constructs are line decorations: a mark wraps an inline span and takes no margin or padding,
  * so heading sizes and list indents did nothing as marks. */
@@ -151,6 +152,22 @@ class ArrowWidget extends WidgetType {
     return false;
   }
 }
+
+/** The middle of a folded link (278). */
+class FoldWidget extends WidgetType {
+  eq() {
+    return true;
+  }
+  toDOM() {
+    const span = document.createElement("span");
+    span.textContent = "…";
+    return span;
+  }
+  ignoreEvent() {
+    return false;
+  }
+}
+const foldDots = Decoration.replace({ widget: new FoldWidget() });
 
 /** Is this offset inside code, a URL, an HTML tag, or an image where arrows must stay literal? (217) */
 function insideArrowExclusion(view: EditorView, pos: number): boolean {
@@ -470,12 +487,19 @@ function inlineConstruct(node: SyntaxNodeRef, w: Walk): void {
       const url = node.node.getChild("URL");
       if (!url || !isAllowedLinkTarget(w.doc.sliceString(url.from, url.to))) return;
     }
-    const revealed = w.reveal.touches(node.from, node.to);
+    const folded = folds(w.view.state, name, parentName, node.from, node.to);
+    const revealed = folded ? isOpen(w.view, node.from, node.to) : w.reveal.touches(node.from, node.to);
     w.inlineRanges.push({ from: node.from, to: node.to, revealed });
     const linkUrl = name === "Link" ? node.node.getChild("URL") : null;
     const styled = !linkUrl || isAllowedLinkTarget(w.doc.sliceString(linkUrl.from, linkUrl.to));
     if (!revealed && styled) {
       w.decorations.push(Decoration.mark({ class: inlineClass }).range(node.from, node.to));
+    }
+    if (!revealed && folded) {
+      const from = name === "Autolink" ? node.from + 1 : node.from;
+      for (const fold of foldOf(w.doc.sliceString(from, name === "Autolink" ? node.to - 1 : node.to))) {
+        w.decorations.push((fold.dots ? foldDots : hide).range(from + fold.from, from + fold.to));
+      }
     }
     if (!revealed && name === "Emphasis") {
       for (const char of w.doc.sliceString(node.from, node.to).matchAll(CJK)) {

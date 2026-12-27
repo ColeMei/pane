@@ -1883,8 +1883,8 @@ export function runConstructs(view, doc) {
     }
   };
 
-  linkReads("a bare URL", "https://x.com/a/b", "https://x.com/a/b");
-  linkReads("an angle autolink", "<http://x.com>", "http://x.com", "<");
+  linkReads("a bare URL", "https://x.com/a/b", "x.com/…/b", "https"); // folded (278)
+  linkReads("an angle autolink", "<http://x.com>", "x.com", "<");
   linkReads("a labelled link", "[text](http://x.com)", "text", "http://x.com");
 
   // GFM autolinks the reporter did not mention and the tree found: all three parse as a bare `URL`
@@ -1904,13 +1904,13 @@ export function runConstructs(view, doc) {
       "文档。[4]这种语言有电子邮件。 · [4]|电子邮件", links("文档。[[4]](http://x.com/1)这种语言有[电子邮件](http://x.com/2)。"));
     r.check("(265) two side by side", "a[4][5] b · [4]|[5]", links("a[[4]](http://x.com/4)[[5]](http://x.com/5) b"));
     r.check("(265) bold in its words", "see note [4] · note [4]", links("see [**note** [4]](http://x.com)"));
-    r.check("(265) a link in a link is the inner one", "[a b c](http://x.com/2) · b|http://x.com/2", links("[a [b](http://x.com/1) c](http://x.com/2)"));
+    r.check("(265) a link in a link is the inner one", "[a b c](x.com/2) · b|x.com/2", links("[a [b](http://x.com/1) c](http://x.com/2)"));
     r.check("(265) with no address they are what they were", "[Some Note] (x) · Some Note", links("[[Some Note]] (x)"));
     r.check("(265) nor when what follows is not one", "[4](see below, or not) · 4", links("[[4]](see below, or not)"));
   }
-  linkReads("a bare www address", "www.x.com/page", "www.x.com/page");
+  linkReads("a bare www address", "www.x.com/page", "x.com/page");
   linkReads("a bare email address", "someone@example.com", "someone@example.com");
-  linkReads("a bare URL with a query", "https://x.com/a?b=1&c=2", "https://x.com/a?b=1&c=2");
+  linkReads("a bare URL with a query", "https://x.com/a?b=1&c=2", "x.com/a");
 
   // Images are out of scope, so an image renders as its own source rather than as a rendering of
   // something Pane has decided not to render. Both halves matter: `![alt](…)` used to draw the
@@ -3437,7 +3437,7 @@ export async function runComposition(view, doc) {
   return r;
 }
 
-/** A plain first line stays plain (276), and Chinese beside English (277). */
+/** A plain first line stays plain (276), Chinese beside English (277), and long things folded (278). */
 export function runPageText(view, doc) {
   const r = recorder("page text");
   const d = driver(view, doc);
@@ -3474,6 +3474,45 @@ export function runPageText(view, doc) {
   r.check("(277) and the English in it is still slanted", "italic", getComputedStyle(i.lineEl(5).querySelector(".pane-em")).fontStyle);
   r.check("(277) the dots do not make the line taller", i.height(3), i.height(5));
   r.check("(277) nor in a quote", 22, i.height(7));
+
+  // (278) A bare link shows its site and last part, and opens where it is clicked or typed.
+  const URL = "https://www.example.com/reservations/2026/kyoto/station-hotel?ref=a&lang=en";
+  const shown = (n = 3) => i.visibleText(n);
+  const folded = "Booked: example.com/…/station-hotel and paid";
+  show(`PAD\n\nBooked: ${URL} and paid`);
+  r.check("(278) a bare link is folded", folded, shown());
+  r.check("(278) the file has all of it", true, d.text().includes(URL));
+  const at = d.text().indexOf(URL);
+  const place = (pos, userEvent) => view.dispatch({ selection: { anchor: pos }, userEvent });
+  const tall = i.height(3);
+  for (const pos of [at, at + 14, at + URL.length]) { place(pos, "select"); r.check(`(278) a caret passing ${pos - at} opens nothing`, `${folded} ${tall}`, `${shown()} ${i.height(3)}`); }
+  const word = ([...i.lineEl(3).querySelectorAll(".pane-link")].pop() ?? i.lineEl(3)).getBoundingClientRect();
+  const mouse = (type, target) => target.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, button: 0, buttons: type === "mouseup" ? 0 : 1, detail: 1, clientX: word.left + word.width / 2, clientY: word.top + word.height / 2 }));
+  mouse("mousedown", i.lineEl(3));
+  r.check("(278) it holds still while the button is down", folded, shown());
+  mouse("mouseup", doc);
+  r.check("(278) a click opens it whole", `Booked: ${URL} and paid`, shown());
+  place(at + 30, "select");
+  r.check("(278) it stays open while the caret is in it", `Booked: ${URL} and paid`, shown());
+  d.at("PARA");
+  r.check("(278) and folds when the caret leaves", folded, shown());
+  place(at + URL.length, "select");
+  d.press("Backspace");
+  r.check("(278) ⌫ at its end takes one character, in the open", `Booked: ${URL.slice(0, -1)} and paid`, shown());
+  d.reset(); d.type("see https://x.com/a/b/file.");
+  r.check("(278) one being typed is whole", "see https://x.com/a/b/file.", shown(1));
+  d.type("txt ");
+  r.check("(278) and folds at the space", "see x.com/…/file.txt ", shown(1));
+  show("PAD\n\n<https://x.com/a/b/c>\n\nwww.x.com/a\n\na@b.com\n\n[r]: https://x.com/a/b\n\n[w](https://x.com/a/b)");
+  r.check("(278) an angle link, a www one, an address, a definition, a label", "x.com/…/c · x.com/a · a@b.com · [r] https://x.com/a/b · w",
+    [3, 5, 7, 9, 11].map(shown).join(" · "));
+
+  // (278) A wrapped line of code hangs, so the next command is seen to start.
+  show("PAD\n\n```\n" + "word ".repeat(40).trim() + "\nnext\n```");
+  const rows = () => { const range = doc.createRange(); range.selectNodeContents(i.lineEl(4)); return [...range.getClientRects()].filter((b) => b.width > 1).map((b) => round(b.left)); };
+  const lefts = rows();
+  r.check("(278) a wrapped row of code starts 14 px in", 14, round(lefts[1] - lefts[0]));
+  r.check("(278) and a line of code where it did", i.wordEdge(5, "next"), lefts[0]);
   return r;
 }
 

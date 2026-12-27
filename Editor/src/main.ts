@@ -67,6 +67,7 @@ import { accentText } from "./accent";
 import { spelling } from "./spelling";
 import { previewStyle } from "./preview-style";
 import { caretBlankLineSlack, livePreview } from "./live-preview";
+import { linkOpened } from "./link-fold";
 import { forgetHistories, historyFor, keepHistory } from "./note-history";
 import { nextPasteIsPlain, pasteLinkExtension } from "./paste-link";
 import { renumberOrderedLists } from "./renumber";
@@ -383,6 +384,7 @@ const updateListener = EditorView.updateListener.of((update) => {
   }
 
   if (update.geometryChanged) update.view.requestMeasure(fadeMeasure);
+  if (linkOpened(update.startState, update.state)) scheduleContentHeight(); // a link can open onto a second row (278)
 
   // The format bar's pressed fill follows the caret, so it has to be refreshed on both — a doc
   // change can move in or out of a construct without the selection being "set".

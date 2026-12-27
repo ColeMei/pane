@@ -25,6 +25,7 @@ import { pendingPair } from "./format-bar";
 import { isAllowedLinkTarget } from "./link-target";
 import { arrivedByEditAfter, revealPolicy } from "./reveal";
 import { blankGap, isBlank } from "./rhythm";
+import { linkFold, linkOpened } from "./link-fold";
 import { heldReveal, pointerSelect, released } from "./pointer-select";
 import type { SyntaxNode } from "@lezer/common";
 import {
@@ -110,6 +111,7 @@ const livePreviewPlugin = ViewPlugin.fromClass(
         // Focus is in the list because losing it renders the whole document — see `caretLines`.
         // Without this the raw line simply stayed raw, because nothing else about the state changed.
         update.focusChanged ||
+        linkOpened(update.startState, update.state) || // (278)
         // A toggle that starts waiting for its first character changes neither the document nor
         // the selection, and its markers are drawn rather than written (148) — so without this the
         // click drew nothing at all, which is the complaint it was meant to answer.
@@ -412,6 +414,7 @@ const rangedSelectionAttribute = EditorView.editorAttributes.of((view) => {
  */
 export function livePreview(openLink: (target: string) => void): Extension {
   return [
+    linkFold,
     livePreviewPlugin,
     EditorView.domEventHandlers({
       compositionend: (_event, view) => {

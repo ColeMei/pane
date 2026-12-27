@@ -564,7 +564,9 @@
   font-size: var(--size-code);
   line-height: 0.875lh;
   color: var(--text-secondary);
-  padding-left: calc(var(--text-edge) + 12px);
+  /* A row that wraps hangs, so the next line of code is seen to start (278). */
+  padding-left: calc(var(--text-edge) + 12px + var(--code-hang));
+  text-indent: calc(-1 * var(--code-hang));
   text-autospace: no-autospace;
   padding-right: 14px;
   position: relative;
@@ -613,7 +615,7 @@
 }
 
 .cm-line.pane-line-quote.pane-line-code {
-  padding-left: calc(var(--text-edge) + var(--line-inset) + 12px);
+  padding-left: calc(var(--text-edge) + var(--line-inset) + 12px + var(--code-hang));
 }
 
 /* ---- Inline ------------------------------------------------------------------------------------ */
