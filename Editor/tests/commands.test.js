@@ -2046,6 +2046,43 @@ export function runPasteHTML(view) {
     "## 简介\n\nMarkdown是一种[轻量级](https://e.com/a_(b))[标记语言](https://e.com/c)，创始人为[约翰](https://e.com/d)。[[1]](https://e.com/#1)|");
   gives("(263) a link on part of a word", '<p>Two <a href="https://e.com">note</a>s, un<a href="https://e.com">do</a>ne</p>', "Two [note](https://e.com)s, un[do](https://e.com)ne|");
   alone("(263) a sentence that went missing beside a link is still noticed", "|", '<p><a href="https://e.com">你好</a>世界</p>', "你好世界，今天天气很好，我们去公园散步，然后回家");
+  // (266) What pages with buttons, badges and code on them found, copied from Chrome and Safari.
+  const copy = (name, html, plain, want) => check(`(266) ${name}`, want, paste("|", html, plain).shown);
+  copy("a button's label, and a word the page sets in capitals, are not lost words",
+    '<h2>Syntax</h2><div><span>JS</span><button><span>Copy</span></button></div><pre><code>map(f)</code></pre>',
+    "Syntax\njs\nCopy\nmap(f)", "## Syntax\n\nJS\n\n```\nmap(f)\n```\n|");
+  copy("nor is what a badge says", '<h1>React</h1><p><a href="https://e.com/l"><img alt="GitHub license"></a> <img alt="npm version"></p><p>A <b>library</b>.</p>',
+    "React\n\nGitHub license npm version\n\nA library.", "# React\n\nA **library**.|");
+  copy("a formula drawn as a picture stays, as it was written", '<p>So <img alt="{\\displaystyle E=mc^{2}}"> is <b>right</b></p>',
+    "So {\\displaystyle E=mc^{2}} is right", "So {\\displaystyle E=mc^{2}} is **right**|");
+  copy("a heading that is a button is a heading", '<h2><button aria-expanded="true">What is it?</button></h2><p>A <b>note</b>.</p>',
+    "What is it?\n\nA note.", "## What is it?\n\nA **note**.|");
+  copy("a button that opens the text under it is that text's title", '<div><button aria-expanded="true">Shipping</button></div><p>Two <b>days</b>.</p>',
+    "Shipping\n\nTwo days.", "Shipping\n\nTwo **days**.|");
+  copy("a question on a button is not lost", "<p><b>Hi</b></p><button>How do I get my money back?</button>", "Hi\nHow do I get my money back?", "**Hi**\n\nHow do I get my money back?|");
+  copy("nor are two answers on buttons", "<p>The <b>capital</b> of Australia?</p><button>Sydney</button> <button>Canberra</button>", "The capital of Australia?\nSydney Canberra", "The **capital** of Australia?\n\nSydney Canberra|");
+  copy("a page's own button is", "<h2>Install <button>Copy link</button></h2><p>A <b>note</b>.</p><button>复制</button>", "Install Copy link\n\nA note.\n复制", "## Install\n\nA **note**.|");
+  copy("a picture in a sentence is its name", '<p>Let <img alt="n"> be <b>prime</b> and <img alt="k"> even, for all <img alt="m"></p><p><img alt="k"> is <b>odd</b>.</p>',
+    "Let n be prime and k even, for all m\n\nk is odd.", "Let n be **prime** and k even, for all m\n\nk is **odd**.|");
+  copy("a space WebKit lost beside a link or code comes back",
+    '<p>Set <code>this</code>value, and <a href="https://e.com">the map</a>passes<sup><a href="https://e.com/#1">[1]</a></sup>such <b>a</b><b>b</b></p>',
+    "Set this value, and the map passes[1] such a b", "Set `this` value, and [the map](https://e.com) passes[[1]](https://e.com/#1) such **a b**|");
+  copy("a space elsewhere on the page is not taken for one",
+    '<table><tr><th>Name</th><th>Heat</th></tr><tr><td>HI</td><td>26.5</td></tr><tr><td>I<sub>2</sub></td><td>62</td></tr></table><p>So <b>CO</b><sub>2</sub> it is</p>',
+    "Name\tHeat\nHI\t26.5\nI2\t62\n\nSo CO2 it is", "| Name | Heat |\n| --- | --- |\n| HI | 26.5 |\n| I2 | 62 |\n\nSo **CO**2 it is|");
+  copy("and none is made where the page had none", '<p>Two <a href="https://e.com">note</a>s, <b>un</b>done, 中<a href="https://e.com">文</a>字</p>',
+    "Two notes, undone, 中文字", "Two [note](https://e.com)s, **un**done, 中[文](https://e.com)字|");
+  const live = (text) => `<div style="white-space: break-spaces; font-family: Menlo, monospace;">${text.split("\n").map((line) => `<div>${line || "<br>"}</div>`).join("")}</div>`;
+  copy("a code editor in the page is a code block, and the page keeps its shape", `<h2>Try it</h2>${live("if (a) {\n  b();\n\n}")}<p>That <b>is</b> it.</p>`,
+    "Try it\nif (a) {\n  b();\n\n}\nThat is it.", "## Try it\n\n```\nif (a) {\n  b();\n\n}\n```\n\nThat **is** it.|");
+  const mono = (style, lines) => `<h2>Try it</h2><div style="${style}">${lines}</div><p>That <b>is</b> it.</p>`;
+  const fenced = "## Try it\n\n```\nif x:\n  go\n```\n\nThat **is** it.|", said = "Try it\nif x:\n  go\nThat is it.";
+  copy("a font named by the page's own variable is a code font", mono("white-space: break-spaces; font-family: var(--font-code);", "<div>if x:</div><div>  go</div>"), said, fenced);
+  copy("an indent before a coloured word is one", mono("white-space: pre; font-family: Menlo;", "<div>if x:</div><div>  <span>go</span></div>"), said, fenced);
+  copy("line numbers and a button in it are not code", mono("white-space: pre; font-family: Menlo;", '<button>Copy</button><div aria-hidden="true">1</div><div>if x:</div><div>  go</div>'), said.replace("it\nif", "it\nCopy\n1\nif"), fenced);
+  alone("(266) an indent made of hard spaces", "|", mono("font-family: Consolas;", "if x:<br>&nbsp; go"), said);
+  alone("(266) code whose lines are blocks of their own", "|", `<h2>Try it</h2><div style="font-family: Menlo"><div style="white-space: pre">if x:</div><div style="white-space: pre">  go</div></div><p>That <b>is</b> it.</p>`, said);
+  alone("(266) a copy of nothing but that", "|", live("if (a) {\n  b();\n}"), "if (a) {\n  b();\n}");
   const started = performance.now();
   paste("|", `<p><b>Log</b></p><p>${"a line of a log that says a little more \u00a0<br>".repeat(16000)}</p>`, "Log a line of a log that says a little more");
   const took = performance.now() - started;

@@ -28,16 +28,20 @@ type List = Extract<Block, { kind: "list" }>;
 const FENCES: Record<string, [string, string]> = {
   strong: ["**", "**"], em: ["*", "*"], strike: ["~~", "~~"], mark: ["==", "=="], under: ["<u>", "</u>"],
 };
-const SKIP = new Set(["HEAD", "SCRIPT", "STYLE", "TEMPLATE", "NOSCRIPT", "BUTTON", "SVG", "IFRAME", "SELECT", "TEXTAREA", "OBJECT"]);
+const SKIP = new Set(["HEAD", "SCRIPT", "STYLE", "TEMPLATE", "NOSCRIPT", "SVG", "IFRAME", "SELECT", "TEXTAREA", "OBJECT"]);
 const BLOCKS = new Set([
   "ADDRESS", "ARTICLE", "ASIDE", "BODY", "CENTER", "DD", "DETAILS", "DIV", "DL", "DT", "FIGCAPTION", "FIGURE", "FOOTER",
   "FORM", "HEADER", "HTML", "LI", "MAIN", "NAV", "P", "SECTION", "SUMMARY", "TBODY", "TD", "TH", "TR",
 ]);
-const MONOSPACE = /mono|menlo|monaco|consolas|courier|"?sf mono|fira code|source code/i;
+const MONOSPACE = /mono|var\(--[\w-]*code|menlo|monaco|consolas|courier|"?sf mono|fira code|source code/i;
 const MAX_DEPTH = 150;
 const MAX_HTML = 2_000_000;
 
 // ---- reading ------------------------------------------------------------------------------------
+
+/** What a page's own buttons say. The words of any other are the page's, and are kept (266). */
+const ACTION = /^(?:cop(?:y|ied)!?(?: (?:code|page|link|url|text|to clipboard))?|link copied!?|run|run code|reset|clear|play|reload|edit|share|fork|download|print|toggle|menu|search|close|expand|collapse|show (?:more|less)|view code|try it|复制|复制代码|已复制|運行|运行|重置|编辑|分享|下载|展开|收起)$/i;
+const isAction = (el: Element) => el.tagName === "BUTTON" && ACTION.test((el.textContent ?? "").trim().replace(/\s+/g, " "));
 
 interface Context { marks: Mark[]; code: boolean; pre: boolean; heading: boolean; depth: number }
 
@@ -46,27 +50,112 @@ class Reader {
   prose = false;
   /** Lines whose indent means something, outside a code block. Markdown cannot hold it (262). */
   indented = false;
+  /** Words left out on purpose: what a picture is said to show, and what a page's own button does (266). */
+  left = "";
+
+  /** The plain text without its spaces, and where they were. */
+  private letters = "";
+  private readonly spaces = new Set<number>();
+  private at = 0;
+  private misses = 0;
+  /** The last letters read, so that a join near the start of a paragraph is looked up with what came before it. */
+  private read = "";
+
+  constructor(plain: string) {
+    for (const word of plain.toLowerCase().split(/\s+/)) {
+      this.spaces.add(this.letters.length);
+      this.letters += word;
+    }
+  }
+
+  /**
+   * WebKit loses the space between two pieces where a line of its own wrapped. The plain text still has it, and is
+   * looked up by the letters around the join, across paragraphs: `I2` alone is also in "HI 26.5" (266).
+   */
+  private spaced(runs: Run[]): Run[] {
+    const bare = (text: string) => text.toLowerCase().replace(/\s+/g, "");
+    const start = this.read.length;
+    const all = this.read + runs.map((run) => bare(run.text)).join("");
+    this.read = all.slice(-12);
+    let here = start;
+    return runs.flatMap((run, i) => {
+      const last = runs[i - 1];
+      const join = here;
+      here += bare(run.text).length;
+      if (!last || !/\S$/.test(last.text) || !/^\S/.test(run.text) || this.misses >= 200) return [run];
+      const find = (from: number) => {
+        const at = this.letters.indexOf(all.slice(from, join + 12), this.at);
+        if (at >= 0) this.at = at;
+        return at < 0 ? -1 : at + join - from;
+      };
+      let at = find(Math.max(0, join - 12));
+      // The paragraph before may have ended in something left out. Then its own letters, if there are enough.
+      const own = Math.max(start, join - 12);
+      if (at < 0 && all.length - own >= 8) at = find(own);
+      if (at < 0) this.misses++;
+      return this.spaces.has(at) ? [{ text: " ", marks: run.marks.filter((mark) => last.marks.includes(mark)) }, run] : [run];
+    });
+  }
+
+  /** Whether the plain text has these words. */
+  private holds(words: string): boolean {
+    return this.letters.includes(words.toLowerCase().replace(/\s+/g, ""));
+  }
+
+  /** The text of a code block, without the page's buttons and line numbers on it. */
+  private preText(node: Node): string {
+    if (node.nodeType === Node.TEXT_NODE) return node.nodeValue ?? "";
+    if (node.nodeName === "BR") return "\n";
+    let out = "";
+    node.childNodes.forEach((child) => {
+      if (child instanceof Element && child.getAttribute("aria-hidden") === "true") return;
+      if (child instanceof Element && isAction(child)) {
+        this.left += ` ${child.textContent}`;
+        return;
+      }
+      if (out && !out.endsWith("\n") && BLOCKS.has(child.nodeName)) out += "\n";
+      out += this.preText(child);
+    });
+    return out;
+  }
 
   blocks(parent: Node, context: Context): Block[] {
     const out: Block[] = [];
     let runs: Run[] = [];
+    let pictures: { at: number; name: string }[] = [];
     const flush = () => {
-      for (const paragraph of paragraphs(runs)) out.push({ kind: "text", runs: paragraph });
+      // A picture in a sentence stands for a word of it, a formula's `n`, so its name is written there (266).
+      for (const { at, name } of pictures) {
+        const before = runs.slice(0, at).map((run) => run.text).join("").split("\n").pop()!;
+        const after = runs.slice(at + 1).map((run) => run.text).join("").split("\n")[0]!;
+        const inSentence = /[\p{L}\p{N}]/u.test(before) || (name.length <= 3 && /[\p{L}\p{N}]/u.test(after));
+        if (inSentence && this.holds(name)) runs[at]!.text = name;
+        else this.left += ` ${name}`;
+      }
+      pictures = [];
+      for (const paragraph of paragraphs(this.spaced(runs))) out.push({ kind: "text", runs: paragraph });
       runs = [];
     };
     const visit = (node: Node, from: Context): void => {
       if (from.depth > MAX_DEPTH) throw new Error("too deep");
       if (node.nodeType === Node.TEXT_NODE) {
         let text = (node.nodeValue ?? "").replace(/\r\n?/g, "\n").replace(/\u00a0/g, " ");
+        const lineStart = (runs.at(-1)?.text ?? "\n").endsWith("\n");
         if (!from.pre) text = text.replace(/[ \t\n\f]+/g, " ");
         else if (/\n(?:\t| {2,})\S/.test(text)) this.indented = true;
-        else if (from.code && /^(?:\t| {2,})\S/.test(text) && (runs.at(-1)?.text ?? "\n").endsWith("\n")) this.indented = true;
+        if (from.code && !from.pre && lineStart && /^[ \t\n]*\u00a0[\u00a0 ]/.test(node.nodeValue ?? "")) this.indented = true;
+        else if (from.code && /^(?:\t| {2,})(?:\S|$)/.test(text) && lineStart) this.indented = true;
         if (!from.code && /\S/.test(text)) this.prose = true;
         if (text) runs.push({ text, marks: from.marks });
         return;
       }
-      if (!(node instanceof Element) || SKIP.has(node.tagName.toUpperCase())) return;
+      if (!(node instanceof Element)) return;
       const el = node as HTMLElement;
+      if (SKIP.has(el.tagName.toUpperCase())) return;
+      if (isAction(el)) {
+        this.left += ` ${el.textContent}`;
+        return;
+      }
       const style = el.style;
       if (el.hidden || el.getAttribute("aria-hidden") === "true" || style?.display === "none") return;
       const tag = el.tagName;
@@ -75,9 +164,14 @@ class Reader {
         return;
       }
       if (tag === "IMG") {
-        // An emoji drawn as a picture is still that emoji. Any other image is dropped, as it was.
+        // An emoji drawn as a picture is still that emoji, and a formula that formula (266). Any other
+        // image is dropped, as it was.
         const alt = el.getAttribute("alt") ?? "";
-        if (alt.length <= 12 && /^\p{Extended_Pictographic}/u.test(alt)) runs.push({ text: alt, marks: from.marks });
+        if ((alt.length <= 12 && /^\p{Extended_Pictographic}/u.test(alt)) || /[\\^={}]/.test(alt)) runs.push({ text: alt, marks: from.marks });
+        else if (alt.trim()) {
+          pictures.push({ at: runs.length, name: alt.trim() });
+          runs.push({ text: "", marks: from.marks });
+        }
         return;
       }
       const inner = this.within(el, from);
@@ -103,7 +197,7 @@ class Reader {
         if (words.some((r) => /\S/.test(r.text))) out.push({ kind: "heading", level: Number(tag[1]), runs: words });
       } else if (tag === "PRE") {
         flush();
-        out.push({ kind: "code", text: preText(el).replace(/\r\n?/g, "\n").replace(/\n$/, "") });
+        out.push({ kind: "code", text: this.preText(el).replace(/\r\n?/g, "\n").replace(/\n$/, "") });
       } else if (tag === "HR") {
         flush();
         out.push({ kind: "rule" });
@@ -120,8 +214,18 @@ class Reader {
         out.push(...this.table(el as HTMLTableElement, inner));
       } else if (BLOCKS.has(tag)) {
         flush();
+        const before = this.indented, start = out.length;
         children(inner);
         flush();
+        // A code editor in the page: a code block is the one place that holds its lines' indent (266).
+        if (this.indented && !before && inner.code && inner.pre && !(from.code && from.pre)) {
+          const text = this.preText(el).replace(/\r\n?/g, "\n").replace(/\u00a0/g, " ").replace(/^\n|\n$/g, "");
+          // One line alone is a piece of a block whose lines are elements of their own, so that stays plain.
+          if (text.includes("\n")) {
+            out.splice(start, Infinity, { kind: "code", text });
+            this.indented = false;
+          }
+        }
       } else {
         children(inner);
       }
@@ -236,17 +340,6 @@ function textOf(block: Block): Run[][] {
     case "list": return block.items.flatMap((item) => item.blocks.flatMap(textOf));
     case "table": return block.rows.map((cells) => cells.flatMap((runs, i) => (i ? [{ text: "\t", marks: [] as Mark[] }, ...runs] : runs)));
   }
-}
-
-function preText(node: Node): string {
-  if (node.nodeType === Node.TEXT_NODE) return node.nodeValue ?? "";
-  if (node.nodeName === "BR") return "\n";
-  let out = "";
-  node.childNodes.forEach((child) => {
-    if (out && !out.endsWith("\n") && BLOCKS.has(child.nodeName)) out += "\n";
-    out += preText(child);
-  });
-  return out;
 }
 
 /** Word writes a list as paragraphs that carry their level in a style of its own. */
@@ -510,7 +603,8 @@ function insideConstruct(state: EditorState, pos: number): boolean {
 /** Every word of the plain text has to be in what is written, or the plain text is what is pasted. */
 function keepsEveryWord(plain: string, written: string): boolean {
   // Without its links first: a Chinese clause is one word here, and a link inside would split it (263).
-  const words = (text: string) => text.replace(/\]\((?:[^()\s]|\([^()\s]*\))*\)/g, "").replace(/<\/?u>|[*~=`[\]]/g, "").split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+  // In one case: WebKit writes a word as the page's style draws it, `js` as `JS` (266).
+  const words = (text: string) => text.toLowerCase().replace(/\]\((?:[^()\s]|\([^()\s]*\))*\)/g, "").replace(/<\/?u>|[*~=`[\]]/g, "").split(/[^\p{L}\p{N}]+/u).filter(Boolean);
   const have = new Set(words(written));
   const wanted = words(plain);
   const missing = wanted.filter((word) => !have.has(word) && !/^\d{1,3}$/.test(word)).length;
@@ -533,12 +627,12 @@ export function htmlInsertion(state: EditorState, html: string, plain: string): 
   if (!html || html.length > MAX_HTML || insideConstruct(state, from) || insideConstruct(state, to)) return null;
   try {
     // A document with no window: nothing in it runs or loads, and none of its nodes reach the page.
-    const reader = new Reader();
+    const reader = new Reader(plain);
     const blocks = reader.blocks(copied(html).body, { marks: [], code: false, pre: false, heading: false, depth: 0 });
     const formatted = blocks.some((b) => b.kind !== "text" || b.runs.some((run) => run.marks.length > 0));
     if (!reader.prose || !formatted || reader.indented) return null;
     const placed = place(state, from, to, blocks);
-    return placed && keepsEveryWord(plain, placed.insert) ? placed : null;
+    return placed && keepsEveryWord(plain, `${placed.insert} ${reader.left}`) ? placed : null;
   } catch {
     return null;
   }
