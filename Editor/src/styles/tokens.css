@@ -149,7 +149,6 @@
 
   --footer-height: 34px;
   --formatbar-height: 38px;
-  --fade-height: 44px;
 
   /* Fixed width — "width never changes" is rule 2. The measure inside it is narrower still, so long
    * lines stay readable rather than running the full width of the pane. */
@@ -158,13 +157,8 @@
    * which is the point — 640 px against a 692 pt pane meant the text sat in a 44 px gutter on the
    * left and a 96 px one on the right, and the pane read as mostly empty. */
   --content-measure: 680px;
-  /* Bottom padding has to clear `--fade-height`, not merely look generous.
-   *
-   * It was 32px against a 44px fade, so with auto-sizing on — where the pane ends exactly where the
-   * note does — the last line of every note sat *inside* the gradient and rendered half washed out.
-   * That reads as the text being cut off rather than as a scroll hint. 52px puts a clear 8px
-   * between the last baseline and the top of the fade. */
-  --content-padding: 6px 22px 52px;
+  /* 16px under the last line. The bottom fade is gone by the end of a note, so nothing has to clear it (269). */
+  --content-padding: 6px 22px 16px;
 
   /* Width lives in `--overlay-width` — the switcher and ⌘K are one component in two modes
    * (decision 46), so there is deliberately no switcher-specific width token here to drift from it.

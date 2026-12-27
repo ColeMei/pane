@@ -382,7 +382,7 @@ export function runRenumber(view, doc, bar) {
  * counts. Every absolute number written down in this project has been wrong within two releases
  * (see the ⌘K panel height note), and what these two bugs actually were is *movement*.
  */
-export function runLayout(view, doc) {
+export async function runLayout(view, doc) {
   const failures = [];
   let checked = 0;
 
@@ -605,6 +605,35 @@ export function runLayout(view, doc) {
     check("(254) moving the caret up never puts it in the fade", true, nearest >= 16);
     scrollTo(0);
     check("(254) back at the top it is gone", "0px", depth());
+
+    // (269) The bottom fades only while text is hidden there, so nothing has to be kept clear of it.
+    const below = () => content.style.getPropertyValue("--scroll-fade-below") || "0px";
+    const end = () => view.scrollDOM.scrollHeight - view.scrollDOM.clientHeight;
+    check("(269) with text below, the bottom fades", "44px", below());
+    const frames = () => new Promise((resolve) => setTimeout(resolve, 60));
+    for (let k = 0; k < 3; k++) { scrollTo(end()); await frames(); }
+    const tall = view.contentHeight;
+    check("(269) at the end it does not", "0px", below());
+    scrollTo(end() - 16);
+    check("(269) nor while only the space under the last line is hidden", "0px", below());
+    scrollTo(end() - 26);
+    check("(269) it grows with what is hidden", "10px", below());
+    check("(269) and the note is as tall with it as without", tall, view.contentHeight);
+    let lowest = Infinity;
+    view.dispatch({ selection: { anchor: view.state.doc.line(61).from }, scrollIntoView: true });
+    view.measure();
+    for (let n = 63; n < 101; n += 2) {
+      view.dispatch({ selection: { anchor: view.state.doc.line(n).from }, scrollIntoView: true });
+      view.measure();
+      lowest = Math.min(lowest, content.getBoundingClientRect().bottom - view.coordsAtPos(view.state.selection.main.head).bottom);
+    }
+    check("(269) moving the caret down never puts it in the fade", true, lowest >= 44);
+    view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: "one line" }, selection: { anchor: 8 } });
+    view.measure();
+    await frames();
+    check("(269) a note that fits has none", "0px", below());
+    const last = view.contentDOM.querySelector(".cm-line").getBoundingClientRect();
+    check("(269) 16 px under the last line", 16, Math.round(view.contentHeight + view.contentDOM.getBoundingClientRect().top - last.bottom));
   }
 
   return { checked, failures };

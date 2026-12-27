@@ -200,6 +200,8 @@ let currentFilename: string | null = null;
 
 /** How deep a scrolled note fades under the title bar, and so how far down the caret has to stay (254). */
 const SCROLL_FADE = 16;
+/** How deep the bottom fade gets (269). */
+const FADE_BELOW = 44;
 
 const editorTheme = EditorView.theme({
   "&": { height: "100%" },
@@ -379,6 +381,8 @@ const updateListener = EditorView.updateListener.of((update) => {
       scrollLine: update.state.doc.lineAt(head).number,
     });
   }
+
+  if (update.geometryChanged) update.view.requestMeasure(fadeMeasure);
 
   // The format bar's pressed fill follows the caret, so it has to be refreshed on both — a doc
   // change can move in or out of a construct without the selection being "set".
@@ -796,7 +800,7 @@ function baseExtensions(): Extension[] {
     markdownLanguage.data.of({ closeBrackets: { brackets: ["(", "[", "`"] } }),
     closeBrackets(),
 
-    EditorView.scrollMargins.of(() => ({ top: SCROLL_FADE })),
+    EditorView.scrollMargins.of(() => ({ top: SCROLL_FADE, bottom: FADE_BELOW })),
     // Its own marks, not part of live preview's: those are ranges the caret cannot enter (255).
     spell.extension,
     livePreview((target) => send({ type: "openLink", target })),
@@ -947,12 +951,27 @@ const view = new EditorView({
 // changes: past the first line a scroll costs nothing (254).
 const contentEl = paneEl.querySelector<HTMLElement>(".pane__content")!;
 let scrollFade = 0;
+let fadeBelow = 0;
 view.scrollDOM.addEventListener("scroll", () => {
   const depth = Math.max(0, Math.min(SCROLL_FADE, Math.round(view.scrollDOM.scrollTop)));
-  if (depth === scrollFade) return;
-  scrollFade = depth;
-  contentEl.style.setProperty("--scroll-fade", `${depth}px`);
+  if (depth !== scrollFade) {
+    scrollFade = depth;
+    contentEl.style.setProperty("--scroll-fade", `${depth}px`);
+  }
+  measureFadeBelow();
 }, { passive: true });
+
+/** The bottom fades by as much text as is hidden under it, so at the end of a note there is none (269).
+ *  The space under the last line is not text. */
+function measureFadeBelow(): void {
+  const { scrollHeight, clientHeight, scrollTop } = view.scrollDOM;
+  const depth = Math.max(0, Math.min(FADE_BELOW, Math.round(scrollHeight - clientHeight - scrollTop - view.documentPadding.bottom)));
+  if (depth === fadeBelow) return;
+  fadeBelow = depth;
+  contentEl.style.setProperty("--scroll-fade-below", `${depth}px`);
+}
+
+const fadeMeasure = { key: "fade-below", read: measureFadeBelow };
 
 // Scratch-only in-page keystroke timing for the 1 MiB typing bench (PLAN-0.8.0 §7).
 // Inactive unless `setBenchPaintEnabled(true)` is called by the bench harness.
@@ -1539,6 +1558,7 @@ new ResizeObserver(() => {
   reportDragRegions();
   placeOverlays();
 }).observe(paneEl);
+new ResizeObserver(measureFadeBelow).observe(view.scrollDOM);
 
 /* The pin enters and leaves the title bar with the pane's pinned state (decision 54), which moves
  * the buttons beside it — and the drag-exclusion rects Swift hit-tests are measured from those

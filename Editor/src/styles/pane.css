@@ -473,7 +473,7 @@ body {
     to bottom,
     transparent 0,
     #000 var(--scroll-fade, 0px),
-    #000 calc(100% - var(--fade-height)),
+    #000 calc(100% - var(--scroll-fade-below, 0px)),
     transparent 100%
   );
   -webkit-mask-image: var(--note-mask);
