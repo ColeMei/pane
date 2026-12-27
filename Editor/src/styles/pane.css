@@ -756,6 +756,7 @@ body {
   font: inherit;
   font-size: 12px;
   color: var(--text-primary);
+  caret-color: var(--accent);
 }
 
 .find__input::placeholder {

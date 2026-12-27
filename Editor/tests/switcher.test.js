@@ -981,5 +981,12 @@ export async function run(view, bar, doc) {
     window.paneHost.openActions();
   }
 
+  for (const field of doc.querySelectorAll('input:not([type="checkbox"])')) {
+    const accent = doc.createElement("i"); accent.style.color = "var(--accent)"; doc.body.append(accent);
+    const [want, got] = [getComputedStyle(accent).color, getComputedStyle(field).caretColor];
+    check(`(284) the caret in ${field.className} is the accent`, want, got, want === got);
+    accent.remove();
+  }
+
   return { checked, failures };
 }

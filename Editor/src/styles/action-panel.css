@@ -113,6 +113,7 @@
   font-family: inherit;
   font-size: var(--overlay-search-size);
   color: var(--text-primary);
+  caret-color: var(--accent);
   outline: none;
 }
 
