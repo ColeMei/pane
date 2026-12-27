@@ -627,6 +627,7 @@ final class PaneController: NSObject {
         // opened — a filename that turned out to be missing never reaches this line, which is what
         // keeps Back from walking onto a note that has since been deleted.
         if recordingHistory { recordVisit(filename) }
+        shown.show(filename)
         // Opening a real note ends any draft. The draft's own text, if it had any, was written by
         // the `flush(trigger: .noteSwitched)` every caller of `open` runs first.
         writes.advanceDraftGeneration()
@@ -798,6 +799,7 @@ final class PaneController: NSObject {
     /// changes here is which file the buffer belongs to.
     private func adoptDraft(filename: String, hash: String) {
         recordVisit(filename)
+        shown.show(filename)
         currentFilename = filename
         baselineHash = hash
         // Decision 103. This is the exact case the decision exists for: the file has just appeared
@@ -916,6 +918,7 @@ final class PaneController: NSObject {
             guard let self else { return }
             self.writes.finishDelete(filename: filename)
             guard let stored else { return }
+            self.shown.forget(filename)
             self.undoableDelete = UndoableDelete(
                 storedName: stored, entry: self.state.value.notes[filename],
                 wasOpen: filename == self.currentFilename, session: self.vault.currentSession.id
@@ -1050,6 +1053,7 @@ final class PaneController: NSObject {
         // sibling, so the pane follows its own words there rather than sitting on a file it
         // is no longer allowed to write. Nothing is lost and nothing goes read-only.
         currentFilename = sibling
+        shown.rename(filename, to: sibling)
         baselineHash = hash
         state.update { s in
             var moved = s.note(filename)
@@ -1218,6 +1222,7 @@ final class PaneController: NSObject {
         lastReportedCaret = 0
         history.removeAll()
         historyIndex = -1
+        shown.clear()
         let session = vault.currentSession
         editor.call("forgetHistories")
         editor.call("loadNote", ["", "", 0, false]) { [weak self] in
@@ -1302,6 +1307,7 @@ final class PaneController: NSObject {
         // Back and Forward hold filenames, so an un-rewritten entry is a ⌘[ onto a file that no
         // longer exists — which `open` would then treat as a missing note and drop from state.
         for index in history.indices where history[index] == old { history[index] = new }
+        shown.rename(old, to: new)
         writes.repoint(from: old, to: new)
 
         // The web layer is told for the same reason the conflict path tells it: `loadNote` is the
@@ -1616,6 +1622,7 @@ final class PaneController: NSObject {
         writeTimer?.cancel()
         writeTimer = nil
         writes.forgetExternallyDeleted(filename)
+        shown.forget(filename)
 
         let unsavedEdits = baselineHash != nil && bufferHash != baselineHash
         let text = bufferText
@@ -1737,6 +1744,7 @@ final class PaneController: NSObject {
                     page.hasMore ? "true" : "false",
                     String(page.indexedNotes),
                     prefetch ? "true" : "false",
+                    EditorWebView.encode(self.shown.before(self.currentFilename)),
                 ]
             ) { [weak self] in
                 guard let self,
@@ -1791,6 +1799,8 @@ final class PaneController: NSObject {
     /// one that starts fresh. It is also the reason there is no schema change here.
     private var history: [String] = []
     private var historyIndex = -1
+
+    private var shown = ShownNotes()
 
     /// Long enough that Back never runs out in a real session, short enough to stay a rounding error
     /// in a process that runs for weeks.

@@ -52,7 +52,7 @@ function realisticallyBandedNotes() {
   return out;
 }
 
-export function run(view, bar, doc) {
+export async function run(view, bar, doc) {
   const failures = [];
   let checked = 0;
 
@@ -909,6 +909,47 @@ export function run(view, bar, doc) {
     window.paneHost[close]();
     window.paneHost.focusEditor();
     check(`(252) …and with ${name} closed it reaches the note`, true, view.contentDOM === doc.activeElement, view.contentDOM === doc.activeElement);
+  }
+
+  // ---- (268) ⌘P opens on the note before this one --------------------------------------------------
+  {
+    const listEl = doc.getElementById("switcher-list") ?? doc.querySelector(".switcher__list");
+    const at = () => listEl.querySelector('.switcher__row[aria-selected="true"]')?.dataset.index ?? "none";
+    const opens = (rows, before, then) => {
+      window.paneHost.openSwitcher();
+      window.paneHost.showNotes(rows, rows.length, "", undefined, undefined, false, undefined, false, before);
+      const got = then ? then() : at();
+      doc.querySelector(".switcher__search").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+      return got;
+    };
+    const rows = notes(40).map((note, k) => ({ ...note, filename: `n${k}.md`, current: k === 0 || undefined }));
+    const same = (name, want, got) => check(`(268) ${name}`, want, got, want === got);
+    same("on the note before", "3", opens(rows, "n3.md"));
+    same("with none, on the first that is not open", "1", opens(rows, null));
+    same("nor when it is gone", "1", opens(rows, "deleted.md"));
+    same("with the open note further down, on the first", "0", opens(rows.map((note, k) => ({ ...note, current: k === 5 || undefined })), null));
+    same("with one note, on that one", "0", opens(rows.slice(0, 1), null));
+    same("the order of the rows stays", "Note number 0,Note number 1,Note number 2",
+      opens(rows, "n3.md", () => [...listEl.querySelectorAll(".switcher__title")].slice(0, 3).map((el) => el.textContent.trim()).join(",")));
+    same("far down the list it is on screen", true, opens(rows, "n33.md", () => {
+      const row = listEl.querySelector('.switcher__row[aria-selected="true"]').getBoundingClientRect(), box = listEl.getBoundingClientRect();
+      return row.top >= box.top - 1 && row.bottom <= box.bottom + 1;
+    }));
+    // The pane is still the note's height when the rows arrive, and grows after.
+    const pane = doc.querySelector(".pane"), tall = pane.style.height;
+    pane.style.height = "240px";
+    window.paneHost.openSwitcher();
+    window.paneHost.showNotes(rows, rows.length, "", undefined, undefined, false, undefined, false, "n2.md");
+    pane.style.height = "627px";
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    same("a pane that grows under it shows the list from its top", 0, listEl.scrollTop);
+    doc.querySelector(".switcher__search").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    pane.style.height = tall;
+    same("a row that arrives again does not move the selection back", "4", opens(rows, "n3.md", () => {
+      doc.querySelector(".switcher__search").dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }));
+      window.paneHost.showNotes(rows, rows.length, "", undefined, undefined, false, undefined, false, "n3.md");
+      return at();
+    }));
   }
 
   return { checked, failures };

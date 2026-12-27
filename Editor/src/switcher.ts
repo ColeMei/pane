@@ -264,7 +264,8 @@ export function mountSwitcher(options: SwitcherOptions) {
     matchCount?: number,
     more?: boolean,
     indexed?: number,
-    prefetch = false
+    prefetch = false,
+    before: string | null = null
   ): void {
     // A `requestNotes` already in flight when Recently Deleted opened would otherwise land here and
     // replace the deleted list with the vault's — the two share one panel and one round trip.
@@ -292,6 +293,10 @@ export function mountSwitcher(options: SwitcherOptions) {
       } else if (selected >= rows.length) {
         selected = Math.max(0, rows.length - 1);
       }
+    } else if (!forQuery) {
+      // On the note before this one, so ⌘P ⏎ goes back and forth; with none, the first that is not open (268).
+      const at = rows.findIndex((n) => n.filename === before);
+      selected = Math.max(0, at >= 0 ? at : rows.findIndex((n) => !n.current));
     } else if (selected >= rows.length) {
       selected = Math.max(0, rows.length - 1);
     }
@@ -309,6 +314,10 @@ export function mountSwitcher(options: SwitcherOptions) {
       renderNoResults();
     } else {
       renderRows(total);
+      if (!preserveSelection && !forQuery) {
+        opening = true;
+        showFromTop();
+      }
     }
 
     if (
@@ -566,6 +575,17 @@ export function mountSwitcher(options: SwitcherOptions) {
     options.onLoadMore(activeGeneration, rows.length);
   }
 
+  /** The list from its top, or only as far down as the selected note needs. The pane grows after the rows arrive,
+   *  so this is done again at its new height, until the list is used (268). */
+  let opening = false;
+  function showFromTop(): void {
+    list.scrollTop = 0;
+    scrollSelectedIntoView();
+  }
+  new ResizeObserver(() => { if (opening) showFromTop(); }).observe(list);
+  for (const used of ["wheel", "pointerdown"]) list.addEventListener(used, () => { opening = false; }, { passive: true });
+  search.addEventListener("input", () => { opening = false; });
+
   function scrollSelectedIntoView(): void {
     list
       .querySelector<HTMLElement>(`[data-index="${selected}"]`)
@@ -585,6 +605,7 @@ export function mountSwitcher(options: SwitcherOptions) {
    */
   function move(delta: number): void {
     if (rows.length === 0) return;
+    opening = false;
     select(Math.min(rows.length - 1, Math.max(0, selected + delta)), { scroll: true });
     if (delta > 0 && selected >= rows.length - 15) {
       maybeLoadMore();

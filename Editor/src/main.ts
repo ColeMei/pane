@@ -1401,9 +1401,10 @@ const host = {
     totalMatches?: number,
     hasMore?: boolean,
     indexedNotes?: number,
-    prefetch = false
+    prefetch = false,
+    before: string | null = null
   ): void {
-    switcher.render(notes, total, query, generation, totalMatches, hasMore, indexedNotes, prefetch);
+    switcher.render(notes, total, query, generation, totalMatches, hasMore, indexedNotes, prefetch, before);
   },
 
   appendNotes(notes: NoteSummary[], generation: number, hasMore: boolean): void {
