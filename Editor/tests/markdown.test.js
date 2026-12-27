@@ -1950,6 +1950,37 @@ export function runConstructs(view, doc) {
     r.check("(245) at the same height", plain, i.height(1));
     d.load("x\n\n[^1]: word\n\nPARA\n"); d.at("[^1]", 2);
     r.check("(245) and so does the label's", "[^1]: word", i.lineEl(3).innerText);
+
+    // (283) ⌘-click goes to the note, and from the note back to where it was read.
+    const at = () => { const head = view.state.selection.main.head; const line = view.state.doc.lineAt(head); return `${line.number}:${head - line.from}`; };
+    const click = (n, selector, nth = 0, keys = { metaKey: true }) => {
+      const el = i.lineEl(n).querySelectorAll(selector)[nth] ?? i.lineEl(n);
+      const box = el.getBoundingClientRect();
+      el.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0, clientX: box.left + box.width / 2, clientY: box.top + box.height / 2, ...keys }));
+      window.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+      return at();
+    };
+    const open = (text) => { d.load(`${text}\n\nPARA\n`); d.at("PARA"); };
+    open("one[^1] two[^b] again[^1]\n\n[^1]: first\n[^B]: *second*");
+    r.check("(283) ⌘-click on a number goes to its note", "3:6", click(1, ref, 0));
+    r.check("(283) and back", "1:7", click(3, label));
+    d.at("PARA");
+    r.check("(283) from the second of two", "3:6", click(1, ref, 2));
+    r.check("(283) it goes back to the second", "1:25", click(3, label));
+    d.at("PARA");
+    r.check("(283) capitals do not matter", "4:6", click(1, ref, 1));
+    d.at("PARA");
+    r.check("(283) a note nobody came from goes to the first number", "1:7", click(3, label));
+    open("one[^1] `[^1]` two[^9]\n\n```\n[^9]: code\n```\n\n[^2]: unread");
+    r.check("(283) a number with no note only takes the caret", "1", click(1, ref, 1).split(":")[0]);
+    r.check("(283) and so does a note with no number", "7", click(7, label).split(":")[0]);
+    open("x[^1]\n\n" + "line\n\n".repeat(60) + "[^1]: far");
+    view.scrollDOM.scrollTop = 0; view.measure();
+    click(1, ref); view.measure();
+    const far = view.coordsAtPos(view.state.selection.main.head), page = view.scrollDOM.getBoundingClientRect();
+    r.check("(283) the note is brought into sight", "true true", `${view.scrollDOM.scrollTop > 100} ${far.bottom <= page.bottom && far.top >= page.top}`);
+    open("one[^1]\n\n[^1]: first");
+    r.check("(283) a plain click does not jump", true, click(1, ref, 0, {}) !== "3:6");
   }
   inline("underscore italic", "_italic_", "pane-em");
   inline("underscore bold", "__bold__", "pane-strong");

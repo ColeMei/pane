@@ -25,6 +25,7 @@ import { pendingPair } from "./format-bar";
 import { isAllowedLinkTarget } from "./link-target";
 import { arrivedByEditAfter, revealPolicy } from "./reveal";
 import { blankGap, isBlank } from "./rhythm";
+import { footnoteJump } from "./footnote-jump";
 import { linkFold, linkOpened } from "./link-fold";
 import { heldReveal, pointerSelect, released } from "./pointer-select";
 import type { SyntaxNode } from "@lezer/common";
@@ -447,6 +448,7 @@ export function livePreview(openLink: (target: string) => void): Extension {
     openLastLineAttribute,
     blankLineClickHandler,
     taskClickHandler,
+    footnoteJump,
     linkClickHandler(openLink),
     pointerSelect,
   ];
