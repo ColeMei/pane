@@ -128,6 +128,8 @@ final class SettingsStore {
         let (fresh, outcome) = store.load(default: value)
         guard outcome == .loaded, fresh != value, fresh != lastWrittenOnDisk else { return }
         value = fresh
+        // The file holds this now. Without it, an edit back to what Pane last wrote was taken for Pane's own (284).
+        lastWrittenOnDisk = fresh
         onChange?(fresh)
     }
 
@@ -138,9 +140,16 @@ final class SettingsStore {
     func watchForHandEdits() {
         watcher?.stop()
         let watcher = VaultWatcher { [weak self] paths in
-            guard paths.contains(where: { $0.hasSuffix("settings.json") }) else { return }
+            let settings = paths.contains { $0.hasSuffix("/settings.json") }
+            let themes = paths.filter { $0.contains("/Themes/") }.map { ($0 as NSString).lastPathComponent }
+            guard settings || !themes.isEmpty else { return }
             DispatchQueue.main.async {
-                MainActor.assumeIsolated { self?.reloadFromDisk() }
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if settings { self.reloadFromDisk() }
+                    // The theme in use was edited: the pane shows it as it is saved (284).
+                    if themes.contains(self.value.markdownTheme) { self.onChange?(self.value) }
+                }
             }
         }
         watcher.start(watching: store.url.deletingLastPathComponent())
