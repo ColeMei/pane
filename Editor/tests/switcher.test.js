@@ -952,5 +952,34 @@ export async function run(view, bar, doc) {
     }));
   }
 
+  // ---- (271) ⌘K finds an action by another word for it ----------------------------------------------
+  {
+    const field = doc.querySelector(".actions__search");
+    const finds = (word) => {
+      field.value = word;
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+      return [...doc.querySelectorAll(".actions__label")].map((el) => el.textContent).join(", ");
+    };
+    const same = (name, want, got) => check(`(271) ${name}`, want, got, want === got);
+    window.paneHost.openActions();
+    same("trash is Recently Deleted, then Delete Note", "Recently Deleted, Delete Note", finds("trash"));
+    same("undo", "Recently Deleted", finds("undo"));
+    same("remove", "Delete Note", finds("remove"));
+    same("search", "Browse Notes, Find in Note", finds("search"));
+    same("title", "Rename File…", finds("title"));
+    same("share", "Copy as Markdown, Export…", finds("share"));
+    same("font", "Settings…", finds("font"));
+    same("theme", "Settings…", finds("theme"));
+    same("folder", "Reveal in Finder", finds("folder"));
+    same("a name comes before another word for it", "Copy as Markdown, Duplicate Note", finds("copy"));
+    same("only the start of a word counts", "", finds("rash"));
+    window.paneHost.setAutoSizing(false);
+    same("the name on screen is the one searched", "Enable Window Auto-sizing", finds("enable"));
+    window.paneHost.setAutoSizing(true);
+    same("a search has no lines between its rows", 1, (finds("note"), doc.querySelectorAll(".actions__group").length));
+    finds("");
+    window.paneHost.openActions();
+  }
+
   return { checked, failures };
 }

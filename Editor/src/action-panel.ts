@@ -36,6 +36,26 @@ export interface ActionRow {
   danger?: boolean;
 }
 
+/** Other words people type for an action. A fixed list, matched from the start of a word (271). */
+const WORDS: Record<string, string> = {
+  newNote: "create add",
+  duplicateNote: "copy clone",
+  browseNotes: "search open switch list",
+  pinPane: "keep top favourite",
+  findInNote: "search replace",
+  copyAsMarkdown: "share clipboard",
+  revealInFinder: "folder file show",
+  exportNote: "html share save",
+  autoSizing: "resize height",
+  formatBar: "bold toolbar style",
+  spaceBehaviour: "desktop",
+  hideFromCapture: "screenshot recording private",
+  settings: "preferences theme font accent hotkey",
+  recentlyDeleted: "trash bin restore undo",
+  renameFile: "title name",
+  deleteNote: "trash bin remove",
+};
+
 interface ActionPanelOptions {
   root: HTMLElement;
   pane: HTMLElement;
@@ -207,10 +227,15 @@ export function mountActionPanel(options: ActionPanelOptions) {
     );
   }
 
-  /** Substring, case-insensitive. Fourteen rows do not need fuzzy matching, and fuzzy on a short
-   *  fixed list mostly produces surprising matches rather than helpful ones. */
-  function matches(row: ActionRow, query: string): boolean {
-    return row.label.toLowerCase().includes(query.toLowerCase().trim());
+  /** The rows in their groups, or for a query the names that hold it, then the actions it is another word for (271).
+   *  Not fuzzy: on a short fixed list that mostly gives surprising matches rather than helpful ones. */
+  function matching(query: string): ActionRow[][] {
+    const wanted = query.toLowerCase().trim();
+    if (!wanted) return GROUPS;
+    const all = GROUPS.flat();
+    const named = all.filter((row) => labelFor(row).toLowerCase().includes(wanted));
+    const meant = all.filter((row) => !named.includes(row) && (WORDS[row.id] ?? "").split(" ").some((word) => word.startsWith(wanted)));
+    return [[...named, ...meant]];
   }
 
   function labelFor(row: ActionRow): string {
@@ -236,8 +261,7 @@ export function mountActionPanel(options: ActionPanelOptions) {
     visible = [];
     let html = "";
 
-    for (const group of GROUPS) {
-      const rows = group.filter((row) => matches(row, query));
+    for (const rows of matching(query)) {
       if (rows.length === 0) continue;
 
       html += `<div class="actions__group">`;
