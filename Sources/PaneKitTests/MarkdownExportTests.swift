@@ -27,10 +27,20 @@ func runMarkdownExportTests() {
 
         Check.test("links") {
             Check.equal(MarkdownExport.body(from: "a[[4]](https://e.com/#4)b"), "<p>a<a href=\"https://e.com/#4\">[4]</a>b</p>", "(265) brackets in its words")
+            Check.equal(MarkdownExport.body(from: "[Pane](https://e.com/Pane_(glass)) now"), "<p><a href=\"https://e.com/Pane_(glass)\">Pane</a> now</p>", "(273) brackets in its address")
             Check.equal(
                 MarkdownExport.body(from: "see [the brief](https://example.com/a?b=1&c=2)"),
                 "<p>see <a href=\"https://example.com/a?b=1&amp;c=2\">the brief</a></p>"
             )
+        }
+
+        Check.test("(273) a mark inside a word, or with space on its inner side, is only that character") {
+            for plain in ["set my_var_name to 3", "a_b_c.txt", "https://b.com/a_b_c", "3 * 4 * 5", "a _ b _ c", "_private and my_name", "名_字_里"] {
+                Check.equal(MarkdownExport.body(from: plain), "<p>\(plain)</p>")
+            }
+            Check.equal(MarkdownExport.body(from: "_one_, *two* and __three__"), "<p><em>one</em>, <em>two</em> and <strong>three</strong></p>")
+            Check.equal(MarkdownExport.body(from: "_my_name_ and in*si*de"), "<p><em>my_name</em> and in<em>si</em>de</p>")
+            Check.equal(MarkdownExport.body(from: "*a **b** c*"), "<p><em>a <strong>b</strong> c</em></p>")
         }
 
         Check.test("HTML in the note is text, not markup") {

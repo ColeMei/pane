@@ -315,12 +315,32 @@ public enum MarkdownExport {
             return nil
         }
 
-        /// The `]` that closes a link's words, which may hold brackets of their own (265).
-        func closingBracket(from start: Int) -> Int? {
+        /// The bracket that closes a link's words or its address, which may hold brackets of their own (265, 273).
+        func closingBracket(_ open: Character, _ close: Character, from start: Int) -> Int? {
             var depth = 1
             for j in start..<chars.count {
-                if chars[j] == "[" { depth += 1 } else if chars[j] == "]" { depth -= 1 }
+                if chars[j] == open { depth += 1 } else if chars[j] == close { depth -= 1 }
                 if depth == 0 { return j }
+            }
+            return nil
+        }
+
+        func isWord(_ j: Int) -> Bool { chars.indices.contains(j) && (chars[j].isLetter || chars[j].isNumber) }
+        func isSpace(_ j: Int) -> Bool { !chars.indices.contains(j) || chars[j].isWhitespace }
+
+        /// Where emphasis opened at `at` closes, or nil when the mark is only a character: with a space on its
+        /// inner side, or for `_` inside a word (273).
+        func closingMark(at: Int, width: Int) -> Int? {
+            let mark = chars[at]
+            guard !isSpace(at + width), !(mark == "_" && isWord(at - 1)) else { return nil }
+            var j = at + width
+            while j < chars.count {
+                guard chars[j] == mark else { j += 1; continue }
+                var run = j
+                while run < chars.count, chars[run] == mark { run += 1 }
+                // A pair inside single marks is strong text of its own.
+                if j > at + width, !isSpace(j - 1), !(mark == "_" && isWord(run)), run - j == width || run - j > 2 { return j }
+                j = run
             }
             return nil
         }
@@ -345,9 +365,9 @@ public enum MarkdownExport {
                 continue
             }
 
-            if c == "[", let closeBracket = closingBracket(from: i + 1),
+            if c == "[", let closeBracket = closingBracket("[", "]", from: i + 1),
                closeBracket + 1 < chars.count, chars[closeBracket + 1] == "(",
-               let closeParen = closing(")", from: closeBracket + 2) {
+               let closeParen = closingBracket("(", ")", from: closeBracket + 2) {
                 let label = String(chars[(i + 1)..<closeBracket])
                 let href = String(chars[(closeBracket + 2)..<closeParen])
                 out += "<a href=\"\(escape(href))\">\(inline(label))</a>"
@@ -386,12 +406,12 @@ public enum MarkdownExport {
 
             // `**` before `*`, or every strong run opens an emphasis and never closes.
             if c == "*" || c == "_" {
-                if i + 1 < chars.count, chars[i + 1] == c, let close = closing(c, from: i + 2, width: 2) {
+                if i + 1 < chars.count, chars[i + 1] == c, let close = closingMark(at: i, width: 2) {
                     out += "<strong>\(inline(String(chars[(i + 2)..<close])))</strong>"
                     i = close + 2
                     continue
                 }
-                if let close = closing(c, from: i + 1), close > i + 1 {
+                if let close = closingMark(at: i, width: 1) {
                     out += "<em>\(inline(String(chars[(i + 1)..<close])))</em>"
                     i = close + 1
                     continue
