@@ -36,6 +36,12 @@
    * accent and computed transparent for as long as it existed. The caret below is the real one. */
 }
 
+/* The caret opens the note's last blank line to a full one (132), and the space under the note gives up as much, so
+ * the note stays as tall and nothing scrolls (281). */
+.cm-editor .cm-content[data-open-last="block"] { padding-bottom: max(0px, var(--content-below) - 1lh + var(--blank-line-height)); }
+.cm-editor .cm-content[data-open-last="after"] { padding-bottom: max(0px, var(--content-below) - 1lh + var(--after-gap)); }
+.cm-editor .cm-content[data-open-last="item"] { padding-bottom: max(0px, var(--content-below) - 1lh + var(--item-gap)); }
+
 /* The one left edge: text, markers, a quote's bar, a code block's fill and a rule all start here
  * (250). It was CodeMirror's own `0 2px 0 6px`, which outranked the `padding: 0` written here. */
 .cm-editor .cm-line {

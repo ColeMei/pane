@@ -158,7 +158,8 @@
    * left and a 96 px one on the right, and the pane read as mostly empty. */
   --content-measure: 680px;
   /* 16px under the last line. The bottom fade is gone by the end of a note, so nothing has to clear it (269). */
-  --content-padding: 6px 22px 16px;
+  --content-below: 16px;
+  --content-padding: 6px 22px var(--content-below);
 
   /* Width lives in `--overlay-width` — the switcher and ⌘K are one component in two modes
    * (decision 46), so there is deliberately no switcher-specific width token here to drift from it.

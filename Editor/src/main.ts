@@ -329,7 +329,9 @@ function reportContentHeight(): void {
   const bar = [".find", ".format-bar", ".pane__footer"]
     .map((selector) => paneEl.querySelector<HTMLElement>(selector))
     .find((element) => (element?.offsetHeight ?? 0) > 0);
-  const chrome = titleBarEl.offsetHeight + (bar?.offsetHeight ?? 0) + bannerEl.offsetHeight;
+  // The pane's own edges too, or a note that fits has 2px to scroll (281).
+  const edges = paneEl.offsetHeight - paneEl.clientHeight;
+  const chrome = titleBarEl.offsetHeight + (bar?.offsetHeight ?? 0) + bannerEl.offsetHeight + edges;
 
   const height = Math.ceil(content + chrome);
 

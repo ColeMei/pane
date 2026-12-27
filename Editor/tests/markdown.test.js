@@ -3538,6 +3538,16 @@ export async function runAskedHeight(view) {
   for (const [name, text] of [["at the end", "Pad.\n\npara\n"], ["under a list", "Pad.\n\n- a\n"], ["under a heading", "Pad.\n\n## h\n"]]) {
     r.check(`(275) a caret on the blank line ${name} makes the pane no taller`, await asked(text, 0), await asked(text, text.length));
   }
+  // (281) The note is as tall with the caret there, or its first line would go up under the title bar.
+  for (const [name, text] of [["text", "Pad.\n\npara\n"], ["a list", "Pad.\n\n- a\n"]]) {
+    const tall = (at) => { window.paneHost.loadNote("h.md", text, at, false); view.measure(); return round(view.contentHeight); };
+    r.check(`(281) opening the last blank line, under ${name}, makes the note no taller`, tall(0), tall(text.length));
+    r.check("(281) and the line is a full one", 22, round(view.lineBlockAt(text.length).height));
+  }
+  // (281) The note has the room it asked for: the pane's edges are not counted as part of it.
+  const rest = await asked("Pad.\n\npara\n", 0);
+  const pane = document.querySelector(".pane");
+  r.check("(281) a pane as tall as was asked has nothing to scroll", Math.ceil(view.contentHeight), rest - (pane.offsetHeight - document.querySelector(".pane__content").clientHeight));
   window.requestAnimationFrame = frames;
   handlers.pane = app;
   window.paneHost.loadNote("", "", 0, false);

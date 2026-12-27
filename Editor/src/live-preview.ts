@@ -339,6 +339,23 @@ const taskClickHandler = EditorView.domEventHandlers({
   },
 });
 
+/** What the note's last line stands for when it is blank and the caret has opened it (132), or null. */
+function openLastLine(view: EditorView): "item" | "after" | "block" | null {
+  const { state } = view;
+  const { main } = state.selection;
+  const n = state.doc.lines;
+  if (!view.hasFocus || !main.empty || n === 1 || state.doc.lineAt(main.head).number !== n || !isBlank(state, n)) return null;
+  for (let node: SyntaxNode | null = syntaxTree(state).resolveInner(state.doc.length, 1); node; node = node.parent) {
+    if (node.name === "FencedCode" || node.name === "CodeBlock") return null;
+  }
+  return blankGap(state, n);
+}
+
+const openLastLineAttribute = EditorView.contentAttributes.of((view) => {
+  const gap = openLastLine(view);
+  return gap ? { "data-open-last": gap } : null;
+});
+
 /**
  * How much taller the caret's line is than the collapsed blank line it would otherwise be.
  *
@@ -381,7 +398,9 @@ export function caretBlankLineSlack(view: EditorView): number {
   rule.remove();
 
   const slack = view.lineBlockAt(line.from).height - collapsed;
-  return slack > 0 ? slack : 0;
+  // The space under the note has taken in what it could of the last line's (281).
+  const below = openLastLine(view) ? Number.parseFloat(getComputedStyle(view.dom).getPropertyValue("--content-below")) || 0 : 0;
+  return Math.max(0, slack - below);
 }
 
 /**
@@ -425,6 +444,7 @@ export function livePreview(openLink: (target: string) => void): Extension {
       },
     }),
     rangedSelectionAttribute,
+    openLastLineAttribute,
     blankLineClickHandler,
     taskClickHandler,
     linkClickHandler(openLink),
