@@ -351,8 +351,7 @@ body {
  * chrome — decision 24's Pinned rule is explicit that this is all there is.
  *
  * So the pin must actually FILL, not merely change colour: an outline pin tinted accent is too close
- * to a hovered pin, and then nothing on screen tells you the note is pinned.
- * `r` and `fill` are SVG geometry/paint properties and settable from CSS in this engine. */
+ * to a hovered pin, and then nothing on screen tells you the note is pinned. */
 /* Not in the title bar at all unless the pane is pinned (decision 54). An always-present outline
  * pin was the one icon up here that could not be read off its own drawing: it looked like "keep on
  * top", it means "sorts first in ⌘P" (decision 180 took the hotkey half off), and three of the four
@@ -368,14 +367,6 @@ body {
   background: color-mix(in oklab, var(--accent) 14%, transparent);
 }
 
-.pane[data-pinned] .pin-head {
-  fill: currentColor;
-  r: 3.4;
-}
-
-.pane[data-pinned] .pin-stem {
-  stroke-width: 1.8;
-}
 
 /* ---- Banner ------------------------------------------------------------------------------------
  * The brief calls this "the hardest piece of chrome in the product: maximum information density,

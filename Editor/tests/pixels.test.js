@@ -113,5 +113,24 @@ export async function run(view, _bar, doc) {
   }
   window.paneHost.applySettings({ appearance: "system", accent: "#c98a1f" });
 
+  // ---- (272) ⌘P draws the pin and the trash ⌘K draws ------------------------------------------------
+  {
+    window.paneHost.openSwitcher();
+    window.paneHost.showNotes([{ filename: "a.md", title: "A", time: "now", preview: "a", pinned: true }, { filename: "b.md", title: "B", time: "now", preview: "b" }], 2, "");
+    const drawing = (svg) => [...svg.querySelectorAll("path")].map((el) => el.getAttribute("d")).join(" ");
+    const row = {}, menu = {};
+    for (const [name, selector] of [["pin", "[data-pin] svg"], ["trash", "[data-delete] svg"], ["mark", ".switcher__pin svg"]]) row[name] = doc.querySelector(selector);
+    const bar = doc.querySelector("#pin svg");
+    window.paneHost.openSwitcher();
+    window.paneHost.openActions();
+    for (const el of doc.querySelectorAll(".actions__row")) menu[el.querySelector(".actions__label").textContent] = drawing(el.querySelector("svg"));
+    window.paneHost.openActions();
+    check("(272) the row's pin", menu["Pin Note"] ?? menu["Unpin Note"], row.pin ? drawing(row.pin) : "none");
+    check("(272) the row's trash", menu["Delete Note"], row.trash ? drawing(row.trash) : "none");
+    check("(272) the mark on a pinned row", menu["Pin Note"] ?? menu["Unpin Note"], row.mark ? drawing(row.mark) : "none");
+    check("(272) the title bar's pin", menu["Pin Note"] ?? menu["Unpin Note"], bar ? drawing(bar) : "none");
+    check("(272) at 14 px, on whole pixels in its button", "14 14", row.pin ? `${row.pin.getAttribute("width")} ${row.pin.getAttribute("height")}` : "none");
+  }
+
   return { checked, failures };
 }

@@ -8,6 +8,7 @@
 
 import { desiredOverlayHeight, OVERLAY_PANEL_HEIGHT, pointerMotion, markOverflow } from "./overlay";
 import { composing } from "./ime";
+import { icon, PIN, TRASH } from "./format-bar";
 
 export interface NoteSummary {
   filename: string;
@@ -69,9 +70,9 @@ interface SwitcherOptions {
  */
 type Mode = "notes" | "deleted";
 
-const PIN_SVG = `<svg width="11" height="11" viewBox="0 0 14 14" aria-hidden="true"><circle cx="7" cy="5" r="3.4" fill="currentColor"/><line x1="7" y1="8" x2="7" y2="13.5" stroke="currentColor" stroke-width="1.8"/></svg>`;
-const TRASH_SVG = `<svg width="12" height="12" viewBox="0 0 14 14" aria-hidden="true"><path d="M3 4h8l-.7 8.5H3.7zM2 4h10M5.5 4V2.5h3V4" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
-const PIN_OUTLINE_SVG = `<svg width="12" height="12" viewBox="0 0 14 14" aria-hidden="true"><circle cx="7" cy="5" r="3" fill="none" stroke="currentColor" stroke-width="1.5"/><line x1="7" y1="8" x2="7" y2="13" stroke="currentColor" stroke-width="1.5"/></svg>`;
+const PIN_SVG = icon(PIN).replace('fill="none"', 'fill="currentColor"');
+const TRASH_SVG = icon(TRASH);
+const PIN_OUTLINE_SVG = icon(PIN);
 
 export function mountSwitcher(options: SwitcherOptions) {
   const { root, pane } = options;
@@ -472,7 +473,7 @@ export function mountSwitcher(options: SwitcherOptions) {
   function actionsHtml(): string {
     return mode === "deleted"
       ? `<span class="switcher__actions"><button class="switcher__action switcher__action--danger" data-forget aria-label="Delete permanently" data-tip="Delete permanently">${TRASH_SVG}</button></span>`
-      : `<span class="switcher__actions"><button class="switcher__action" data-pin aria-label="Pin" data-tip="Pin ⌘⏎">${PIN_OUTLINE_SVG}</button><button class="switcher__action" data-delete aria-label="Delete" data-tip="Delete ${options.deleteKeyCaps()}">✕</button></span>`;
+      : `<span class="switcher__actions"><button class="switcher__action" data-pin aria-label="Pin" data-tip="Pin ⌘⏎">${PIN_OUTLINE_SVG}</button><button class="switcher__action" data-delete aria-label="Delete" data-tip="Delete ${options.deleteKeyCaps()}">${TRASH_SVG}</button></span>`;
   }
 
   function buildRowsHtml(slice: NoteSummary[], startIndex: number): string {
