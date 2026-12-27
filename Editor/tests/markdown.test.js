@@ -3726,7 +3726,9 @@ export async function runSetAndPlace(view, doc) {
   const scroller = { left: box(pane).left + pane.clientLeft, right: box(pane).left + pane.clientLeft + pane.clientWidth };
   r.check("(280) it is as wide as the pane", `${scroller.left} ${scroller.right}`, `${box(wash()).left} ${box(wash()).right}`);
   r.check("(280) it is behind the text", "-1", style().zIndex);
-  r.check("(280) it holds and fades in 1.35 s", "1.35s pane-place", `${style().animationDuration} ${style().animationName}`);
+  // The Mac that runs this may have Reduce Motion on, as GitHub's does.
+  const fades = matchMedia("(prefers-reduced-motion: reduce)").matches ? "1.5s pane-place-still" : "1.35s pane-place";
+  r.check("(280) it holds and fades, or with Reduce Motion stays and goes", fades, `${style().animationDuration} ${style().animationName}`);
   d.load("Pad.\n\nhere\n\n" + "more\n\n".repeat(60) + "PARA\n"); d.at("here"); view.scrollDOM.scrollTop = 0;
   window.paneHost.showPlace(); await settle();
   const apart = box(wash()).top - box(i.lineEl(3)).top;
