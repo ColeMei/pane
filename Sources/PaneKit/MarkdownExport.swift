@@ -356,6 +356,9 @@ public enum MarkdownExport {
             return nil
         }
 
+        let literal = Typeset.literal(in: chars)
+        let glyphs = Typeset.glyphs(in: chars) { literal.contains($0) }
+
         while i < chars.count {
             let c = chars[i]
 
@@ -422,6 +425,13 @@ public enum MarkdownExport {
             if let (len, glyph) = arrow(in: chars, at: i) {
                 out += glyph
                 i += len
+                continue
+            }
+
+            // Quotes, dashes and the rest, as the pane draws them (279).
+            if let set = glyphs[i] {
+                out += set.glyph
+                i += set.length
                 continue
             }
 

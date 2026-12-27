@@ -3544,13 +3544,53 @@ export async function runAskedHeight(view) {
   return r;
 }
 
+/** Quotes and the rest drawn set (279). */
+export async function runSetAndPlace(view, doc) {
+  const r = recorder("set and place");
+  const d = driver(view, doc);
+  const i = inspector(view, doc);
+  Object.defineProperty(view, "hasFocus", { get: () => true, configurable: true });
+  const set = (n) => [...i.lineEl(n).querySelectorAll(".pane-set")].map((el) => el.dataset.set).join("");
+  const right = (n) => { const range = doc.createRange(); range.selectNodeContents(i.lineEl(n)); return round(range.getBoundingClientRect().right); };
+
+  const plain = `"It's done" -- she said, and left... It is 3x wider.`;
+  d.load(`Pad.\n\n${plain}\n\nPARA\n`); d.at("PARA");
+  r.check("(279) typed plain, drawn set", "“’”—…×", set(3));
+  r.check("(279) each is painted over what was typed", '"“"', getComputedStyle(i.lineEl(3).querySelector(".pane-set"), "::after").content);
+  r.check("(279) the file is as typed", true, d.text().includes(plain));
+  const wide = right(3);
+  view.dispatch({ selection: { anchor: d.text().indexOf('done"') + 4 } });
+  r.check("(279) the caret beside one shows it plain", "“’—…×", set(3));
+  r.check("(279) and the line is as wide", wide, right(3));
+  d.load("Pad.\n\n> one -- two\n\nPARA\n"); d.at("PARA");
+  const dashed = right(3);
+  view.dispatch({ selection: { anchor: d.text().indexOf("--") + 1 } });
+  r.check("(279) nor does a dash move a quote", `${dashed} `, `${right(3)} ${set(3)}`);
+  d.load("Pad.\n\n`\"a\"...` [b](http://x.com/3x \"t\") <u class=\"c\">d</u> \\\"e\\\" http://x.com/it's\n\n```\n\"a\" -- 3x...\n```\n\n[r]: http://x.com \"t\"\n\nPARA\n"); d.at("PARA");
+  r.check("(279) code, addresses, tags and escapes are as typed", "", set(3) + set(6) + set(9));
+  d.reset(); d.type("It'");
+  r.check("(279) one being typed is plain", "", set(1));
+  d.type("s");
+  r.check("(279) and set by the next letter", "’", set(1));
+  // A word with an apostrophe never wraps at it.
+  let split = 0;
+  for (let k = 1; k < 40; k++) {
+    d.load(`Pad.\n\n${"a".repeat(k)} ${"word ".repeat(16)}wouldn't stay\n\nPARA\n`); d.at("PARA");
+    const range = doc.createRange(); const walk = doc.createTreeWalker(i.lineEl(3), NodeFilter.SHOW_TEXT); const tops = [];
+    for (let node = walk.nextNode(); node; node = walk.nextNode()) for (const word of ["wouldn", "'", "t stay"]) { const at = node.data.indexOf(word); if (at >= 0) { range.setStart(node, at); range.setEnd(node, at + 1); tops.push(Math.round(range.getBoundingClientRect().top / 8)); } }
+    if (Math.max(...tops) - Math.min(...tops) > 1) split += 1;
+  }
+  r.check("(279) wouldn't is never split over two rows", 0, split);
+  return r;
+}
+
 export async function run(view, bar, doc) {
   const failures = [];
   let checked = 0;
   // An instrument reports; it does not fall over. A section that throws is itself a finding, and
   // the sections after it still have to run.
   for (const suite of [runAskedHeight, runTypedLists, runListStructure, runListGeometry, runLineBreaks,
-                       runConstructs, runDegradation, runSelectionReveal, runNoJump, runBlockEdges, runPageText, runGestures, runComposition]) {
+                       runConstructs, runDegradation, runSelectionReveal, runNoJump, runBlockEdges, runPageText, runSetAndPlace, runGestures, runComposition]) {
     try {
       const result = await suite(view, doc, bar);
       checked += result.checked;

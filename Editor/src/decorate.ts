@@ -12,6 +12,7 @@
 import { syntaxTree } from "@codemirror/language";
 import { endOfOwnContent } from "./blocks";
 import { pendingPair } from "./format-bar";
+import { typeset } from "./typeset";
 import { isAllowedLinkTarget } from "./link-target";
 import { softBreakLines } from "./list-indent";
 import { blankGap, gapAbove, isBlank } from "./rhythm";
@@ -124,6 +125,12 @@ const ARROW_GLYPHS: Record<string, string> = {
   "<-": "←",
   "=>": "⇒",
 };
+/** Room for the dash, which a serif sets wider than two hyphens. There with the caret beside it too, so nothing moves. */
+const dashRoom = Decoration.mark({ class: "pane-dash" });
+
+/** A straight quote, `--`, `...` or `x`, with what it stands for painted over it (279). */
+const setMark = (glyph: string) => Decoration.mark({ class: "pane-set", attributes: { "data-set": glyph } });
+
 const ARROW_SKIP_NODES = new Set([
   "InlineCode",
   "FencedCode",
@@ -133,6 +140,8 @@ const ARROW_SKIP_NODES = new Set([
   "HTMLTag",
   "HTMLBlock",
   "Image",
+  "LinkReference",
+  "LinkTitle",
 ]);
 
 class ArrowWidget extends WidgetType {
@@ -184,7 +193,7 @@ function insideArrowExclusion(view: EditorView, pos: number): boolean {
  * a whole unrevealed `**bold words**` as one atom sent every click and ↑/↓ into it to an edge (168).
  */
 export const TEXT_STYLE_CLASSES: ReadonlySet<string> = new Set([
-  ...Object.values(INLINE_STYLE), ...TEXT_CONSTRUCTS.map((c) => c.class), "pane-task-done-text", "pane-em-cjk",
+  ...Object.values(INLINE_STYLE), ...TEXT_CONSTRUCTS.map((c) => c.class), "pane-task-done-text", "pane-em-cjk", "pane-set", "pane-dash",
 ]);
 
 /** Is this offset inside code, where a `==` is two equals signs and nothing more? */
@@ -710,6 +719,12 @@ function linePass(w: Walk): void {
           if (insideArrowExclusion(w.view, from)) continue;
           const glyph = ARROW_GLYPHS[arrow[0]];
           if (glyph) w.decorations.push(Decoration.replace({ widget: new ArrowWidget(glyph) }).range(from, to));
+        }
+
+        for (const { at, length, glyph } of typeset(line.text, (at) => insideArrowExclusion(w.view, line.from + at))) {
+          const from = line.from + at;
+          if (glyph === "—") w.decorations.push(dashRoom.range(from, from + length));
+          if (!w.reveal.touches(from, from + length)) w.decorations.push(setMark(glyph).range(from, from + length));
         }
       }
 

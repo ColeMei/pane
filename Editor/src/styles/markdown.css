@@ -630,6 +630,23 @@
   background: radial-gradient(circle, currentcolor 1.1px, transparent 1.5px) 0 100% / 100% 4px no-repeat;
 }
 
+/* What is typed plain and drawn set (279). Painted over what was typed, which keeps its place and its width, so
+ * nothing moves as the caret comes and goes. A widget here let `don't` wrap at its apostrophe. */
+.pane-set {
+  position: relative;
+  white-space: nowrap;
+  -webkit-text-fill-color: transparent;
+}
+.cm-line:is(.pane-line-quote, .pane-line-h1, .pane-line-h2) .pane-dash { padding: 0 0.13em; }
+.pane-set::after {
+  content: attr(data-set);
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  -webkit-text-fill-color: currentcolor;
+  pointer-events: none;
+}
+
 /* A misspelled word (255). A token, so a theme can choose its own. An underline takes no room, so a
  * line is as tall with one as without. */
 .pane-misspelled {
