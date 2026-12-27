@@ -98,6 +98,10 @@ const fenceLine = Decoration.line({ class: "pane-line-fence" });
 
 const syntaxMark = Decoration.mark({ class: "pane-syntax" });
 
+/** A Chinese character inside emphasis: dotted, since slanting is not how it is stressed (277). */
+const CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/gu;
+const cjkEmphasis = Decoration.mark({ class: "pane-em-cjk" });
+
 /** The text of a ticked task item. */
 const doneTaskText = Decoration.mark({ class: "pane-task-done-text" });
 
@@ -163,7 +167,7 @@ function insideArrowExclusion(view: EditorView, pos: number): boolean {
  * a whole unrevealed `**bold words**` as one atom sent every click and ↑/↓ into it to an edge (168).
  */
 export const TEXT_STYLE_CLASSES: ReadonlySet<string> = new Set([
-  ...Object.values(INLINE_STYLE), ...TEXT_CONSTRUCTS.map((c) => c.class), "pane-task-done-text",
+  ...Object.values(INLINE_STYLE), ...TEXT_CONSTRUCTS.map((c) => c.class), "pane-task-done-text", "pane-em-cjk",
 ]);
 
 /** Is this offset inside code, where a `==` is two equals signs and nothing more? */
@@ -472,6 +476,11 @@ function inlineConstruct(node: SyntaxNodeRef, w: Walk): void {
     const styled = !linkUrl || isAllowedLinkTarget(w.doc.sliceString(linkUrl.from, linkUrl.to));
     if (!revealed && styled) {
       w.decorations.push(Decoration.mark({ class: inlineClass }).range(node.from, node.to));
+    }
+    if (!revealed && name === "Emphasis") {
+      for (const char of w.doc.sliceString(node.from, node.to).matchAll(CJK)) {
+        w.decorations.push(cjkEmphasis.range(node.from + char.index, node.from + char.index + char[0].length));
+      }
     }
     return;
   }

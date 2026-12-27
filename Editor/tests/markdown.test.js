@@ -3437,6 +3437,46 @@ export async function runComposition(view, doc) {
   return r;
 }
 
+/** A plain first line stays plain (276), and Chinese beside English (277). */
+export function runPageText(view, doc) {
+  const r = recorder("page text");
+  const d = driver(view, doc);
+  const i = inspector(view, doc);
+  Object.defineProperty(view, "hasFocus", { get: () => true, configurable: true });
+  const css = (n) => getComputedStyle(i.lineEl(n));
+  const between = (n, m) => round(i.lineEl(m).getBoundingClientRect().top + parseFloat(css(m).paddingTop) - i.lineEl(n).getBoundingClientRect().bottom);
+  const show = (text) => { d.load(text + "\n\nPARA\n"); d.at("PARA"); };
+
+  // (276) A style shows only where its format was typed: a plain first line is drawn like the one under it.
+  const look = (n) => [css(n).fontFamily, css(n).fontSize, css(n).fontWeight, css(n).lineHeight].join(" ");
+  for (const [name, text, second] of [["two lines", "buy milk\ncall mom", 2], ["two paragraphs", "Call with Dana\n\nMove the review", 3], ["Chinese", "周四的评审\n带上电脑", 2]]) {
+    show(text);
+    r.check(`(276) ${name}: the first is drawn like the second`, look(second), look(1));
+  }
+  show("buy milk\ncall mom");
+  r.check("(276) and nothing is set between two lines", 0, between(1, 2));
+  show("# Call\nx");
+  r.check("(276) a typed heading is a heading", true, look(1) !== look(2));
+
+  // (277) A little air where Chinese meets Latin, drawn and never written.
+  const width = (n, word) => { const t = i.lineEl(n); const w = doc.createTreeWalker(t, NodeFilter.SHOW_TEXT); let node; const range = doc.createRange();
+    while ((node = w.nextNode())) { const at = node.data.indexOf(word); if (at >= 0) { range.setStart(node, at); range.setEnd(node, at + word.length); return range.getBoundingClientRect().width; } } return 0; };
+  if (CSS.supports("text-autospace", "normal")) {
+    show("PAD\n\n和Dana过 `和Dana过`\n\n```\n和Dana过\n```");
+    r.check("(277) Chinese and Latin stand apart", "normal", css(3).textAutospace);
+    r.check("(277) but not in a code block", "no-autospace", css(6).textAutospace);
+    r.check("(277) nor in inline code", "no-autospace", getComputedStyle(i.lineEl(3).querySelector(".pane-code")).textAutospace);
+  }
+  show("PAD\n\nplain\n\n是*重点 word*的\n\n> 是*重点*的");
+  const dotted = [...i.lineEl(5).querySelectorAll(".pane-em-cjk")];
+  r.check("(277) each Chinese character in emphasis is dotted, not slanted", "重 normal, 点 normal", dotted.map((el) => `${el.textContent} ${getComputedStyle(el).fontStyle}`).join(", "));
+  r.check("(277) by a dot in its own width", "100% 4px", dotted[0] && getComputedStyle(dotted[0]).backgroundSize);
+  r.check("(277) and the English in it is still slanted", "italic", getComputedStyle(i.lineEl(5).querySelector(".pane-em")).fontStyle);
+  r.check("(277) the dots do not make the line taller", i.height(3), i.height(5));
+  r.check("(277) nor in a quote", 22, i.height(7));
+  return r;
+}
+
 /**
  * The pane asks for no more room for the blank line the caret stands on than for any other (40, 275). First of the
  * sections: the page waits for a frame to say its height, the probe's window paints none, and one wait is never repeated.
@@ -3471,7 +3511,7 @@ export async function run(view, bar, doc) {
   // An instrument reports; it does not fall over. A section that throws is itself a finding, and
   // the sections after it still have to run.
   for (const suite of [runAskedHeight, runTypedLists, runListStructure, runListGeometry, runLineBreaks,
-                       runConstructs, runDegradation, runSelectionReveal, runNoJump, runBlockEdges, runGestures, runComposition]) {
+                       runConstructs, runDegradation, runSelectionReveal, runNoJump, runBlockEdges, runPageText, runGestures, runComposition]) {
     try {
       const result = await suite(view, doc, bar);
       checked += result.checked;

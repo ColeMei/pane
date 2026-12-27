@@ -28,6 +28,7 @@
  * silently loses, which takes the left gutter to zero and — because list items carry a negative
  * text-indent for their hanging indent — drags every list marker off the left edge of the pane. */
 .cm-editor .cm-content {
+  text-autospace: normal; /* a little air where Chinese meets Latin, drawn and never written (277) */
   padding: var(--content-padding);
   font-family: var(--font-ui);
   /* No `caret-color` here. `drawSelection` draws its own cursor element and hides the native caret
@@ -564,6 +565,7 @@
   line-height: 0.875lh;
   color: var(--text-secondary);
   padding-left: calc(var(--text-edge) + 12px);
+  text-autospace: no-autospace;
   padding-right: 14px;
   position: relative;
   isolation: isolate;
@@ -618,6 +620,13 @@
 
 .pane-strong { font-weight: 700; color: var(--text-strong); }
 .pane-em { font-style: italic; }
+/* Chinese is stressed with a dot under each character (277). Painted, because WebKit's own
+ * `text-emphasis` makes the line 7px taller. */
+.pane-em-cjk {
+  font-style: normal;
+  padding-bottom: 2px;
+  background: radial-gradient(circle, currentcolor 1.1px, transparent 1.5px) 0 100% / 100% 4px no-repeat;
+}
 
 /* A misspelled word (255). A token, so a theme can choose its own. An underline takes no room, so a
  * line is as tall with one as without. */
@@ -651,6 +660,7 @@
   background: var(--fill-code);
   border-radius: 3px;
   padding: 0 3px;
+  text-autospace: no-autospace;
   line-height: 1; /* or it makes a heading or a quote taller (275) */
 }
 
