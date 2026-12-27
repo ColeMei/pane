@@ -637,10 +637,11 @@
 }
 
 /* What is typed plain and drawn set (279). Painted over what was typed, which keeps its place and its width, so
- * nothing moves as the caret comes and goes. A widget here let `don't` wrap at its apostrophe. */
+ * nothing moves as the caret comes and goes. A widget here let `don't` wrap at its apostrophe, and so does
+ * `nowrap` on macOS 26, which breaks at the edge of one. Only the two hyphens need it, with a space on each side. */
+.pane-dash { white-space: nowrap; }
 .pane-set {
   position: relative;
-  white-space: nowrap;
   -webkit-text-fill-color: transparent;
 }
 .cm-line:is(.pane-line-quote, .pane-line-h1, .pane-line-h2) .pane-dash { padding: 0 0.13em; }

@@ -3698,14 +3698,14 @@ export async function runSetAndPlace(view, doc) {
   d.type("s");
   r.check("(279) and set by the next letter", "’", set(1));
   // A word with an apostrophe never wraps at it.
-  let split = 0;
+  const split = [];
   for (let k = 1; k < 40; k++) {
     d.load(`Pad.\n\n${"a".repeat(k)} ${"word ".repeat(16)}wouldn't stay\n\nPARA\n`); d.at("PARA");
     const range = doc.createRange(); const walk = doc.createTreeWalker(i.lineEl(3), NodeFilter.SHOW_TEXT); const tops = [];
     for (let node = walk.nextNode(); node; node = walk.nextNode()) for (const word of ["wouldn", "'", "t stay"]) { const at = node.data.indexOf(word); if (at >= 0) { range.setStart(node, at); range.setEnd(node, at + 1); tops.push(Math.round(range.getBoundingClientRect().top / 8)); } }
-    if (Math.max(...tops) - Math.min(...tops) > 1) split += 1;
+    if (Math.max(...tops) - Math.min(...tops) > 1) split.push(`${k}:${tops.join(",")}`);
   }
-  r.check("(279) wouldn't is never split over two rows", 0, split);
+  r.check("(279) wouldn't is never split over two rows", "", split.join(" "));
 
   // (280)
   // The probe's window paints no frames, so what waits for one is asked for.
