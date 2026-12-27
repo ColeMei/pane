@@ -249,6 +249,14 @@
 /* An empty source line, at a fraction of a full line box. This is the single biggest lever on how
  * the document reads — see the revision note above. Tuned against the reference: enough that the
  * caret is a comfortable target and a paragraph break is unmistakable, far short of a whole line. */
+/* A quote's type (274). Before the blank line, headings and code, which are the same specificity and
+ * keep their own inside one. `1lh` is the line of the text around it, whatever a theme makes that. */
+.cm-line.pane-line-quote {
+  font-family: var(--font-serif);
+  font-size: calc(1em * 17 / 15);
+  line-height: 1lh;
+}
+
 .cm-line.pane-line-blank {
   height: var(--blank-line-height);
   line-height: var(--blank-line-height);
@@ -270,10 +278,14 @@
   overflow: hidden;
 }
 
-/* The first one below a list, quote or code block (251). */
+/* The first one below a list, quote or code block (251), and below an h2 or smaller (275). */
 .cm-line.pane-line-blank-after {
   height: var(--after-gap);
   line-height: var(--after-gap);
+}
+.cm-line.pane-line-blank-item {
+  height: var(--item-gap);
+  line-height: var(--item-gap);
 }
 
 /* The space between two blocks with no blank line between them — decision 55, applied by
@@ -317,14 +329,9 @@
 .cm-line.pane-line-h1,
 .cm-line.pane-line-h2,
 .cm-line.pane-line-h3 {
-  font-weight: 700;
-  letter-spacing: -0.02em;
-  /* The design's h1 inherits the content block's 1.55; tightened here because a two-line heading at
-   * 1.55 looks unset next to 15px body. */
-  line-height: 1.25;
+  font-weight: 600;
   /* No margin and no padding of its own any more. A heading is spaced like every other block now:
-   * the blank line under it if the user typed one, `--block-gap` if they did not (decision 55), so
-   * both cases land at the same 8px and a heading cannot drift from the rhythm around it.
+   * the blank line under it if the user typed one, the same gap if they did not (decision 55), so a heading cannot drift from the rhythm around it.
    *
    * The 4px bottom margin this used to carry was also a 4px lie per heading. CodeMirror measures a
    * line by its `getBoundingClientRect()`, which excludes margins: measured, a 10px top margin on
@@ -338,9 +345,15 @@
 .cm-line.pane-line-heading-space { padding-top: var(--block-gap); }
 .cm-line.pane-line-heading-space.pane-line-gap { padding-top: calc(var(--block-gap) * 2); }
 
-.cm-line.pane-line-h1 { font-size: var(--size-h1); }
-.cm-line.pane-line-h2 { font-size: calc(var(--size-h1) * 0.78); }
-.cm-line.pane-line-h3 { font-size: calc(var(--size-h1) * 0.66); }
+/* The two big ones are serif. An h2 stands in one line of text and an h3 is text (274). */
+.cm-line.pane-line-h1,
+.cm-line.pane-line-h2 {
+  font-family: var(--font-serif);
+  letter-spacing: -0.012em;
+}
+.cm-line.pane-line-h1 { font-size: var(--size-h1); line-height: 1.5lh; }
+.cm-line.pane-line-h2 { font-size: var(--size-h2); line-height: 1lh; }
+.cm-line.pane-line-h3 { font-family: inherit; font-size: 1em; line-height: 1lh; }
 
 /* Indentation comes from the nesting depth, not from the literal spaces in the buffer — rendering
  * those in a proportional font gives about 4px a level where the design draws 22-26px.
@@ -426,6 +439,7 @@
   width: var(--dash);
   margin-right: calc(var(--list-marker-box) + var(--list-marker-gap) - var(--dash));
 }
+.pane-line-quote .pane-list-marker { --dash: 0.36em; } /* New York's is narrower (274) */
 
 /* A number needs nothing of its own: it takes the shared marker box above, `min-width` and
  * centred. Two earlier attempts at a rule here are worth remembering, because both were reported
@@ -547,6 +561,7 @@
 .cm-line.pane-line-code {
   font-family: var(--font-mono);
   font-size: var(--size-code);
+  line-height: 0.875lh;
   color: var(--text-secondary);
   padding-left: calc(var(--text-edge) + 12px);
   padding-right: 14px;
@@ -584,9 +599,8 @@
   background: var(--quote-bar) no-repeat var(--text-edge) 0 / 2px 100%;
   /* The token as well as the property: a quoted *list* line takes its padding from the rule above,
      which adds this to the marker column rather than replacing one with the other. */
-  --line-inset: 14px;
+  --line-inset: 18px;
   padding-left: calc(var(--text-edge) + var(--line-inset));
-  color: var(--text-secondary);
 }
 
 /* The gap above a quote is not part of it. Only its first line: between a quote's own blocks the bar
@@ -613,13 +627,11 @@
   text-underline-offset: 2px;
 }
 
-/* `==highlight==` and `<u>underline</u>` — decision 61. The highlight is the accent at a wash
- * rather than a yellow: this is the one colour the pane already owns, and a felt-tip yellow over a
+/* `==highlight==` and `<u>underline</u>` — decision 61. The highlight is a stroke of the accent under
+ * the words (274) rather than a yellow: this is the one colour the pane already owns, and a felt-tip yellow over a
  * neutral note is somebody else's design. */
 .pane-mark {
-  background: color-mix(in oklab, var(--accent) 26%, transparent);
-  border-radius: 2px;
-  padding: 1px 0;
+  background: linear-gradient(transparent 58%, color-mix(in oklab, var(--accent) 34%, transparent) 58%);
 }
 
 .pane-underline {
@@ -639,6 +651,7 @@
   background: var(--fill-code);
   border-radius: 3px;
   padding: 0 3px;
+  line-height: 1; /* or it makes a heading or a quote taller (275) */
 }
 
 /* A footnote's number, raised by position so the line box never grows, and grey because it is not a
@@ -744,7 +757,7 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  height: calc(var(--text-size) * var(--line-height));
+  height: 1lh;
   vertical-align: top;
 }
 

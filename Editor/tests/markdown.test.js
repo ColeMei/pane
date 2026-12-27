@@ -1352,13 +1352,41 @@ export function runBlockEdges(view, doc) {
   const plain = (d.load("one\n\nPARA\n"), d.at("PARA"), i.height(1));
   const top = (n) => round(i.lineEl(n).getBoundingClientRect().top);
   d.load("- a\n- b\n\npara\n\npara\n\nPARA\n"); d.at("PARA");
-  r.check("(251) the next item stands 4px below the last", plain + 4, i.height(2));
-  r.check("(251) a blank line below a list is 14px", 14, i.height(3));
-  r.check("(251) a blank line between paragraphs is still 8px", 8, i.height(5));
+  r.check("(275) the next item stands a quarter line below the last", 27.5, round(i.lineEl(2).getBoundingClientRect().height));
+  r.check("(275) a blank line below a list is half a line", 11, i.height(3));
+  r.check("(275) and so is one between paragraphs", 11, i.height(5));
   d.load("- a\n\n## h\n\nPARA\n"); d.at("PARA");
-  r.check("(251) a blank line above a heading is still 8px", 8, i.height(2));
+  r.check("(275) and one above a heading", 11, i.height(2));
   d.load("- a\n> q\npara\n\nPARA\n"); d.at("PARA");
-  r.check("(251) a quote straight under a list stands 14px below it", plain + 14, i.height(2));
+  r.check("(275) a quote straight under a list stands half a line below it", plain + 11, i.height(2));
+
+  // (275) A line above a heading, a quarter below one, half below the note's title, and half inside a quote.
+  const between = (n, m) => round(i.lineEl(m).getBoundingClientRect().top + parseFloat(getComputedStyle(i.lineEl(m)).paddingTop) - i.lineEl(n).getBoundingClientRect().bottom);
+  for (const [name, doc, n, m, want] of [
+    ["above a heading", "para\n\n## h\n\nx\n", 1, 3, 22], ["above one with no blank line", "para\n## h\n\nx\n", 1, 2, 22],
+    ["below an h2", "## h\n\nx\n", 1, 3, 5.5], ["below an h2 with no blank line", "## h\nx\n", 1, 2, 5.5],
+    ["below an h3", "### h\n\nx\n", 1, 3, 5.5], ["below an h1", "# h\n\nx\n", 1, 3, 11],
+    ["between two headings", "## h\n\n### i\n\nx\n", 1, 3, 22], ["between a list and a heading", "- a\n\n## h\n\nx\n", 1, 3, 22],
+    ["between two paragraphs of a quote", "> a\n>\n> b\n\nx\n", 1, 3, 11], ["…of a quote in a quote", "> > a\n> >\n> > b\n\nx\n", 1, 3, 11],
+    ["below a quote", "> a\n\nx\n", 1, 3, 11], ["below a code block", "```\na\n```\n\nx\n", 3, 5, 11],
+  ]) {
+    d.load(doc + "\nPARA\n"); d.at("PARA");
+    r.check(`(275) ${name}: ${want / 22} of a line`, want, between(n, m));
+  }
+  d.load("> a\n>\n> b\n\nPARA\n"); d.at("PARA");
+  r.check("(275) a quote's bar runs on past its blank line", "0px 100%", `${getComputedStyle(i.lineEl(2)).backgroundPositionY} ${getComputedStyle(i.lineEl(2)).backgroundSize.split(" ")[1]}`);
+
+  // (274) One line of text is 22 px, and every size is set against it.
+  const set = (n) => { const s = getComputedStyle(i.lineEl(n)); return [s.fontSize, s.lineHeight, s.fontWeight].map(parseFloat).join(" "); };
+  d.load("# a\n\n## b\n\n### c\n\n#### d\n\ntext `code`\n\n> quote\n\n```\ncode\n```\n\nPARA\n"); d.at("PARA");
+  const serif = (n) => /serif/.test(getComputedStyle(i.lineEl(n)).fontFamily.replace(/sans-serif/g, ""));
+  for (const [name, n, want, isSerif] of [["body", 9, "15 22 400", false], ["h1", 1, "27 33 600", true], ["h2", 3, "21 22 600", true], ["h3", 5, "15 22 600", false],
+    ["h4", 7, "15 22 600", false], ["a quote", 11, "17 22 400", true], ["code", 14, "13 19.25 400", false]]) {
+    r.check(`(274) ${name}`, want, set(n));
+    r.check(`(274) ${name} is ${isSerif ? "" : "not "}serif`, isSerif, serif(n));
+  }
+  r.check("(274) inline code does not make its line taller", 22, i.height(9));
+  r.check("(274) a quote is in the text colour", getComputedStyle(i.lineEl(9)).color, getComputedStyle(i.lineEl(11)).color);
 
   // A list is typed: nothing moves up or down as the space makes the marker one.
   for (const [where, lead] of [["after a break", "para\n\n"], ["after a break below a list", "- a\n\n"], ["below a code block", "```\nx\n```\n\n"]]) {
@@ -1376,9 +1404,9 @@ export function runBlockEdges(view, doc) {
   // The bar and the fill begin below the gap, and the bar runs on between a quote's own items.
   const bar = (n) => getComputedStyle(i.lineEl(n)).backgroundPositionY;
   d.load("para\n> - a\n> - b\n\npara\n```\ncode\n```\n\nPARA\n"); d.at("PARA");
-  r.check("(251) a quote's bar starts below its gap", "8px", bar(2));
+  r.check("(251) a quote's bar starts below its gap", "11px", bar(2));
   r.check("(251) …and has no break between two quoted items", "0px", bar(3));
-  r.check("(251) a code block's fill starts below its gap", "8px", getComputedStyle(i.lineEl(6), "::after").top);
+  r.check("(251) a code block's fill starts below its gap", "11px", getComputedStyle(i.lineEl(6), "::after").top);
 
   // 147: an unclosed block's last line is code, not a collapsed fence.
   d.load("```\ncode\n```a\n\nPARA\n"); d.at("PARA");
@@ -1560,6 +1588,10 @@ export function runBlockEdges(view, doc) {
   r.check("a fence stays a strip with the caret in the block (151)", strip, i.height(1));
   r.check("…and its language never shows", "code", i.visibleText(2));
 
+  for (const mark of ["# ", "## ", "### ", "> "]) {
+    const tall = (words) => { d.load(`PAD\n\n${mark}${words}\n\nPARA\n`); d.at("PARA"); return i.height(3); };
+    r.check(`(275) inline code makes no taller line after ${mark.trim()}`, tall("one two"), tall("one `two`"));
+  }
   // A theme sets the four gaps on the editor, and each reaches the line it is about.
   window.paneHost.applySettings({ themeCSS: ".cm-editor { --block-gap: 11px; --blank-line-height: 12px; --item-gap: 6px; --after-gap: 18px; --list-step: 30px }" });
   d.load("para\n- a\n- b\n  - c\n\npara\n\nPARA\n"); d.at("PARA");
@@ -1575,8 +1607,8 @@ export function runBlockEdges(view, doc) {
   const cut = view.contentDOM.querySelector(".cm-gap");
   const drawn = [...view.contentDOM.children].slice([...view.contentDOM.children].indexOf(cut) + 1).slice(0, 6);
   r.check("(251) the page is cut inside the list", true, !!cut && drawn.length === 6);
-  r.check("(251) the first items drawn are as tall as any other", `${plain + 4}`,
-    [...new Set(drawn.map((el) => Math.round(el.getBoundingClientRect().height)))].join(","));
+  r.check("(251) the first items drawn are as tall as any other", `${plain + 5.5}`,
+    [...new Set(drawn.map((el) => round(el.getBoundingClientRect().height)))].join(","));
   view.scrollDOM.scrollTop = 0;
   d.load("PARA\n"); view.measure();
 
@@ -3405,12 +3437,40 @@ export async function runComposition(view, doc) {
   return r;
 }
 
+/**
+ * The pane asks for no more room for the blank line the caret stands on than for any other (40, 275). First of the
+ * sections: the page waits for a frame to say its height, the probe's window paints none, and one wait is never repeated.
+ */
+export async function runAskedHeight(view) {
+  const r = recorder("asked height");
+  Object.defineProperty(view, "hasFocus", { get: () => true, configurable: true });
+  const frames = window.requestAnimationFrame;
+  window.requestAnimationFrame = (run) => setTimeout(run, 0);
+  const handlers = ((window.webkit ?? (window.webkit = {})).messageHandlers ??= {});
+  const app = handlers.pane;
+  let height;
+  handlers.pane = { postMessage: (m) => { if (m.type === "contentHeight") height = m.height; } };
+  const asked = async (text, at) => {
+    window.paneHost.loadNote("h.md", text, at, false);
+    view.measure();
+    await new Promise((done) => setTimeout(done, 80));
+    return height ?? `nothing asked at ${at}`;
+  };
+  for (const [name, text] of [["at the end", "Pad.\n\npara\n"], ["under a list", "Pad.\n\n- a\n"], ["under a heading", "Pad.\n\n## h\n"]]) {
+    r.check(`(275) a caret on the blank line ${name} makes the pane no taller`, await asked(text, 0), await asked(text, text.length));
+  }
+  window.requestAnimationFrame = frames;
+  handlers.pane = app;
+  window.paneHost.loadNote("", "", 0, false);
+  return r;
+}
+
 export async function run(view, bar, doc) {
   const failures = [];
   let checked = 0;
   // An instrument reports; it does not fall over. A section that throws is itself a finding, and
   // the sections after it still have to run.
-  for (const suite of [runTypedLists, runListStructure, runListGeometry, runLineBreaks,
+  for (const suite of [runAskedHeight, runTypedLists, runListStructure, runListGeometry, runLineBreaks,
                        runConstructs, runDegradation, runSelectionReveal, runNoJump, runBlockEdges, runGestures, runComposition]) {
     try {
       const result = await suite(view, doc, bar);

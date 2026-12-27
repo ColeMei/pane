@@ -19,9 +19,10 @@
 .cm-editor {
   /* Serif at the same size reads smaller, and wants a little more air between lines. */
   font-size: calc(var(--text-size) + 1px);
-  line-height: 1.5;
+  --line-height: 1.5;
+  line-height: var(--line-height);
 
-  /* The default's 8, 8, 4 and 14, opened up to match the looser leading. */
+  /* The gap between blocks, a blank line, between two list items, and below a list, quote or code. */
   --block-gap: 11px;
   --blank-line-height: 11px;
   --item-gap: 6px;

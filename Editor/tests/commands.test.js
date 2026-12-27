@@ -452,7 +452,7 @@ export async function runLayout(view, doc) {
   view.dispatch({ selection: { anchor: 8 } });
   content.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
   const landed = view.state.doc.lineAt(view.state.selection.main.head).number;
-  check("Enter lands the caret on a line at full height", 20, height(landed));
+  check("Enter lands the caret on a line at full height", 22, height(landed));
 
   view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: "para one\n\npara two\n" } });
   view.dispatch({ selection: { anchor: 0 } });
@@ -536,13 +536,13 @@ export async function runLayout(view, doc) {
     check("a quoted bullet is drawn inside its own line, clear of the bar", true,
       at !== null && at > 2);
     // And the inset composes rather than replacing: the quote's 14 plus the list's own column (250).
-    check("the quoted list line carries both indents", "41.5px", getComputedStyle(line).paddingLeft);
+    check("the quoted list line carries both indents", "45.5px", getComputedStyle(line).paddingLeft);
   }
 
   // The two it must not have changed.
   {
     view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: "> q\n" } });
-    check("a plain quote is inset from the text edge by the bar alone", "20px",
+    check("a plain quote is inset from the text edge by the bar alone", "24px",
       getComputedStyle(lineEl(1)).paddingLeft);
     view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: "- a\n" } });
     check("and a plain list line by its marker column alone", "27.5px",
@@ -1918,7 +1918,7 @@ export function runPreviewStyle(view, doc) {
   check("the bullet is the accent", [201, 138, 31], plain.shapes[0].color.slice(0, 3).map((c) => Math.round(c * 255)));
   check("another accent moves it", [82, 88, 201], look({ accent: "#5258c9" }).shapes[0].color.slice(0, 3).map((c) => Math.round(c * 255)));
   check("the text size moves the text", 24, look({ textSize: 24 }).texts[1].size);
-  check("(259) a heading keeps its size against the text", [25, 40, 15], [15, 24, 9].map((textSize) => Math.round(look({ textSize }).texts[0].size)));
+  check("(259) a heading keeps its size against the text", [27, 43, 16], [15, 24, 9].map((textSize) => Math.round(look({ textSize }).texts[0].size)));
   const dark = look({ appearance: "dark" });
   check("dark is light text on a dark page", [true, true], [dark.texts[1].color[0] > 0.8, dark.background[0] < 0.2]);
   check("a theme of one's own shows", ["Georgia", 21], ((s) => [s.texts[1].families[0], s.texts[1].size])(look({ themeCSS: ".cm-editor .cm-content { font-family: Georgia, serif; font-size: 21px; }" })));

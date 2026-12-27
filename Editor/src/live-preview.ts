@@ -24,7 +24,7 @@ import { markerSpanEnd, notAPlace } from "./blocks";
 import { pendingPair } from "./format-bar";
 import { isAllowedLinkTarget } from "./link-target";
 import { arrivedByEditAfter, revealPolicy } from "./reveal";
-import { blankGap } from "./rhythm";
+import { blankGap, isBlank } from "./rhythm";
 import { heldReveal, pointerSelect, released } from "./pointer-select";
 import type { SyntaxNode } from "@lezer/common";
 import {
@@ -360,7 +360,7 @@ export function caretBlankLineSlack(view: EditorView): number {
   if (!range.empty) return 0;
 
   const line = view.state.doc.lineAt(range.head);
-  if (line.length !== 0 || line.number === 1) return 0;
+  if (line.number === 1 || !isBlank(view.state, line.number)) return 0;
 
   // A blank line inside a code block is never collapsed, so it has no slack to give back.
   let node = syntaxTree(view.state).resolveInner(line.from, 1);
@@ -369,13 +369,14 @@ export function caretBlankLineSlack(view: EditorView): number {
     node = node.parent;
   }
 
-  const collapsed = Number.parseFloat(
-    // What this line collapses to (251), read off the editor because a theme sets it there.
-    getComputedStyle(view.dom).getPropertyValue(
-      blankGap(view.state, line.number) === "after" ? "--after-gap" : "--blank-line-height"
-    )
-  );
-  if (!Number.isFinite(collapsed)) return 0;
+  // What this line collapses to (251), measured, because a theme sets it on the editor and the token
+  // may be a `calc()` that reads back as one (275).
+  const rule = document.createElement("div");
+  rule.style.cssText = "position: absolute; visibility: hidden";
+  rule.style.height = `var(${{ after: "--after-gap", item: "--item-gap", block: "--blank-line-height" }[blankGap(view.state, line.number)]})`;
+  view.dom.append(rule);
+  const collapsed = rule.getBoundingClientRect().height;
+  rule.remove();
 
   const slack = view.lineBlockAt(line.from).height - collapsed;
   return slack > 0 ? slack : 0;

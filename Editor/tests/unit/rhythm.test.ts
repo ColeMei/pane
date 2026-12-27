@@ -6,7 +6,7 @@
 import { EditorState } from "@codemirror/state";
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { paneDialect } from "../../src/dialect";
-import { blankGap, gapAbove } from "../../src/rhythm";
+import { blankGap, gapAbove, isBlank } from "../../src/rhythm";
 import type { Case } from "./harness";
 
 export function press(doc: string): string {
@@ -16,10 +16,19 @@ export function press(doc: string): string {
     extensions: [markdown({ base: markdownLanguage, extensions: [paneDialect] })],
   });
   const line = state.doc.lineAt(at);
-  return line.length === 0 ? `blank ${blankGap(state, line.number)}` : gapAbove(state, line.number);
+  return isBlank(state, line.number) ? `blank ${blankGap(state, line.number)}` : gapAbove(state, line.number);
 }
 
 export const cases: Case[] = [
+  { name: "(275) text under an h2", doc: "## h\n|p", want: "item" },
+  { name: "(275) text under an h1", doc: "# h\n|p", want: "block" },
+  { name: "(275) a blank line under an h3", doc: "### h\n|\np", want: "blank item" },
+  { name: "(275) a blank line under an h1", doc: "# h\n|\np", want: "blank block" },
+  { name: "(275) a blank line between two headings", doc: "## h\n|\n### i", want: "blank block" },
+  { name: "(275) a blank line in a quote", doc: "> a\n|>\n> b", want: "blank block" },
+  { name: "(275) one with a space", doc: "> a\n|> \n> b", want: "blank block" },
+  { name: "(275) one under a list in a quote", doc: "> - a\n|>\n> b", want: "blank after" },
+  { name: "(275) an empty quote is not one", doc: "p\n\n|> \n\np", want: "block" },
   { name: "the next item", doc: "- a\n|- b", want: "item" },
   { name: "an item of another kind of list", doc: "- a\n|1. b", want: "item" },
   { name: "a nested item", doc: "- a\n|  - b", want: "item" },

@@ -12,7 +12,8 @@
 
 .cm-editor {
   font-size: calc(var(--text-size) - 1px);
-  line-height: 1.3;
+  --line-height: 1.3;
+  line-height: var(--line-height);
 
   /* The gap between blocks, a blank line, between two list items, and below a list, quote or code. */
   --block-gap: 5px;

@@ -30,6 +30,8 @@ const VERTICAL = new Set(["up", "down", "ctrl+n", "ctrl+p", "pgup", "pgdn", "shi
 export function run(view, _bar, doc) {
   const EditorView = view.constructor;
   const content = doc.querySelector(".cm-content");
+  // The code size the sweep was taken at (13 since 274), so that its long lines still wrap where they did.
+  doc.documentElement.style.setProperty("--size-code", "13.5px");
   // Pane reveals a construct's markers only while the editor has focus (`reveal.ts`), as it has in
   // use. The probe's window never becomes key, so `hasFocus` is pinned, as the other suites do.
   view.focus();

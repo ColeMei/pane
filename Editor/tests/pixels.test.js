@@ -72,7 +72,7 @@ export async function run(view, _bar, doc) {
   /** Where the first and last pixels unlike the page stand along a line's middle, in points from its left. */
   const extent = async (el) => {
     const b = el.getBoundingClientRect();
-    const got = await shot({ left: b.left, top: b.top, width: b.width, height: b.height }, 0);
+    const got = await shot({ left: b.left, top: Math.ceil(b.top), width: b.width, height: Math.floor(b.height) }, 0); // whole points: a part of one doubles the picture at 1x
     const page = got.at(0, 1);
     const y = Math.floor(got.height / 2);
     const off = [];

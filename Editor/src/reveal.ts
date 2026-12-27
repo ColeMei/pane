@@ -16,6 +16,7 @@
  */
 
 import type { EditorState } from "@codemirror/state";
+import { isBlank } from "./rhythm";
 
 export interface Reveal {
   /** The selection ranges an inline construct reveals for. See `inlineRevealRanges`. */
@@ -83,7 +84,7 @@ export function inlineRevealRanges(state: EditorState, hasFocus: boolean): reado
  */
 function blankLineExempt(state: EditorState, lines: Set<number>, arrivedByEdit: boolean): (n: number) => boolean {
   const lastLine = state.doc.lines;
-  return (n) => state.doc.line(n).length === 0 && lines.has(n) && (arrivedByEdit || n === lastLine);
+  return (n) => isBlank(state, n) && lines.has(n) && (arrivedByEdit || n === lastLine);
 }
 
 /**

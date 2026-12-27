@@ -14,7 +14,7 @@ import { endOfOwnContent } from "./blocks";
 import { pendingPair } from "./format-bar";
 import { isAllowedLinkTarget } from "./link-target";
 import { softBreakLines } from "./list-indent";
-import { blankGap, gapAbove } from "./rhythm";
+import { blankGap, gapAbove, isBlank } from "./rhythm";
 import type { SyntaxNode, SyntaxNodeRef } from "@lezer/common";
 import { Decoration, type DecorationSet, EditorView, WidgetType } from "@codemirror/view";
 import type { Range } from "@codemirror/state";
@@ -77,7 +77,6 @@ const hide = Decoration.replace({});
 
 /** A rule spans its whole line, so it is drawn on the line box rather than on the three characters. */
 const ruleLine = Decoration.line({ class: "pane-rule" });
-const blankLine = Decoration.line({ class: "pane-line-blank" });
 
 /** The gap above a block the user did not separate with a blank line — decision 55. Where a blank
  * line exists it is already the gap. */
@@ -86,7 +85,11 @@ const gapLines = {
   item: Decoration.line({ class: "pane-line-gap pane-line-gap-item" }),
   after: Decoration.line({ class: "pane-line-gap pane-line-gap-after" }),
 };
-const blankAfterLine = Decoration.line({ class: "pane-line-blank pane-line-blank-after" });
+const blankLine = {
+  block: Decoration.line({ class: "pane-line-blank" }),
+  item: Decoration.line({ class: "pane-line-blank pane-line-blank-item" }),
+  after: Decoration.line({ class: "pane-line-blank pane-line-blank-after" }),
+};
 const quoteFirstLine = Decoration.line({ class: "pane-line-quote-first" });
 const headingSpaceLine = Decoration.line({ class: "pane-line-heading-space" });
 const codeFirstLine = Decoration.line({ class: "pane-line-code-first" });
@@ -633,9 +636,8 @@ function linePass(w: Walk): void {
       //
       // Line 1 has nothing above it, so it is never a blank separator between two blocks (214).
       const exempt = w.reveal.blankLineExempt(n);
-      if (w.doc.length > 0 && n > 1 && line.length === 0 && !w.codeLines.has(n) && !exempt) {
-        const blank = blankGap(w.view.state, n) === "after" ? blankAfterLine : blankLine;
-        w.decorations.push(blank.range(line.from));
+      if (w.doc.length > 0 && n > 1 && isBlank(w.view.state, n) && !w.codeLines.has(n) && !exempt) {
+        w.decorations.push(blankLine[blankGap(w.view.state, n)].range(line.from));
         continue;
       }
 
@@ -681,7 +683,7 @@ function linePass(w: Walk): void {
       // The gap above a block the user did not separate with a blank line — decision 55. Only where
       // there is no blank line to do the job, so nothing the user typed is ever double-counted, and
       // never at the top of the document, where there is nothing to be separated from.
-      if (n > 1 && w.doc.line(n - 1).length > 0 && w.blockStarts.has(n)) {
+      if (n > 1 && !isBlank(w.view.state, n - 1) && w.blockStarts.has(n)) {
         // A marker being replaced starts no item for a moment, and its line must not move (235).
         const gap = n === w.pendingChild ? "item" : gapAbove(w.view.state, n);
         w.decorations.push(gapLines[gap].range(line.from));

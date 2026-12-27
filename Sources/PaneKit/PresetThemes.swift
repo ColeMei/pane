@@ -8,8 +8,8 @@ import Foundation
 public enum PresetThemes {
     /// SHA-256 of every version of a preset shipped before the one in this build.
     static let shipped: [String: Set<String>] = [
-        "Compact.css": ["f375a22df4af764de8f23f02b86e24452ce03c72882658868a772441b7958874"],
-        "Reading.css": ["7735b03704770958f7b851f636d182252cec034e769ffc9db68627f6fbdda6f0"],
+        "Compact.css": ["f375a22df4af764de8f23f02b86e24452ce03c72882658868a772441b7958874", "96121c8e3e60b608a221614d5fdfdc87eaa3023e51fc00bb123c320aee89e306"],
+        "Reading.css": ["7735b03704770958f7b851f636d182252cec034e769ffc9db68627f6fbdda6f0", "d9bcada557a9920e74d8f4af6e99fe20ed45c21021bffdb4cbcbf5df752402d1"],
     ]
 
     public static func isSupersededPreset(name: String, contents: Data) -> Bool {
