@@ -714,6 +714,25 @@
   color: inherit;
 }
 
+/* The paragraph you left off in, for a moment, as the pane comes back (280). */
+.pane-place {
+  position: absolute;
+  z-index: -1;
+  left: 0;
+  right: 0;
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  pointer-events: none;
+  animation: pane-place 1350ms forwards;
+}
+@keyframes pane-place {
+  33.33% { opacity: 1; animation-timing-function: ease-out; }
+  100% { opacity: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .pane-place { animation: pane-place-still 1500ms steps(1, end) forwards; }
+  @keyframes pane-place-still { 100% { opacity: 0; } }
+}
+
 /* ---- Blocks ------------------------------------------------------------------------------------ */
 
 .cm-line.pane-rule {

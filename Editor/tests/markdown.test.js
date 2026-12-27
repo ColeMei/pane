@@ -3544,7 +3544,7 @@ export async function runAskedHeight(view) {
   return r;
 }
 
-/** Quotes and the rest drawn set (279). */
+/** Quotes and the rest drawn set (279), and the wash over the paragraph you left (280). */
 export async function runSetAndPlace(view, doc) {
   const r = recorder("set and place");
   const d = driver(view, doc);
@@ -3581,6 +3581,46 @@ export async function runSetAndPlace(view, doc) {
     if (Math.max(...tops) - Math.min(...tops) > 1) split += 1;
   }
   r.check("(279) wouldn't is never split over two rows", 0, split);
+
+  // (280)
+  // The probe's window paints no frames, so what waits for one is asked for.
+  const settle = async () => { view.measure(); await new Promise((done) => setTimeout(done, 60)); };
+  const pane = document.querySelector(".pane__content");
+  const wash = () => pane.querySelector(".pane-place");
+  const box = (el) => el?.getBoundingClientRect() ?? {};
+  const style = () => (wash() ? getComputedStyle(wash()) : {});
+  const long = "word ".repeat(40).trim();
+  for (const [name, text, word, n] of [["a paragraph of two rows", `Pad.\n\n${long}\n\nPARA`, "word", 3], ["a heading, less the gap above it", "Pad.\n\n## Head\n\nPARA", "Head", 3], ["an item", "- a\n- bee\n- c", "bee", 2], ["the last line", "Pad.\n\nPARA", "PARA", 3]]) {
+    d.load(text + "\n"); d.at(word);
+    const before = box(i.lineEl(n)).top;
+    window.paneHost.showPlace(); await settle();
+    const line = box(i.lineEl(n)); const pad = parseFloat(getComputedStyle(i.lineEl(n)).paddingTop);
+    r.check(`(280) ${name}: 3 px past the text`, `${round(line.top + pad - 3)} ${round(line.bottom + 3)}`, wash() ? `${round(box(wash()).top)} ${round(box(wash()).bottom)}` : "none");
+    r.check(`(280) ${name}: nothing moves`, before, box(i.lineEl(n)).top);
+  }
+  const scroller = { left: box(pane).left + pane.clientLeft, right: box(pane).left + pane.clientLeft + pane.clientWidth };
+  r.check("(280) it is as wide as the pane", `${scroller.left} ${scroller.right}`, `${box(wash()).left} ${box(wash()).right}`);
+  r.check("(280) it is behind the text", "-1", style().zIndex);
+  r.check("(280) it holds and fades in 1.35 s", "1.35s pane-place", `${style().animationDuration} ${style().animationName}`);
+  d.load("Pad.\n\nhere\n\n" + "more\n\n".repeat(60) + "PARA\n"); d.at("here"); view.scrollDOM.scrollTop = 0;
+  window.paneHost.showPlace(); await settle();
+  const apart = box(wash()).top - box(i.lineEl(3)).top;
+  view.scrollDOM.scrollTop = 30; view.scrollDOM.dispatchEvent(new Event("scroll"));
+  r.check("(280) it scrolls with its paragraph", apart, box(wash()).top - box(i.lineEl(3)).top);
+  view.scrollDOM.scrollTop = 0; await settle();
+  window.paneHost.showPlace(); await settle();
+  r.check("(280) coming back twice leaves one", 1, pane.querySelectorAll(".pane-place").length);
+  wash()?.dispatchEvent(new Event("animationend"));
+  r.check("(280) and it is gone at the end", null, wash());
+  window.paneHost.showPlace(); await settle();
+  window.paneHost.paneHidden();
+  r.check("(280) and when the pane goes", null, wash());
+  window.paneHost.showPlace(); await settle();
+  window.paneHost.loadNote("other.md", "Another", 0, false); await settle();
+  r.check("(280) it does not stay for the next note", null, wash());
+  window.paneHost.loadNote("", "", 0, false); window.paneHost.showPlace(); await settle();
+  r.check("(280) an empty note has none", null, wash());
+
   return r;
 }
 

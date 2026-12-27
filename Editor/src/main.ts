@@ -68,6 +68,7 @@ import { spelling } from "./spelling";
 import { previewStyle } from "./preview-style";
 import { caretBlankLineSlack, livePreview } from "./live-preview";
 import { linkOpened } from "./link-fold";
+import { clearPlace, showPlace } from "./place";
 import { forgetHistories, historyFor, keepHistory } from "./note-history";
 import { nextPasteIsPlain, pasteLinkExtension } from "./paste-link";
 import { renumberOrderedLists } from "./renumber";
@@ -1259,6 +1260,7 @@ const host = {
     // has no file yet. Stored as null rather than "" so every `currentFilename ?` guard here —
     // Delete Note, Pin Note — declines instead of naming a file that does not exist.
     const sameNote = !!filename && filename === currentFilename;
+    if (!sameNote) clearPlace(view);
     if (currentFilename) {
       sealHistory();
       keepHistory(currentFilename, view.state);
@@ -1323,8 +1325,15 @@ const host = {
     view.focus();
   },
 
+  /** The pane has come back: show where the caret was left (280). */
+  showPlace(): void {
+    if (paneEl.hasAttribute("data-switcher") || paneEl.hasAttribute("data-actions")) return;
+    showPlace(view);
+  },
+
   /** Hiding ends whatever is open over the note (242) and the undo step being typed (243). */
   paneHidden(): void {
+    clearPlace(view);
     actions.close();
     switcher.close();
     find?.close();

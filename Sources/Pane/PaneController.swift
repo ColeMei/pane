@@ -418,6 +418,7 @@ final class PaneController: NSObject {
             openLastUsedNote()
         }
 
+        editor.call("showPlace") // after the note is in it (280)
         startTrackingResizeEdge()
     }
 
