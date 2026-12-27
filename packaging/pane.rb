@@ -10,8 +10,8 @@
 # two lines; the next release carries the edit to the tap.
 
 cask "pane" do
-  version "0.8.0"
-  sha256 "86b4ae6d4883f5d169c82d16ada254325ebab6b101db7b22b9f673fb03de6a5d"
+  version "0.8.1"
+  sha256 "8d4127ce70a89253c54f76c05573e83a6faa263c5d0a7e00b1a2783b2c03c13b"
 
   url "https://github.com/ColeMei/pane/releases/download/v#{version}/Pane-#{version}.dmg"
   name "Pane"
