@@ -162,15 +162,15 @@ it under Appearance:
 
 ```css
 :root {
-  --font-ui: "iA Writer Quattro", Georgia, serif;  /* the note's text */
-  --font-mono: "JetBrains Mono", monospace;        /* code and fences */
-  --text-size: 16px;                               /* also on ⌘= / ⌘− / ⌘0 */
-  --accent: #4a7fb5;                               /* markers, links, the caret */
+  --font-ui: "iA Writer Quattro", Georgia, serif;     /* text, in notes and menus */
+  --font-serif: "iA Writer Quattro", Georgia, serif;  /* headings and quotes */
+  --font-mono: "JetBrains Mono", monospace;           /* code */
+  --line-height: 1.6;
 }
 ```
 
-Any other CSS rules in the file apply directly over Pane's own stylesheet. Themes live outside your
-notes folder so they never sync with it.
+Any other CSS rules in the file apply over Pane's own, and the pane updates as you save. Accent colour
+and text size are set in Settings. Themes live outside your notes folder, so they never sync with it.
 
 ## Privacy
 
