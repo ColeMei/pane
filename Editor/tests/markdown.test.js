@@ -3548,9 +3548,93 @@ export async function runAskedHeight(view) {
   const rest = await asked("Pad.\n\npara\n", 0);
   const pane = document.querySelector(".pane");
   r.check("(281) a pane as tall as was asked has nothing to scroll", Math.ceil(view.contentHeight), rest - (pane.offsetHeight - document.querySelector(".pane__content").clientHeight));
+  await asked("", 0); // the last wait has to end before the frames stop again
   window.requestAnimationFrame = frames;
   handlers.pane = app;
-  window.paneHost.loadNote("", "", 0, false);
+  return r;
+}
+
+/**
+ * The window follows the note a few frames late, and the text must stay where it is until it has (282). The page is given
+ * a window that answers as the real one does, 60 ms after it is asked, and is read on every frame between.
+ */
+export async function runGrowth(view, doc) {
+  const r = recorder("growth");
+  const d = driver(view, doc);
+  Object.defineProperty(view, "hasFocus", { get: () => true, configurable: true });
+  const frames = window.requestAnimationFrame;
+  // A hidden window's timers slow to one a second after a few, and its messages do not.
+  const turns = new MessageChannel();
+  const due = [];
+  turns.port1.onmessage = () => {
+    for (const job of due.splice(0)) performance.now() >= job.at ? job.run() : due.push(job);
+    if (due.length) turns.port2.postMessage(0);
+  };
+  const after = (ms, run) => { due.push({ at: performance.now() + ms, run }); if (due.length === 1) turns.port2.postMessage(0); return due.length; };
+  window.requestAnimationFrame = (run) => after(8, run);
+  const handlers = ((window.webkit ?? (window.webkit = {})).messageHandlers ??= {});
+  const app = handlers.pane;
+  const pane = document.querySelector(".pane");
+  const wait = (ms) => new Promise((done) => after(ms, done));
+  let most = 600;
+  handlers.pane = { postMessage: (m) => { if (m.type === "contentHeight") after(60, () => { pane.style.height = `${Math.min(most, m.height)}px`; }); } };
+  let moved = 0;
+  // What a frame would paint: the page hears of a scroll first, and a hidden window has to be told.
+  const look = () => {
+    if (view.scrollDOM.scrollTop > 0) view.scrollDOM.dispatchEvent(new Event("scroll"));
+    moved = Math.max(moved, view.scrollDOM.scrollTop);
+  };
+  const watch = async (ms) => { for (let t = 0; t < ms; t += 5) { look(); await wait(5); } };
+  const start = async (text) => { window.paneHost.loadNote("g.md", text, text.length, false); view.measure(); await wait(200); moved = 0; };
+  const last = () => { const row = doc.querySelector(".cm-line:last-child").getBoundingClientRect(); return row.bottom <= view.scrollDOM.getBoundingClientRect().bottom; };
+
+  for (const pause of [120, 20]) {
+    await start("");
+    for (let n = 0; n < 5; n++) { d.type("hi"); await watch(pause); d.press("Enter"); await watch(pause); }
+    await watch(200);
+    r.check(`(282) short lines typed ${pause} ms apart never move the text`, 0, moved);
+    r.check("(282) and the window has grown to hold them", true, last());
+  }
+  await start("one");
+  view.dispatch({ changes: { from: 3, insert: "\n\ntwo\n\nthree\n\nfour" }, selection: { anchor: 21 }, scrollIntoView: true, userEvent: "input.paste" });
+  await watch(200);
+  r.check("(282) nor does a paste of a few lines", 0, moved);
+
+  // Typed text is put in by WebKit, which scrolls to the caret itself before the editor hears of it.
+  await start("hi\n\nword word word word word word word word word");
+  view.contentDOM.focus();
+  const text = doc.createTreeWalker(doc.querySelector(".cm-line:last-child"), NodeFilter.SHOW_TEXT).nextNode();
+  window.getSelection().collapse(text, text.length);
+  await wait(50);
+  view.scrollDOM.scrollTop = 0;
+  moved = 0;
+  const rows = () => Math.round(view.contentHeight);
+  const before = rows();
+  for (const word of [" word", " word", " word", " word", " word"]) {
+    view.contentDOM.dispatchEvent(new InputEvent("beforeinput", { inputType: "insertText", data: word, bubbles: true })); // a key sends it, execCommand does not
+    doc.execCommand("insertText", false, word);
+    await watch(120);
+  }
+  r.check("(282) a line that wraps as it is typed moves nothing", "true 0", `${rows() > before} ${moved}`);
+
+  // A window that cannot grow any more: the caret is brought back into sight, at once from the second line on.
+  most = 200;
+  await start("a\n\nb\n\nc");
+  for (let n = 0; n < 4; n++) { d.press("Enter"); d.type("x"); await watch(200); }
+  r.check("(282) at its full height the pane scrolls to the caret", "true true", `${moved > 0} ${last()}`);
+  d.press("Enter"); d.type("y"); view.measure();
+  r.check("(282) and does so without waiting", true, last());
+  // Another note opens at its caret, with no wait.
+  window.paneHost.loadNote("s.md", "a", 0, false); view.measure(); await wait(200);
+  const long = "line\n\n".repeat(60) + "end";
+  window.paneHost.loadNote("l.md", long, long.length, false); view.measure();
+  r.check("(282) a long note opens at its caret", true, view.scrollDOM.scrollTop > 0);
+
+  window.paneHost.loadNote("", "", 0, false); view.measure(); await wait(200);
+  pane.style.height = "";
+  window.requestAnimationFrame = frames;
+  handlers.pane = app;
+  turns.port1.close();
   return r;
 }
 
@@ -3639,7 +3723,7 @@ export async function run(view, bar, doc) {
   let checked = 0;
   // An instrument reports; it does not fall over. A section that throws is itself a finding, and
   // the sections after it still have to run.
-  for (const suite of [runAskedHeight, runTypedLists, runListStructure, runListGeometry, runLineBreaks,
+  for (const suite of [runAskedHeight, runGrowth, runTypedLists, runListStructure, runListGeometry, runLineBreaks,
                        runConstructs, runDegradation, runSelectionReveal, runNoJump, runBlockEdges, runPageText, runSetAndPlace, runGestures, runComposition]) {
     try {
       const result = await suite(view, doc, bar);

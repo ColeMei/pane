@@ -68,6 +68,7 @@ import { spelling } from "./spelling";
 import { previewStyle } from "./preview-style";
 import { caretBlankLineSlack, livePreview } from "./live-preview";
 import { linkOpened } from "./link-fold";
+import { growth } from "./growth";
 import { clearPlace, showPlace } from "./place";
 import { forgetHistories, historyFor, keepHistory } from "./note-history";
 import { nextPasteIsPlain, pasteLinkExtension } from "./paste-link";
@@ -303,6 +304,8 @@ function renderCount(text: string): void {
 let lastReportedHeight = -1;
 let heightFrame = 0;
 let settlePass = false;
+
+const windowGrowth = growth(() => paneEl.offsetHeight >= lastReportedHeight, () => measureFadeBelow());
 
 /**
  * Content height is asked for when the *content* changes, plus one settle pass for CodeMirror's
@@ -805,6 +808,7 @@ function baseExtensions(): Extension[] {
     markdownLanguage.data.of({ closeBrackets: { brackets: ["(", "[", "`"] } }),
     closeBrackets(),
 
+    windowGrowth.extension,
     EditorView.scrollMargins.of(() => ({ top: SCROLL_FADE, bottom: FADE_BELOW })),
     // Its own marks, not part of live preview's: those are ranges the caret cannot enter (255).
     spell.extension,
@@ -969,6 +973,7 @@ view.scrollDOM.addEventListener("scroll", () => {
 /** The bottom fades by as much text as is hidden under it, so at the end of a note there is none (269).
  *  The space under the last line is not text. */
 function measureFadeBelow(): void {
+  if (windowGrowth.waiting()) return;
   const { scrollHeight, clientHeight, scrollTop } = view.scrollDOM;
   const depth = Math.max(0, Math.min(FADE_BELOW, Math.round(scrollHeight - clientHeight - scrollTop - view.documentPadding.bottom)));
   if (depth === fadeBelow) return;
@@ -1263,6 +1268,7 @@ const host = {
     // Delete Note, Pin Note — declines instead of naming a file that does not exist.
     const sameNote = !!filename && filename === currentFilename;
     if (!sameNote) clearPlace(view);
+    windowGrowth.reset();
     if (currentFilename) {
       sealHistory();
       keepHistory(currentFilename, view.state);
@@ -1570,6 +1576,7 @@ bannerEl.addEventListener("click", () => host.hideBanner());
 new ResizeObserver(() => {
   reportDragRegions();
   placeOverlays();
+  windowGrowth.resized(view);
 }).observe(paneEl);
 new ResizeObserver(measureFadeBelow).observe(view.scrollDOM);
 
