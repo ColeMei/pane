@@ -104,7 +104,8 @@ final class MenuBarController: NSObject {
         // equivalent, and `toggle` ignores a second call within a quarter second: the combination is
         // registered globally with Carbon (decision 9), and while Pane is frontmost — which is only
         // ever the Settings window — both would fire for one press.
-        let show = NSMenuItem(title: "Show Pane", action: #selector(showPane), keyEquivalent: "")
+        let showTitle = "Show \(BuildProfile.appName)"
+        let show = NSMenuItem(title: showTitle, action: #selector(showPane), keyEquivalent: "")
         show.target = self
         if let key = hotkey.menuKeyEquivalent {
             show.keyEquivalent = key
@@ -115,7 +116,7 @@ final class MenuBarController: NSObject {
             if hotkey.modifiers.contains(.control) { mask.insert(.control) }
             show.keyEquivalentModifierMask = mask
         } else {
-            show.attributedTitle = Self.title("Show Pane", shortcut: hotkey.displayString)
+            show.attributedTitle = Self.title(showTitle, shortcut: hotkey.displayString)
         }
         menu.addItem(show)
 
@@ -158,7 +159,9 @@ final class MenuBarController: NSObject {
         }
         menu.addItem(action("Settings…", key: ",", selector: #selector(settings)))
 
-        let quit = NSMenuItem(title: "Quit Pane", action: #selector(quit), keyEquivalent: "q")
+        let quit = NSMenuItem(
+            title: "Quit \(BuildProfile.appName)", action: #selector(quit), keyEquivalent: "q"
+        )
         quit.target = self
         menu.addItem(quit)
     }
@@ -197,15 +200,16 @@ final class MenuBarController: NSObject {
     }
 
     /// The menu bar glyph — Pane's own mark, drawn as a template so macOS tints it for the current
-    /// menu bar rather than painting a black shape onto a dark background.
+    /// menu bar rather than painting a black shape onto a dark background. A debug bundle carries a
+    /// filled one under the same name, so the two copies are told apart side by side (264).
     ///
     /// Falls back to an SF Symbol when the resource is absent, which is the case for `swift run Pane`
     /// during development: `NSImage(named:)` reads the app bundle, and there isn't one.
     private static let statusImage: NSImage? = {
         let image = NSImage(named: "MenuBar")
-            ?? NSImage(systemSymbolName: "note.text", accessibilityDescription: "Pane")
+            ?? NSImage(systemSymbolName: "note.text", accessibilityDescription: nil)
         image?.isTemplate = true
-        image?.accessibilityDescription = "Pane"
+        image?.accessibilityDescription = BuildProfile.appName
         return image
     }()
 
@@ -245,7 +249,7 @@ final class MenuBarController: NSObject {
             return true
         }
         image.isTemplate = true
-        image.accessibilityDescription = "Pane — update available"
+        image.accessibilityDescription = "\(BuildProfile.appName) — update available"
         return image
     }()
 

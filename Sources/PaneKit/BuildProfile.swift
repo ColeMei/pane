@@ -42,6 +42,11 @@ public enum BuildProfile: Sendable, Equatable {
         return flagged ? .scratch : .release
     }()
 
+    /// What macOS calls this copy: "Pane", or "Pane Debug" for a scratch build (264). Read off the
+    /// bundle `build-app.sh` wrote, so the name has one home; `swift run` has no bundle to read.
+    public static let appName =
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String ?? "Pane"
+
     /// The folder under Application Support. Named so the two are told apart in the Finder at a
     /// glance, which matters the first time you go looking for which `state.json` you just broke.
     public var supportDirectoryName: String {

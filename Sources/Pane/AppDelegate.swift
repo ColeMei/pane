@@ -391,7 +391,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.informativeText = detail
         alert.alertStyle = .warning
         alert.addButton(withTitle: "Choose Folder…")
-        alert.addButton(withTitle: "Quit Pane")
+        alert.addButton(withTitle: "Quit \(BuildProfile.appName)")
 
         guard PanePanel.steppingAside({ alert.runModal() }) == .alertFirstButtonReturn else {
             NSApp.terminate(nil)
@@ -719,7 +719,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             keyEquivalent: ","
         ).target = self
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "Quit Pane", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenu.addItem(
+            withTitle: "Quit \(BuildProfile.appName)",
+            action: #selector(NSApplication.terminate(_:)),
+            keyEquivalent: "q"
+        )
         appItem.submenu = appMenu
         main.addItem(appItem)
 

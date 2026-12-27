@@ -89,6 +89,7 @@ func runBuildProfileTests() {
         Check.test("an unstamped bundle is a release build") {
             Check.equal(BuildProfile.current, .release)
             Check.equal(Settings.defaultVaultPath, BuildProfile.release.defaultVaultPath)
+            Check.equal(BuildProfile.appName, "Pane")
         }
     }
 }

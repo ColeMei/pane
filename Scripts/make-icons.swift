@@ -9,6 +9,7 @@
 //
 //   Design/AppIcon.png      1254² opaque  ->  Scripts/AppIcon.icns
 //   Design/MenuBarIcon.png  1254² alpha   ->  Resources/MenuBar{,@2x,@3x}.png
+//                                         ->  Resources-debug/MenuBar{,@2x,@3x}.png, filled in (264)
 //
 // Two things this has to do that a `sips` one-liner cannot.
 //
@@ -289,6 +290,45 @@ func resize(_ image: CGImage, to size: Int) -> CGImage {
     return out
 }
 
+/// Every group of touching pixels that pass `belongs`, largest first, as `y * width + x` indices.
+func regions(of bitmap: Bitmap, where belongs: (Int) -> Bool) -> [[Int]] {
+    let w = bitmap.width
+    var seen = [Bool](repeating: false, count: w * bitmap.height)
+    var found: [[Int]] = []
+    for start in seen.indices where !seen[start] && belongs(start) {
+        seen[start] = true
+        var region = [start], next = 0
+        while next < region.count {
+            let i = region[next]
+            next += 1
+            let sides = [(i - 1, i % w > 0), (i + 1, i % w < w - 1), (i - w, true), (i + w, true)]
+            for (n, sameRow) in sides
+            where sameRow && seen.indices.contains(n) && !seen[n] && belongs(n) {
+                seen[n] = true
+                region.append(n)
+            }
+        }
+        found.append(region)
+    }
+    return found.sorted { $0.count > $1.count }
+}
+
+/// The debug build's glyph: the front pane filled in, with the caret cut out of it (264).
+///
+/// The artwork is two strokes, the panes and the caret, around three gaps: outside, inside the front
+/// pane, inside the back one. Anything else means it was redrawn, and which gap to fill is a guess.
+func filledFront(_ bitmap: Bitmap) -> Bitmap {
+    let gaps = regions(of: bitmap) { bitmap.pixels[$0 * 4 + 3] < 128 }
+    let strokes = regions(of: bitmap) { bitmap.pixels[$0 * 4 + 3] >= 128 }
+    guard gaps.count == 3, strokes.count == 2 else {
+        fail("expected two panes and a caret, found \(strokes.count) strokes and \(gaps.count) gaps")
+    }
+    var filled = bitmap
+    for i in gaps[1] { filled.pixels[i * 4 + 3] = 255 }
+    for i in strokes[1] { filled.pixels[i * 4 + 3] = 0 }
+    return filled
+}
+
 // ---------------------------------------------------------------------------------------------
 // Run
 // ---------------------------------------------------------------------------------------------
@@ -299,7 +339,6 @@ let root = URL(fileURLWithPath: CommandLine.arguments.first.map {
 
 let design = root.appendingPathComponent("Design")
 let scripts = root.appendingPathComponent("Scripts")
-let resources = root.appendingPathComponent("Resources")
 
 // ---- app icon ---------------------------------------------------------------------------------
 
@@ -343,7 +382,6 @@ print("    wrote Scripts/AppIcon.icns")
 print("==> Menu bar icon")
 
 let menuSource = loadBitmap(design.appendingPathComponent("MenuBarIcon.png"))
-let menuImage = cgImage(menuSource)
 let glyph = inkBounds(menuSource)
 print("    artwork \(Int(glyph.width))×\(Int(glyph.height))")
 
@@ -351,11 +389,15 @@ print("    artwork \(Int(glyph.width))×\(Int(glyph.height))")
 // optical weight as the system items either side of it. Measured stroke is 5.1% of the artwork's
 // width, which lands at ~1.8 px at @2x — in the same range as the SF Symbols it sits next to, so
 // the outline holds up at this size without being thickened.
-for scale in 1...3 {
-    let suffix = scale == 1 ? "" : "@\(scale)x"
-    writePNG(
-        compose(menuImage, crop: glyph, canvas: 18 * scale, fit: Double(16 * scale)),
-        to: resources.appendingPathComponent("MenuBar\(suffix).png")
-    )
+for (artwork, folder) in [(menuSource, "Resources"), (filledFront(menuSource), "Resources-debug")] {
+    let directory = root.appendingPathComponent(folder)
+    try! FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    for scale in 1...3 {
+        let suffix = scale == 1 ? "" : "@\(scale)x"
+        writePNG(
+            compose(cgImage(artwork), crop: glyph, canvas: 18 * scale, fit: Double(16 * scale)),
+            to: directory.appendingPathComponent("MenuBar\(suffix).png")
+        )
+    }
+    print("    wrote \(folder)/MenuBar{,@2x,@3x}.png")
 }
-print("    wrote Resources/MenuBar{,@2x,@3x}.png")

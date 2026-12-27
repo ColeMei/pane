@@ -119,6 +119,11 @@ sed -e "s/__VERSION__/$VERSION/" -e "s/__BUILD__/$BUILD_NUMBER/" \
 # rule. --release never gets the key, so a release bundle cannot come out of this script scratched.
 if [[ "$CONFIG" == "debug" ]]; then
 	/usr/libexec/PlistBuddy -c "Add :PaneScratchBuild bool true" "$CONTENTS/Info.plist" >/dev/null
+	# And to macOS it is another app, so the two run side by side and are told apart (264): its own id,
+	# its own name, and a filled menu bar icon.
+	/usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier dev.colemei.pane.debug" \
+		-c "Set :CFBundleName Pane Debug" "$CONTENTS/Info.plist" >/dev/null
+	cp "$ROOT/Resources-debug/"*.png "$CONTENTS/Resources/"
 	# And a scratch build never updates itself: without a feed and a key, Sparkle does not start,
 	# so "Update to…" in a debug build opens the release page instead of replacing the build.
 	/usr/libexec/PlistBuddy -c "Delete :SUFeedURL" -c "Delete :SUPublicEDKey" "$CONTENTS/Info.plist" >/dev/null
