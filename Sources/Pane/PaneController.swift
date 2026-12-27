@@ -1938,6 +1938,7 @@ final class PaneController: NSObject {
         case .dark: NSAppearance(named: .darkAqua)
         case .system: nil
         }
+        autoSizeBadge.appearance = panel.appearance
 
         editor.call(
             "applySettings",

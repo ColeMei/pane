@@ -53,13 +53,7 @@ final class AutoSizeBadge {
         background.layer?.cornerRadius = 13
         background.layer?.masksToBounds = true
 
-        // A wash over the material, because `.popover` alone is a neutral grey — the same finding
-        // as the pane itself, where transparent rendered nineteen levels darker than the design.
-        // `textBackgroundColor` is white in light and near-black in dark, so "whiter" stays right
-        // when the desktop is not.
-        let tint = NSView()
-        tint.wantsLayer = true
-        tint.layer?.backgroundColor = NSColor.textBackgroundColor.withAlphaComponent(0.55).cgColor
+        let tint = Tint()
         tint.translatesAutoresizingMaskIntoConstraints = false
 
         label = NSTextField(labelWithString: "")
@@ -82,6 +76,12 @@ final class AutoSizeBadge {
         ])
 
         panel.contentView = background
+    }
+
+    /// Light, dark or the Mac's own: the pane's answer, so the pill never disagrees with what it hangs from (267).
+    var appearance: NSAppearance? {
+        get { panel.appearance }
+        set { panel.appearance = newValue }
     }
 
     /// Shows the pill under `paneFrame`, or hides it.
@@ -149,5 +149,19 @@ final class AutoSizeBadge {
         let band = frame.insetBy(dx: -edgeProximity, dy: -edgeProximity)
         guard band.contains(point) else { return false }
         return point.y <= frame.minY + edgeProximity
+    }
+}
+
+/// A wash over the material, because `.popover` alone is a neutral grey — the same finding as the pane
+/// itself, where transparent rendered nineteen levels darker than the design. `textBackgroundColor` is
+/// white in light and near-black in dark, so "whiter" stays right when the desktop is not.
+///
+/// Its own view because a layer keeps the colour it was given: set once at launch, the pill stayed dark
+/// after the Mac turned light (267). AppKit calls `updateLayer` again whenever the look changes.
+private final class Tint: NSView {
+    override var wantsUpdateLayer: Bool { true }
+
+    override func updateLayer() {
+        layer?.backgroundColor = NSColor.textBackgroundColor.withAlphaComponent(0.55).cgColor
     }
 }
