@@ -30,7 +30,8 @@ function isHttpUrl(raw: string): boolean {
 
 function insideExcluded(state: EditorState, pos: number, side: -1 | 1): boolean {
   for (let node: SyntaxNode | null = syntaxTree(state).resolveInner(pos, side); node; node = node.parent) {
-    if (SKIP_NODES.has(node.name)) return true;
+    // `[4]` is a Link to the parser too. Without an address it is only words in brackets (265).
+    if (SKIP_NODES.has(node.name) && (node.name !== "Link" || node.getChild("URL"))) return true;
   }
   return false;
 }

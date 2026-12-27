@@ -1168,6 +1168,12 @@ export async function runFooterCount(view, doc) {
   await set("one two\n\nthree\n");
   check("nor does a paragraph break", "12 characters", el.textContent);
 
+  // `[[4]](url)` reads `[4]` (265), so its address is not text either.
+  await set("[![Build](https://x.com/b.svg)](https://x.com/ci) ok\n");
+  check("(265) nor either address of a picture that is a link", "8 characters", el.textContent);
+  await set("one[[4]](https://x.com/a#4) two\n");
+  check("(265) nor does the address of a link with brackets in its words", "10 characters", el.textContent);
+
   await set("x\n");
   check("one is singular", "1 character", el.textContent);
 
@@ -1414,6 +1420,12 @@ export function runCaretToggles(view, doc, bar) {
     click(label); click(label);
     check(`${label} · two presses with nothing typed`, "a \n", view.state.doc.toString());
   }
+
+  // `[TODO]` has no address to take off. It lost the word (265).
+  load("Fix [TODO] now\n", 4);
+  view.dispatch({ selection: { anchor: 4, head: 10 } });
+  click("Link");
+  check("Link · (265) words in brackets are words", "Fix [[TODO]]() now\n", view.state.doc.toString());
 
   // ⌘L: label, then target, then out — the same keystroke carries you through the link.
   load("a \n", 2);
@@ -2102,6 +2114,10 @@ export function runPasteLink(view) {
   {
     const res = paste("[old](https://a.com)", 1, 4, "https://b.com");
     check("inside an existing link falls through (212)", "[https://b.com](https://a.com)", res.doc);
+  }
+  {
+    const res = paste("see Attention [cs.CL] now", 4, 21, "https://a.com");
+    check("(265) words that end in brackets are linked, not replaced", "see [Attention [cs.CL]](https://a.com) now", res.doc);
   }
   {
     const res = paste("https://old.com", 0, 15, "https://new.com");

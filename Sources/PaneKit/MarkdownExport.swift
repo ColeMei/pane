@@ -315,6 +315,16 @@ public enum MarkdownExport {
             return nil
         }
 
+        /// The `]` that closes a link's words, which may hold brackets of their own (265).
+        func closingBracket(from start: Int) -> Int? {
+            var depth = 1
+            for j in start..<chars.count {
+                if chars[j] == "[" { depth += 1 } else if chars[j] == "]" { depth -= 1 }
+                if depth == 0 { return j }
+            }
+            return nil
+        }
+
         /// Where a literal closing tag starts, searching forward from `start`.
         func openingTag(closing tag: String, from start: Int) -> Int? {
             let needle = Array(tag)
@@ -335,7 +345,7 @@ public enum MarkdownExport {
                 continue
             }
 
-            if c == "[", let closeBracket = closing("]", from: i + 1),
+            if c == "[", let closeBracket = closingBracket(from: i + 1),
                closeBracket + 1 < chars.count, chars[closeBracket + 1] == "(",
                let closeParen = closing(")", from: closeBracket + 2) {
                 let label = String(chars[(i + 1)..<closeBracket])

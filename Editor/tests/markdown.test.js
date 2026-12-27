@@ -1857,6 +1857,25 @@ export function runConstructs(view, doc) {
 
   // GFM autolinks the reporter did not mention and the tree found: all three parse as a bare `URL`
   // exactly as a pasted `https://` one does, so all three were invisible for the same reason.
+  // Words with brackets in them, as a footnote copied off a web page has (265).
+  linkReads("(265) a footnote's link", "[[4]](http://x.com/a#n-4)", "before [4] after", "x.com");
+  linkReads("(265) an address as its words", "[www.x.com](https://y.com/)", "before www.x.com after", "y.com");
+  linkReads("(265) an address and a tag", "[https://x.com/abs [cs.CL]](https://y.com)", "before https://x.com/abs [cs.CL] after", "y.com");
+  linkReads("(265) a title with a tag in it", "[Attention [cs.CL]](http://x.com)", "before Attention [cs.CL] after", "x.com");
+  {
+    const links = (doc) => {
+      d.load(`${doc}\n\nPARA\n`);
+      d.at("PARA");
+      return `${i.visibleText(1)} · ${[...i.lineEl(1).querySelectorAll(".pane-link")].map((el) => el.textContent).join("|")}`;
+    };
+    r.check("(265) Chinese straight after it is not part of it, and the next link is a link",
+      "文档。[4]这种语言有电子邮件。 · [4]|电子邮件", links("文档。[[4]](http://x.com/1)这种语言有[电子邮件](http://x.com/2)。"));
+    r.check("(265) two side by side", "a[4][5] b · [4]|[5]", links("a[[4]](http://x.com/4)[[5]](http://x.com/5) b"));
+    r.check("(265) bold in its words", "see note [4] · note [4]", links("see [**note** [4]](http://x.com)"));
+    r.check("(265) a link in a link is the inner one", "[a b c](http://x.com/2) · b|http://x.com/2", links("[a [b](http://x.com/1) c](http://x.com/2)"));
+    r.check("(265) with no address they are what they were", "[Some Note] (x) · Some Note", links("[[Some Note]] (x)"));
+    r.check("(265) nor when what follows is not one", "[4](see below, or not) · 4", links("[[4]](see below, or not)"));
+  }
   linkReads("a bare www address", "www.x.com/page", "www.x.com/page");
   linkReads("a bare email address", "someone@example.com", "someone@example.com");
   linkReads("a bare URL with a query", "https://x.com/a?b=1&c=2", "https://x.com/a?b=1&c=2");

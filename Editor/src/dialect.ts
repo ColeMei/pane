@@ -24,6 +24,7 @@
  */
 
 import { markdownLanguage } from "@codemirror/lang-markdown";
+import { InlineContext } from "@lezer/markdown";
 import type {
   BlockContext,
   BlockParser,
@@ -35,15 +36,20 @@ import type {
 
 type Parse = (cx: BlockContext, line: Line) => boolean | null;
 type Leaf = (cx: BlockContext, leaf: LeafBlock) => LeafBlockParser | null;
+type Inline = (cx: InlineContext, next: number, pos: number) => number;
 
 /** The built-in rules, taken off the configured parser. Not public API, hence the cast. */
 const base = markdownLanguage.parser as unknown as {
   blockNames: string[];
   blockParsers: (Parse | undefined)[];
   leafBlockParsers: (Leaf | undefined)[];
+  inlineNames: string[];
+  inlineParsers: (Inline | undefined)[];
+  nodeSet: { types: readonly { id: number; name: string }[] };
 };
 const original = (name: string): Parse => base.blockParsers[base.blockNames.indexOf(name)]!;
 const originalLeaf = (name: string): Leaf => base.leafBlockParsers[base.blockNames.indexOf(name)]!;
+const linkEnd = base.inlineParsers[base.inlineNames.indexOf("LinkEnd")]!;
 
 const isSpace = (code: number) => code === 32 || code === 9;
 
@@ -132,11 +138,74 @@ const task = originalLeaf("TaskList");
   }
 }
 
+/** What an inline parse holds so far: elements, and open brackets, whose `side` is 0 once they can be no link. */
+interface Piece { type: unknown; side?: number; children?: Piece[] }
+
+const idOf = (name: string) => base.nodeSet.types.find((t) => t.name === name)!.id;
+const LINK = idOf("Link"), URL = idOf("URL"), MARK = idOf("LinkMark"), LINK_SYNTAX = new Set<unknown>([MARK, idOf("LinkLabel")]);
+
+/** Of one inline parse: the brackets ruled out only by a `[4]` inside them, which is words if they close as a
+ *  link (265), and how far into its pieces no bracket is open any more, so that none is looked at twice. */
+const brackets = new WeakMap<InlineContext, { held: Set<Piece>; from: number }>();
+
+/** A link's words: a `[4]` among them is text, and only what is drawn inside it stays. */
+const words = (pieces: Piece[]): Piece[] => pieces.flatMap((piece) => {
+  if (piece.children?.length) piece.children = words(piece.children);
+  return piece.type === LINK ? piece.children!.filter((c) => !LINK_SYNTAX.has(c.type)) : [piece];
+});
+
+/** An address among a link's words is words: `[www.a.com](url)` drew nothing at all, its words taken for its target (265). */
+const plainAddresses = (pieces: Piece[]): Piece[] => {
+  const close = pieces.findIndex((piece, i) => i > 0 && piece.type === MARK);
+  return pieces.filter((piece, i) => i > close || piece.type !== URL);
+};
+
 export const paneDialect: MarkdownConfig = {
   // No Setext headings (219): `# ` and ⌥⌘1–3 own headings; `---` under text is a rule, `===` is text.
   remove: ["SetextHeading"],
   defineNodes: ["FootnoteReference", "FootnoteLabel", "FootnoteMark"],
   parseInline: [
+    {
+      // `[[4]](url)` is one link that reads `[4]`, as CommonMark has it (265). Lezer takes any `[4]` for a
+      // link to a definition and, since no link holds another, gives up the one around it.
+      name: "LinkEnd",
+      parse(cx, next, pos) {
+        if (next !== 93) return -1;
+        const own = cx as unknown as { parts: (Piece | null)[] };
+        const { linkStart, imageStart } = InlineContext;
+        let at = own.parts.length - 1;
+        while (at >= 0 && own.parts[at]?.type !== linkStart && own.parts[at]?.type !== imageStart) at--;
+        const open = own.parts[at];
+        if (!open) return linkEnd(cx, next, pos);
+        const state = brackets.get(cx) ?? { held: new Set(), from: 0 };
+        brackets.set(cx, state);
+        state.from = Math.min(state.from, at);
+        const address = cx.char(pos + 1) === 40;
+        if (address && state.held.has(open)) {
+          const inside = own.parts.slice(at);
+          open.side = 1;
+          const end = linkEnd(cx, next, pos);
+          if (end > pos + 1) {
+            const link = own.parts[at]!;
+            link.children = plainAddresses(words(link.children!));
+            state.held.clear();
+            return end;
+          }
+          // What follows is not an address, so it is no link after all.
+          open.side = 0;
+          own.parts = own.parts.slice(0, at).concat(inside);
+        }
+        if (!open.side || open.type !== linkStart) return linkEnd(cx, next, pos);
+        const end = linkEnd(cx, next, pos);
+        if (end < 0) return end;
+        if (address && end > pos + 1) {
+          state.held.clear();
+          own.parts[at]!.children = plainAddresses(own.parts[at]!.children!);
+        } else for (let i = state.from; i < at; i++) if (own.parts[i]?.type === linkStart) state.held.add(own.parts[i]!);
+        state.from = at;
+        return end;
+      },
+    },
     {
       // `[^1]` is a footnote, never a link. At the start of its line and followed by `:` it labels
       // the note itself (245).

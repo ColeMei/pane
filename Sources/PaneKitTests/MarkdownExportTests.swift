@@ -26,6 +26,7 @@ func runMarkdownExportTests() {
         }
 
         Check.test("links") {
+            Check.equal(MarkdownExport.body(from: "a[[4]](https://e.com/#4)b"), "<p>a<a href=\"https://e.com/#4\">[4]</a>b</p>", "(265) brackets in its words")
             Check.equal(
                 MarkdownExport.body(from: "see [the brief](https://example.com/a?b=1&c=2)"),
                 "<p>see <a href=\"https://example.com/a?b=1&amp;c=2\">the brief</a></p>"

@@ -28,9 +28,9 @@ function toPlainText(markdown: string): string {
       .replace(/^[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]+(?:\[[ xX]\][ \t]+)?/gm, "")
       // Horizontal rules leave nothing behind.
       .replace(/^[ \t]*(?:-{3,}|\*{3,}|_{3,})[ \t]*$/gm, "")
-      // Images and links collapse to their label.
-      .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
-      .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
+      // Images and links collapse to their label, which may hold brackets of its own: `[[4]](url)` (265).
+      .replace(/!\[((?:[^[\]]|\[[^[\]]*\])*)\]\([^)]*\)/g, "$1")
+      .replace(/\[((?:[^[\]]|\[[^[\]]*\])*)\]\([^)]*\)/g, "$1")
       // Inline emphasis, code and strike markers.
       .replace(/(\*{1,3}|_{1,3}|~{1,2}|`+)/g, "")
       // Escapes: keep the character, drop the backslash.

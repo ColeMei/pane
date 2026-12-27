@@ -236,7 +236,11 @@ function applyLink(view: EditorView): void {
   // Already links? Take them off — `[text](url)` back to `text`, because every other button on
   // this bar toggles and this one only ever added.
   const all = spansPerBlock(state, from, to);
-  const links = all.map((span) => constructAround(state, span, "[", "Link"));
+  const links = all.map((span) => {
+    const link = constructAround(state, span, "[", "Link");
+    // `[TODO]` has no address to take off; it is words (265).
+    return link && state.sliceDoc(link.from, link.to).includes("](") ? link : null;
+  });
   if (all.length > 0 && links.every(Boolean)) {
     const changes = links.flatMap((link) => {
       const text = state.doc.sliceString(link!.from, link!.to);
