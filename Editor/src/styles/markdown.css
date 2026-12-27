@@ -856,8 +856,9 @@
  * Both numbers derive from the box rather than being picked: the inner square is inset by the same
  * hairline the border is drawn at plus one, and its corner radius keeps the outer one's proportion,
  * so the whole thing scales with `--checkbox-size` and there is nothing to re-tune. */
+/* What is still to do is in the accent, and what is done steps back (270). */
 .pane-task--done {
-  border: 1.5px solid var(--accent);
+  border: 1.5px solid var(--checkbox-border);
   background: transparent;
   position: relative;
 }
@@ -867,7 +868,7 @@
   position: absolute;
   inset: 2.5px;
   border-radius: 2px;
-  background: var(--accent);
+  background: var(--text-quaternary);
 }
 
 /* At 1x WebKit floors the 1.5px ring to 1px but places the fill at 2.5px, so the 7px fill sat
@@ -880,11 +881,13 @@
 }
 
 .pane-task--todo {
-  border: 1.5px solid var(--checkbox-border);
+  border: 1.5px solid var(--accent);
   background: transparent;
 }
 
-.pane-task-done-text {
+.pane-task-done-text,
+.pane-task-done-text .pane-code,
+.pane-code .pane-task-done-text {
   color: var(--text-quaternary);
   text-decoration: line-through;
 }

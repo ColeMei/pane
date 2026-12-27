@@ -86,5 +86,32 @@ export async function run(view, _bar, doc) {
   check("(250) so does a rule", [6, 2], await extent(lines[8]));
   check("(250) a quoted rule keeps the bar", 6, (await extent(lines[10]))[0]);
 
+  // ---- (270) An open task is in the accent, a done one is grey --------------------------------------
+  for (const mode of ["light", "dark"]) {
+    window.paneHost.applySettings({ appearance: mode, accent: "#c98a1f" });
+    window.paneHost.loadNote("tasks.md", "top\n\n- [ ] open\n- [x] done `code` words\n\nend\n", 0, false);
+    view.contentDOM.blur();
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    const colour = (el, pseudo, prop) => rgb(getComputedStyle(el, pseudo)[prop]).join();
+    const token = (name) => {
+      const el = doc.createElement("i");
+      el.style.color = `var(${name})`;
+      doc.querySelector(".pane").append(el);
+      const got = rgb(getComputedStyle(el).color).join();
+      el.remove();
+      return got;
+    };
+    const open = doc.querySelector(".pane-task--todo"), done = doc.querySelector(".pane-task--done");
+    const middle = async (el) => { const m = await shot(el.getBoundingClientRect(), 0); return [m.at(Math.floor(m.width / 2), Math.floor(m.height / 2)), m.at(0, Math.floor(m.height / 2))]; };
+    const close = (a, b) => a.slice(0, 3).every((v, k) => Math.abs(v - b.split(",")[k]) <= 12);
+    check(`(270) ${mode}: the open box's ring is painted in the accent`, true, close((await middle(open))[1], token("--accent")));
+    const [dot, ring] = await middle(done);
+    check(`(270) ${mode}: the done box's ring is painted grey`, true, close(ring, token("--checkbox-border")));
+    check(`(270) ${mode}: and so is its dot`, true, close(dot, token("--text-quaternary")));
+    const words = doc.querySelector(".pane-task-done-text"), code = [...doc.querySelectorAll(".pane-code")].find((el) => el.textContent.includes("code"));
+    check(`(270) ${mode}: code in a done task is as grey as its words`, colour(words, null, "color"), colour(code.querySelector("*") ?? code, null, "color"));
+  }
+  window.paneHost.applySettings({ appearance: "system", accent: "#c98a1f" });
+
   return { checked, failures };
 }
